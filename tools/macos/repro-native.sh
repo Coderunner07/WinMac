@@ -131,6 +131,17 @@ else
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
     d WINMAC_METAL_DYLIB "$REPO/target/$BRIDGE_DIR/arm64-unix/winmac_metal.dylib"
     export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
+    # A checkout updated without setup.sh leaves an old bridge, which winmac refuses (ABI mismatch): build it again.
+    if [ "$BRIDGE_DIR" = metal ]; then
+        for _input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/metal/bridge"/dualsense*.m \
+                      "$REPO/tools/metal/bridge"/*.h "$REPO/tools/metal/bridge/msc-worker.c" \
+                      "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
+            [ "$_input" -nt "$REPO/target/metal/x86_64-windows/winmac_metal.dll" ] || continue
+            CC_WIN="${WINMAC_METAL_CC:-$(command -v x86_64-w64-mingw32-gcc || echo /opt/homebrew/bin/x86_64-w64-mingw32-gcc)}"
+            sh "$REPO/tools/macos/metal-bridge.sh" "$REPO/target/metal" "$CC_WIN" || exit 1
+            break
+        done
+    fi
     if [ -z "${WINMAC_MSC_LIB+x}" ]; then
         _msc_default="$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         if [ -n "${WINE:-}" ]; then
