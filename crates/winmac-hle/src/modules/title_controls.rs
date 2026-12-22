@@ -126,7 +126,7 @@ mod image {
     /// Radians per mouse count at speed 1.
     const CAMERA_SENS: f32 = 0.0015;
     /// The camera counts as live while the title asked for it this recently.
-    const LIVE_US: u64 = 100_000;
+    const LIVE_US: u64 = 250_000;
     /// A second look camera that asks within this time gets the same motion.
     const BLEND_US: u64 = 1_500;
 
