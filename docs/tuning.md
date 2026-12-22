@@ -4,8 +4,8 @@ How to set WinMac up for your Mac before the first start, and what to change whi
 
 For general settings, the higher source wins. [DualSense launch defaults](#dualsense-launch-defaults) have separate live overrides.
 
-1. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`). They win over everything.
-2. **The F10 menu** and its file, **`settings.ini`**, beside your saves.
+1. **The F10 menu** and its file, **`settings.ini`**, beside your saves: an option set there (not `default`). The exceptions are `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN` and the screen effect switches (`WINMAC_VIGNETTE`, `WINMAC_DARK_EDGES`, `WINMAC_DEPTH_OF_FIELD`, `WINMAC_HEAT_HAZE`, `WINMAC_AIM_VIGNETTE`), which win when you set them.
+2. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`).
 3. **The launcher's defaults** (`tools/macos/play-main-mac.sh`, `tools/macos/rays.sh`, `tools/macos/repro-native.sh`).
 
 ```bash
