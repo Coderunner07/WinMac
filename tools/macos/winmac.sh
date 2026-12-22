@@ -273,7 +273,7 @@ if [ -z "${WINMAC_DATA_DIR:-}" ] && [ "${WINMAC_SAVES_FOLDER:-1}" != 0 ] &&
         export WINMAC_CONTROLS_FILE="${WINMAC_CONTROLS_FILE:-$WINMAC_DATA_DIR\\controls.ini}"
     elif [ "${1:-}" = run ] && [ -s "${WINMAC_SUPPORT_DIR:-$HOME/Library/Application Support/WinMac}/saves-folder" ]; then
         # A chosen folder (on a drive not plugged in, say): progress saved in the prefix would never be brought back.
-        echo "Could not use your saves folder, $("$ROOT/tools/macos/saves-folder.sh" path). If its drive is not plugged in, plug it in and start again, or start with WINMAC_SAVES_FOLDER=0." >&2
+        echo "Could not use your saves folder, $("$ROOT/tools/macos/saves-folder.sh" path). If its drive is not plugged in, plug it in and start again. WINMAC_SAVES_FOLDER=0 starts without it, but what you save then is not copied into the folder later." >&2
         exit 1
     else
         echo "Could not prepare the saves folder; this start uses the saves inside the Wine prefix." >&2
