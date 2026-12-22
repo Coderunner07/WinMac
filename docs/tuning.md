@@ -138,7 +138,7 @@ RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-
 
 Mode 3 reuses direction signs across four child boxes and simplifies parallel ray tests. Use `WINMAC_BVH_BRANCH=2` for the previous implementation. Experimental `WINMAC_BVH_BRANCH=4` builds on mode 3. When a 32-bit box node straddles two 64 KiB pages, it fetches the remaining 48 bytes only through the second page's view. Each mode warms a separate shader cache.
 
-To compare the compute pack, build with `tools/macos/winmac.sh --version` and run the same save with `RAYS=compute` and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The pack changes auxiliary passes, leaving ray traversal in compute. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the pack.
+To compare your own folder's compute helpers (none ship), build with `WINMAC_SHADERS_DIR=<folder> tools/macos/winmac.sh --version` and run the same save with `RAYS=compute`, the same folder and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the folder's.
 
 On native Metal, `WINMAC_METAL_F16_RNE=1` opts into [native half conversion](metal/FP16.md) when the shader requests nearest-even rounding. The switch defaults off. It uses a separate shader cache, so let translation finish before comparing frame rates.
 
