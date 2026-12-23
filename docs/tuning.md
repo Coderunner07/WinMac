@@ -146,7 +146,7 @@ On native Metal, `WINMAC_METALFX_TEMPORAL_CLAMP=1` (off unless set, #364) clamps
 
 On native Metal, `WINMAC_METAL_LIGHTING_OPT=1` (default) enables compiler cleanup for two classified lighting gather shaders. Each gets a separate cache entry on first use. Set `WINMAC_METAL_LIGHTING_OPT=0` to restore the original translations. Ray counts, shadow resolution and MetalFX settings stay the same.
 
-Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` (default) to use the original translations.
+Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` to use the original translations (the launchers set `1`).
 
 On native Metal, a pipeline the title made for one colour format that draws into an attachment of another (the phone camera's copy shader is made for R10G10B10A2 and draws into an R11G11B10 target) is made again for the attachment's format, once for each set of formats; without it the camera picture is covered in saturated per-pixel colour noise. `WINMAC_METAL_RT_VARIANTS=0` keeps the title's pipeline, for comparing or troubleshooting.
 
@@ -699,7 +699,7 @@ measurement of time blocked on compilation.
 
 ## Metal 4 live command path (macOS 26+)
 
-- **`WINMAC_METAL4_CMD=1`** *(default `0`)*: Opts into the Metal 4 command
+- **`WINMAC_METAL4_CMD=1`** *(default `0`; the launchers set `1`)*: Opts into the Metal 4 command
   submission path (`MTL4CommandQueue`, `MTL4CommandAllocator` ring,
   `MTL4CommandBuffer`, `MTL4ArgumentTable`, unified compute/blit/RT encoding,
   disjoint upload/blit barrier coalescing, and TBDR fragment-only render pass
@@ -712,7 +712,7 @@ measurement of time blocked on compilation.
 - **`WINMAC_MTL4_TBDR_PIPE`** *(default `1`)*: Fragment-only `MTLFence`
   pipelining between consecutive render passes (`0` forces full render-stage
   waits).
-- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`)*: Coalesces disjoint buffer
+- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`; the launchers set `2`)*: Coalesces disjoint buffer
   and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
   regions, `2` uses exact texture boxes).
 - **`WINMAC_MTL4_HALT_ON_FAULT`** *(default `1`)*: Halts further Metal 4
