@@ -176,8 +176,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", report_end());
-    // Not eprint: it panics when stderr is gone.
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
+    eprint!("{text}");
     append_to_log(&text);
 }
 
@@ -1113,8 +1112,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        // Not eprintln: it panics when stderr is gone.
-        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{l}\n"));
+        eprintln!("{l}");
         text.push_str(&l);
         text.push('\n');
     };
@@ -1150,7 +1148,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let end = report_end();
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), end.as_bytes());
+        eprint!("{end}");
         text.push_str(&end);
         append_to_log(&text);
     }
@@ -1159,12 +1157,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         // SAFETY: the caller of `save_on_crash` named readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
         let saved = std::fs::write(file, bytes);
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
-                file.display()
-            ),
+        eprintln!(
+            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+            file.display()
         );
     }
 }
