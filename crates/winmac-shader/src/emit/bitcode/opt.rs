@@ -31,6 +31,9 @@
 //!   the guard, it is the new value, and what made the old one goes too.
 //!   The conditions left are made once each, without the terms already
 //!   known where they are read ([`need`]).
+//! - [`MEET`]: the group does not meet at a barrier to hand over what
+//!   nothing reads, or to go round code together that each thread can go
+//!   round by itself ([`meet`]).
 //!
 //! Which passes run is `emit::Options::shader_clean`
 //! (`WINMAC_SHADER_CLEAN=1`, `WINMAC_SHADER_CLEAN_PASSES`), part of the
@@ -48,8 +51,14 @@ use std::collections::HashMap;
 
 #[cfg(test)]
 pub(crate) mod check;
+#[cfg(test)]
+mod group;
 mod logic;
+mod meet;
+#[cfg(test)]
+mod meet_tests;
 mod need;
+mod same;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
@@ -72,8 +81,10 @@ pub const TABLES: u32 = 32;
 /// Old values nothing reads: a guarded write keeps the register's old value where its guard fails, and a
 /// join brings it along; where every reader runs under the guard, it goes ([`need`]).
 pub const NEED: u32 = 64;
+/// Meetings of the thread group at a barrier that nothing needs ([`meet`]).
+pub const MEET: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET;
 /// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
 /// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
 pub const ALL: u32 = MODULE & !TABLES;
@@ -218,6 +229,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        // First: what the lowering noted of its hand-overs names values as it made them.
+        if passes & MEET != 0 {
+            self.meet();
+        }
         // Without the old values, more of what is left is the same, and
         // conditions merged settle more of the guards.
         for _ in 0..3 {

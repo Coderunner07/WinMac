@@ -54,10 +54,10 @@ const FUEL: u32 = 600;
 
 const NONE: usize = usize::MAX;
 
-type Needs = Vec<Option<Rc<[Lit]>>>;
+pub(super) type Needs = Vec<Option<Rc<[Lit]>>>;
 
-struct Need<'a> {
-    m: &'a Module,
+pub(super) struct Need<'a> {
+    pub m: &'a Module,
     /// Dominance by the tree's preorder and postorder numbers.
     pre: Vec<usize>,
     post: Vec<usize>,
@@ -71,9 +71,11 @@ struct Need<'a> {
     learned: Vec<Vec<Lit>>,
     /// The blocks that learn a condition.
     learned_in: HashMap<Lit, Vec<usize>>,
+    /// The block each is dominated by, next to itself.
+    pub parent: Vec<usize>,
     /// The block of each instruction.
-    at: Vec<usize>,
-    logic: Logic,
+    pub at: Vec<usize>,
+    pub logic: Logic,
     /// [`Need::left`] where nothing more is known than the block does.
     left_in: HashMap<(Lit, usize), Lit>,
     fuel: Cell<u32>,
@@ -94,7 +96,7 @@ enum Edit {
 }
 
 impl<'a> Need<'a> {
-    fn new(m: &'a Module, tree: &Tree) -> Self {
+    pub(super) fn new(m: &'a Module, tree: &Tree) -> Self {
         let blocks = m.blocks.len();
         let (mut pre, mut post) = (vec![NONE; blocks], vec![0; blocks]);
         let mut parent = vec![NONE; blocks];
@@ -122,6 +124,7 @@ impl<'a> Need<'a> {
             above: vec![NONE; blocks],
             learned: vec![Vec::new(); blocks],
             learned_in: HashMap::new(),
+            parent,
             at: vec![NONE; m.insts.len()],
             logic: Logic::new(m.insts.len()),
             left_in: HashMap::new(),
@@ -157,7 +160,7 @@ impl<'a> Need<'a> {
             }
         }
         for &b in &tree.order {
-            let up = if b == 0 { NONE } else { n.source[parent[b]] };
+            let up = if b == 0 { NONE } else { n.source[n.parent[b]] };
             let learned = match tree.preds[b][..] {
                 [p] if b != 0 => n.way(p, b),
                 _ => Vec::new(),
@@ -177,7 +180,7 @@ impl<'a> Need<'a> {
         n
     }
 
-    fn dominates(&self, a: usize, b: usize) -> bool {
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
         self.pre[a] <= self.pre[b] && self.post[b] <= self.post[a]
     }
 
@@ -190,7 +193,7 @@ impl<'a> Need<'a> {
 
     /// What `l` is in block `b` where the conditions `extra` hold as well,
     /// if that settles it.
-    fn known(&self, l: Lit, b: usize, extra: &[Lit]) -> Option<bool> {
+    pub(super) fn known(&self, l: Lit, b: usize, extra: &[Lit]) -> Option<bool> {
         self.fuel.set(FUEL);
         self.known_to(l, b, extra, DEPTH)
     }
@@ -240,7 +243,7 @@ impl<'a> Need<'a> {
 
     /// `l` without what is known in block `b` where the conditions `extra`
     /// hold as well.
-    fn left(&mut self, l: Lit, b: usize, extra: &[Lit]) -> Lit {
+    pub(super) fn left(&mut self, l: Lit, b: usize, extra: &[Lit]) -> Lit {
         if l < 2 || l == NO_BIT {
             return l;
         }
@@ -294,7 +297,7 @@ impl<'a> Need<'a> {
 
     /// What holds on the way from block `p` to block `b`, beyond what `p`
     /// knows.
-    fn way(&mut self, p: usize, b: usize) -> Vec<Lit> {
+    pub(super) fn way(&mut self, p: usize, b: usize) -> Vec<Lit> {
         let Some(Term::CondBr(c, t, f)) = self.m.blocks[p].term else {
             return Vec::new();
         };
@@ -335,9 +338,15 @@ impl<'a> Need<'a> {
             Node::True => false,
             &Node::Of(i) => self.read_value(need, i as usize, b, extra),
             Node::All(terms) => {
-                let mut changed = false;
-                for &t in terms.iter() {
-                    changed |= self.read_bit(need, t, b, extra, deeper);
+                // In the order they are computed: where one does not hold, those after it do not matter.
+                let mut terms = terms.to_vec();
+                terms.sort_by_key(|&t| (self.logic.place(t), t));
+                let (mut changed, mut inside) = (false, extra.to_vec());
+                for t in terms {
+                    changed |= self.read_bit(need, t, b, &inside, deeper);
+                    if depth > 0 {
+                        inside.extend(self.logic.terms(t));
+                    }
                 }
                 changed
             }
@@ -401,13 +410,13 @@ impl<'a> Need<'a> {
 
     /// Whether the way from `p` to a join is ruled out where the join is
     /// needed (`need`, conditions settled above the join).
-    fn ruled_out(&self, need: &[Lit], p: usize, way: &[Lit]) -> bool {
+    pub(super) fn ruled_out(&self, need: &[Lit], p: usize, way: &[Lit]) -> bool {
         need.iter().any(|&l| self.known(l, p, way) == Some(false))
     }
 
     /// The conditions of `need` that a join in block `b` can hand on to the
     /// values it joins.
-    fn above_join(&self, need: &[Lit], b: usize) -> Vec<Lit> {
+    pub(super) fn above_join(&self, need: &[Lit], b: usize) -> Vec<Lit> {
         need.iter()
             .copied()
             .filter(|&l| {
@@ -445,7 +454,7 @@ impl<'a> Need<'a> {
     /// Per instruction: the conditions that hold wherever its value is read
     /// for good, beyond those its block knows (`None`: it is not read).
     /// `None` when that does not settle.
-    fn needs(&mut self, effects: &[Effect], tree: &Tree) -> Option<Needs> {
+    pub(super) fn needs(&mut self, effects: &[Effect], tree: &Tree) -> Option<Needs> {
         let m = self.m;
         let mut need: Needs = vec![None; m.insts.len()];
         for _ in 0..MAX_ROUNDS {
@@ -620,7 +629,7 @@ impl<'a> Need<'a> {
 
 /// Whether the call `name` is arithmetic on its arguments: they matter only
 /// where the result does.
-fn arithmetic(name: &str) -> bool {
+pub(super) fn arithmetic(name: &str) -> bool {
     let name = name.strip_prefix("dx.op.").unwrap_or(name);
     let kind = name.split('.').next().unwrap_or(name);
     matches!(
