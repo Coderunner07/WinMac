@@ -73,7 +73,7 @@ fi
 d WINMAC_MAPDATA_BUDGET 40;       d WINMAC_COPY_ORDER split
 d WINMAC_BATCH_CLAMPS 1
 # The switches that name the title's shader programs (WINMAC_UAV_SIZE_LEVEL0, WINMAC_HALVES_WHOLE_WAVE_LDS,
-# WINMAC_NO_DEPTH_WRITE, WINMAC_TEXTURE_BACK) take their defaults from the title profile's [shaders]
+# WINMAC_TEXTURE_BACK) take their defaults from the title profile's [shaders]
 # (crates/winmac-gpu/src/title_defaults.rs); one set here wins.
 d WINMAC_HEAP_LOCKS 1;            d WINMAC_HEAP_SYNC_THREADS 4
 d WINMAC_ASYNC_SUBMIT 1;          d WINMAC_ASYNC_PREWARM 1
