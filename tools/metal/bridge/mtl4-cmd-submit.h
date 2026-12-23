@@ -2522,6 +2522,34 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 compute_dirty = 0;
                 break;
             }
+            case K_SMOOTH_CONES: {
+                // WINMAC_CONES_SMOOTH (cones-smooth.h): the contact darkening's noise, right after its pass.
+                if (len != 6) { ok = 0; break; }
+                id<MTLTexture> cones = o[0] ? OBJ(o[0]) : nil, cones_depth = o[1] ? OBJ(o[1]) : nil;
+                id<MTLTexture> between = cones && cones_depth ? cones_between(cones) : nil;
+                if (!between || !cones_pipeline() || !cones_now(o[4])) break;
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                [ce4 setComputePipelineState:cones_pipeline()];
+                M4_RESET_C();
+                [at_c setTexture:cones_depth.gpuResourceID atIndex:1];
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                [cb_retain addObject:between];
+                for (int i = 0; i < 2 * (int)(o[3] >> 32); i++) {
+                    struct cones_args ca = cones_round(o, i);
+                    [at_c setTexture:(i & 1 ? between : cones).gpuResourceID atIndex:0];
+                    [at_c setTexture:(i & 1 ? cones : between).gpuResourceID atIndex:2];
+                    [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:0];
+                    [ce4 dispatchThreadgroups:MTLSizeMake((ca.size[0] + 7) / 8, (ca.size[1] + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 0;
+                break;
+            }
             case K_WIRE_RESOLVE: {
                 // WINMAC_WIRE_OVERLAY (wire-overlay.h): darkens the upscaled output by the wire coverage.
                 if (len != 12) { ok = 0; break; }
