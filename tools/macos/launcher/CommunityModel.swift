@@ -254,6 +254,8 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     var backup = false
     /// The community id once it was shared.
     var sharedID: String?
+    /// Older records have no origin. Treat them as snapshots to preserve their restore behavior.
+    private var imported: Bool?
 
     init(name: String, from settings: Settings, backup: Bool = false) {
         self.name = name
@@ -265,6 +267,7 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     init(name: String, switches: [String: String]) {
         let applied = ConfigMapping.apply(switches, to: Settings())
         self.name = name
+        imported = true
         values = applied.values
         extra = applied.extra
     }
@@ -272,7 +275,10 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     /// Restores these launch options; the game and its folder stay as they are.
     func apply(to current: Settings) -> Settings {
         var out = current
-        out.values = values
+        // A saved import never recorded this player's controls. A local snapshot can restore defaults.
+        out.values = imported == true
+            ? current.values.filter { !ConfigMapping.shareable($0.key) }.merging(values) { _, saved in saved }
+            : values
         // Folders, paths and other switches no shared config carries stay this Mac's.
         out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
