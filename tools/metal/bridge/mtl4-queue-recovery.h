@@ -253,7 +253,6 @@ static enum mtl4_probe_result mtl4_probe_queue_locked(
         return MTL4_PROBE_LATE;
     }
     [pcb beginCommandBufferWithAllocator:pa];
-    if (residency && detach_on()) [pcb useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> pce = [pcb computeCommandEncoder];
     if (!pce) {
         [pcb endCommandBuffer];
