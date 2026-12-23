@@ -1,7 +1,7 @@
 // WINMAC_METALFX_FG_SETTLE (fg-settle-source.h) on the Metal 4 presenter: the optical flow between the two real
 // pictures, encoded before the projection it helps. Included by mtl4-fx.h; its caller holds submit_lock.
 enum { FG_FLOW_DIV = 2, FG_FLOW_LEVELS = 6, FG_FLOW_WIDE = 8, FG_FLOW_FINE = 4 };
-static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_differ, fg_flow_verdict, fg_flow_light;
+static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_differ, fg_flow_verdict, fg_flow_light, fg_flow_dim;
 static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_vec[2][FG_FLOW_LEVELS];
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins;
 static NSUInteger fg_flow_w, fg_flow_h, fg_flow_ow, fg_flow_oh;
@@ -62,6 +62,7 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH)
         fg_flow_differ = fg_flow_kernel(lib, @"differ", 8, false, false);
         fg_flow_verdict = fg_flow_kernel(lib, @"verdict", 8, false, false);
         fg_flow_light = fg_flow_kernel(lib, @"light", 8, false, false);
+        fg_flow_dim = fg_flow_kernel(lib, @"dim", 8, false, false);
         fg_flow_luma = fg_flow_kernel(lib, @"luma", 8, false, false);
         if (fg_flow_failed) return NO;
     }
@@ -112,7 +113,8 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH)
     return YES;
 }
 
-static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous)
+static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous,
+                           id<MTLTexture> motion, u64 scale)
     API_AVAILABLE(macos(26.0))
 {
 #define FLOW_SIZE(t) MTLSizeMake((t).width, (t).height, 1)
@@ -167,6 +169,10 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setTexture:previous.gpuResourceID atIndex:1];
     [at setAddress:fg_flow_scene.gpuAddress atIndex:0];
     [ce dispatchThreads:MTLSizeMake((current.width + 7) / 8, (current.height + 7) / 8, 1) threadsPerThreadgroup:eight];
+    [ce setComputePipelineState:fg_flow_dim]; // the pictures as for the light
+    [at setTexture:motion.gpuResourceID atIndex:2];
+    [at setAddress:scale atIndex:1];
+    [ce dispatchThreadgroups:one threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [ce setComputePipelineState:fg_flow_histo];
     [at setTexture:fg_flow_level[0][1].gpuResourceID atIndex:0];
     [at setTexture:fg_flow_level[1][1].gpuResourceID atIndex:1];

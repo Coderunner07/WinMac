@@ -574,7 +574,10 @@ static BOOL fg_project_encode_mtl4(
     [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch
                 visibilityOptions:MTL4VisibilityOptionDevice];
     [ce setArgumentTable:at_c];
-    if (settle) fg_flow_encode(ce, at_c, current, previous);
+    if (settle) {
+        float to[2] = { sx, sy };
+        fg_flow_encode(ce, at_c, current, previous, mv, mtl4_pres_push(ubuf, uused, to, sizeof(to), fg_retain, NULL));
+    }
     [ce setComputePipelineState:fg_camera_pso];
     [at_c setTexture:depth.gpuResourceID atIndex:0];
     [at_c setTexture:mv.gpuResourceID atIndex:1];

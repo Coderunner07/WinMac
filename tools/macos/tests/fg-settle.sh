@@ -15,7 +15,7 @@ for want in 1 0 swap; do
     [ "$got" = "$want" ] || { echo "WINMAC_METALFX_FG_SETTLE is $got, not $want" >&2; exit 1; }
 done
 {
-    printf '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include "%s"\nstatic NSString *projection(void)\n{\n' "$PWD/tools/metal/bridge/fg-settle-source.h"
+    printf '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <math.h>\n#include "%s"\nstatic NSString *projection(void)\n{\n' "$PWD/tools/metal/bridge/fg-settle-source.h"
     awk '/NSString \*code =/{on=1} on{print} on && /@"}\\n";$/{exit}' tools/metal/fg-projection/projected.h
     cat <<'TEST'
     return [code stringByAppendingString:FG_SETTLE_SOURCE];
@@ -64,6 +64,43 @@ static int still_car(id<MTLDevice> d, id<MTLLibrary> lib)
     if (gone) fprintf(stderr, "the road shows through a car that stays still: %d pixels\n", gone);
     return gone != 0;
 }
+// One road in two pictures that darken towards their edges by a known amount: kernel dim must find out how much.
+static int edges_dark(id<MTLDevice> d)
+{
+    enum { W = 1024, H = 640 };
+    static uint8_t pic[2][W * H * 4]; static float mv[W * H * 2];
+    const float A = -0.5f, B = -0.3f;
+    for (int k = 0; k < 2; k++) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        float u = 2.0f * (x + 0.5f) / W - 1, w = 2.0f * (y + 0.5f) / H - 1, r = 0.5f * (u * u + w * w);
+        int road = y + (k ? 90 : 0); // (it was 90 pixels further up)
+        float l = (150 + 25 * sinf(x * 0.05f) * cosf(road * 0.04f)) * expf(A * r + B * r * r);
+        for (int c = 0; c < 4; c++) pic[k][(y * W + x) * 4 + c] = c == 3 ? 255 : (uint8_t)(l + 0.5f);
+        mv[(y * W + x) * 2 + 1] = -90;
+    }
+    id<MTLTexture> t[3];
+    for (int i = 0; i < 3; i++) {
+        MTLTextureDescriptor *q = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+        t[i] = [d newTextureWithDescriptor:q];
+        [t[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:i == 2 ? (void *)mv : (void *)pic[i] bytesPerRow:W * (i == 2 ? 8 : 4)];
+    }
+    NSError *e = nil;
+    id<MTLComputePipelineState> run = [d newComputePipelineStateWithFunction:[[d newLibraryWithSource:FG_FLOW_SOURCE options:nil error:nil] newFunctionWithName:@"dim"] error:&e];
+    if (!run) { fprintf(stderr, "dim: %s\n", e.localizedDescription.UTF8String); return 1; }
+    id<MTLBuffer> scene = [d newBufferWithLength:256 options:0];
+    float one[2] = { 1, 1 };
+    id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:run]; [ce setTextures:t withRange:NSMakeRange(0, 3)]; [ce setBuffer:scene offset:0 atIndex:0]; [ce setBytes:one length:8 atIndex:1];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    if (cb.error) { fprintf(stderr, "dim: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
+    const float *f = (const float *)scene.contents + 48;
+    for (float r = 0; r <= 0.8f; r += 0.2f) {
+        float off = f[0] * r + f[1] * r * r - (A * r + B * r * r);
+        if (!(fabsf(off) < 0.03f)) { fprintf(stderr, "dim: %.3f %.3f, not %.3f %.3f\n", f[0], f[1], A, B); return 1; }
+    }
+    return 0;
+}
 int main(void)
 {
     @autoreleasepool {
@@ -79,6 +116,7 @@ int main(void)
                 return 1;
             }
         }
+        if (edges_dark(d)) return 1;
         if (still_car(d, [d newLibraryWithSource:projection() options:nil error:nil])) return 1;
     }
     return 0;
