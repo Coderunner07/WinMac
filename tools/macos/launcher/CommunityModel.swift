@@ -212,8 +212,8 @@ enum ConfigMapping {
     /// runtime and the player's controls stay as they are.
     static func apply(_ switches: [String: String], to current: Settings) -> Settings {
         var out = current
-        out.values = current.values.filter { personal.contains($0.key) || $0.key == runtimeKey }
-        out.extra = current.extra.filter { personal.contains($0.key) }
+        out.values = current.values.filter { !shareable($0.key) }
+        out.extra = current.extra.filter { !shareable($0.key) }
         var rest = switches.filter { shareable($0.key) }
 
         // The launcher runs FSR 4 through the temporal path: WINMAC_FSR4 and its mode become one Upscaler choice.
@@ -273,7 +273,8 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     func apply(to current: Settings) -> Settings {
         var out = current
         out.values = values
-        out.extra = extra
+        // Folders, paths and other switches no shared config carries stay this Mac's.
+        out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
         return out
     }
