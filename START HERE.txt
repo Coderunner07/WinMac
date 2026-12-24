@@ -26,6 +26,9 @@ WinMac for Apple Silicon • First launch
    and needs about 15 GB free. Keep WinMac open while setup runs.
 
 5. On Play, choose your own game’s .exe outside the WinMac folder.
+   appdata0.rpf, shaders.rpf and the other main .rpf files must sit right
+   beside the .exe, not one folder up, or the game stops while loading.
+   Leave the pack folder and its subfolders as they are.
    Start with Series S. Use No rays for the highest expected frame rate,
    or Hardware rays for fast ray tracing on supported Macs. This mode
    automatically enables the replacement shaders.
