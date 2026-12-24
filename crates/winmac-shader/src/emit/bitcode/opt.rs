@@ -1796,6 +1796,36 @@ mod tests {
     }
 
     #[test]
+    fn what_other_lanes_count_for_keeps_its_old_value_behind_a_branch() {
+        // sin; ddx (coarse); a ballot. Read behind the branch on the very condition the write was guarded by.
+        for (name, code, goes) in [("dx.op.unary.i32", 13, true), ("dx.op.unary.i32", 83, false), ("dx.op.waveActiveOp.i32", 119, false)] {
+            let Diamond { k: Kit { mut m, b, reads, writes, .. }, x, y, c, then, other, join } = diamond();
+            let i32t = m.int(32);
+            let three = m.i32(3);
+            let old = m.call(b, reads, vec![three, three]);
+            let new = m.call(then, reads, vec![x, y]);
+            let p = m.phi(join, i32t);
+            m.set_phi(p, vec![(new, then), (old, other)]);
+            let (inner, out) = (m.new_block(), m.new_block());
+            m.terminate(join, Term::CondBr(c, inner, out));
+            let ty = m.func_ty(i32t, vec![i32t, i32t]);
+            let wave = name.contains("wave");
+            let f = m.function(name, ty, if wave { None } else { Some(Attr::ReadNone) }, wave);
+            let code = m.i32(code);
+            let result = m.call(inner, f, vec![code, p]);
+            m.call(inner, writes, vec![result, y]);
+            m.terminate(inner, Term::Br(out));
+            m.terminate(out, Term::Ret);
+            m.optimise(DEAD | NEED);
+            let nothing = m.undef(i32t);
+            let V::Inst(p) = p else { unreachable!() };
+            let Op::Phi(incoming) = &m.insts[p as usize].op else { panic!("a join") };
+            assert_eq!(incoming[1], (if goes { nothing } else { old }, other), "{name}");
+            m.write();
+        }
+    }
+
+    #[test]
     fn a_condition_is_made_again_without_what_is_known() {
         let Diamond {
             k:

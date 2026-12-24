@@ -88,7 +88,11 @@ impl Same<'_, '_> {
             Node::True => true,
             Node::Of(i) => match q.known.get(&i) {
                 Some(&k) if k => true,
-                _ => self.made(q, i, depth - 1),
+                _ => {
+                    let same = self.made(q, i, depth - 1);
+                    q.known.insert(i, same);
+                    same
+                }
             },
             Node::All(terms) => terms.iter().all(|&t| self.bit(q, t, depth - 1)),
             Node::Choose(p, x, y) => [p, x, y].into_iter().all(|t| self.bit(q, t, depth - 1)),

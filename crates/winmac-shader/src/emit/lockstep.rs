@@ -491,6 +491,12 @@ fn one_wave_exact(
     // under a branch).
     let shared = lower::group_values(p, input.io, &res, &reachable);
 
+    // (A program that writes memory itself may change what a branch loads between the two host waves' reads.)
+    let writes = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        let name = i.name();
+        name.contains("_store") || name.contains("_atomic")
+    });
+
     // Classify every reachable branch block.
     for b in 0..n {
         if !reachable[b] {
@@ -558,7 +564,7 @@ fn one_wave_exact(
                     if unsafe_scc {
                         return None;
                     }
-                    if mem_scalar.contains(&scc) && !shared.contains(&scc) {
+                    if mem_scalar.contains(&scc) && (writes || !shared.contains(&scc)) {
                         GroupCond::LaneZero(when)
                     } else {
                         continue;

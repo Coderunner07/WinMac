@@ -451,6 +451,40 @@ impl<'a> Need<'a> {
         if through { mine.to_vec() } else { Vec::new() }
     }
 
+    /// Whether other lanes than the one that runs `i` count for its result: wave and quad operations, derivatives, and
+    /// samples that take their level from them. A neighbour that never came to `i`'s block still gives the value its
+    /// registers hold, and Apple's converter has counted lanes outside a branch in a ballot whose mask had become plain
+    /// true. So what `i` reads is needed everywhere, as it is.
+    fn crowd(&self, effects: &[Effect], i: u32) -> bool {
+        let Op::Call(f, args) = &self.m.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.m.funcs[*f as usize].name.strip_prefix("dx.op.").unwrap_or("");
+        effects[*f as usize] == Effect::Lanes
+            || ["sample.", "sampleBias.", "sampleCmp.", "sampleCmpBias.", "calculateLOD."].iter().any(|n| name.starts_with(n))
+            || name.starts_with("unary.")
+                && args.first().and_then(|&k| self.m.int_k(k)).is_none_or(|(_, k)| (83..=86).contains(&k))
+    }
+
+    /// Notes that `v` is read whatever holds, and so is what it is made of where that is logic on conditions.
+    fn read_always(&self, need: &mut Needs, v: V) -> bool {
+        let (mut changed, mut work, mut seen) = (false, vec![v], std::collections::HashSet::new());
+        while let Some(v) = work.pop() {
+            let V::Inst(i) = v else { continue };
+            if !seen.insert(i) || self.at[i as usize] == NONE {
+                continue;
+            }
+            if self.is_logic(i) {
+                for_each_operand(&self.m.insts[i as usize].op, |v| work.push(v));
+            }
+            if need[i as usize].as_ref().is_none_or(|l| !l.is_empty()) {
+                need[i as usize] = Some(Rc::from([]));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Per instruction: the conditions that hold wherever its value is read
     /// for good, beyond those its block knows (`None`: it is not read).
     /// `None` when that does not settle.
@@ -490,6 +524,12 @@ impl<'a> Need<'a> {
                     }
                     let mut operands = Vec::new();
                     for_each_operand(&m.insts[i as usize].op, |v| operands.push(v));
+                    if self.crowd(effects, i) {
+                        for v in operands {
+                            changed |= self.read_always(&mut need, v);
+                        }
+                        continue;
+                    }
                     for (k, v) in operands.into_iter().enumerate() {
                         let inside = self.inside(i, k, &mine);
                         changed |= self.read(&mut need, v, b, &inside);
@@ -601,6 +641,9 @@ impl<'a> Need<'a> {
                     }
                     continue;
                 }
+                if self.crowd(effects, i) {
+                    continue;
+                }
                 let mut bits = Vec::new();
                 let mut k = 0;
                 for_each_operand(&m.insts[i as usize].op, |v| {
@@ -681,7 +724,10 @@ impl Maker {
                     let last = terms.pop().unwrap_or(TRUE);
                     let first = self.logic.all(terms);
                     let (a, b) = (self.make(m, first ^ sign), self.make(m, last ^ sign));
-                    Op::Bin(if sign == 0 { Bin::And } else { Bin::Or }, a, b)
+                    // Chosen, not `and` or `or`: where the first settles it, the last may be made of a value nothing
+                    // needs (`Edit::Joins`), which fast maths may turn into poison, and only a select stops that.
+                    let settled = m.bool(sign != 0);
+                    if sign == 0 { Op::Select(a, b, settled) } else { Op::Select(a, settled, b) }
                 }
             }
             Node::Choose(p, x, y) => Op::Select(
