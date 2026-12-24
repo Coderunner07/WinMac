@@ -88,31 +88,6 @@ static int mtl4_queue_recovery_on(void)
     return on;
 }
 
-// `WINMAC_MTL4_RESET_AFTER_STALL=1` (off unless set): a submission that was on the GPU for 3.5 s or more counts as a
-// fault though it ended without an error, and both queues are made new before the next one. The first 4 s freeze of a
-// series ends like that; nothing reacted, and the next two frames froze as well. The second one is committed 31 ms to
-// 3.9 s after the first has ended (four series), so this comes before it.
-static int mtl4_reset_after_stall(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("WINMAC_MTL4_RESET_AFTER_STALL");
-        on = e && strcmp(e, "1") == 0;
-    }
-    return on;
-}
-
-enum { MTL4_STALLED = 3 }; // the reason beside 1, a timeout, and 2, a queue that is gone
-
-static void mtl4_note_stall(const char *where, u64 serial, uint32_t gen, double start, double end)
-{
-    if (!mtl4_reset_after_stall() || !mtl4_queue_recovery_on() || !(start > 0) || end - start < 3.5) return;
-    fprintf(stderr, "winmac_metal: mtl4 %s serial %llu stood %.0f ms on the GPU: both queues are made new (WINMAC_MTL4_RESET_AFTER_STALL)\n",
-            where, (unsigned long long)serial, (end - start) * 1e3);
-    mtl4_arm_recover(&mtl4_recover_pending, gen, MTL4_STALLED);
-    mtl4_arm_recover(&mtl4_disp_recover_pending, atomic_load_explicit(&mtl4_disp_gen, memory_order_acquire), 1u);
-}
-
 static int mtl4_gpu_trail_on(void)
 {
     static int on = -1;
@@ -389,12 +364,7 @@ static void mtl4_check_queue_health_locked(void) API_AVAILABLE(macos(26.0))
     int pend = mtl4_take_recover(&mtl4_recover_pending,
                                  atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire));
     if (pend > 0) {
-        if (pend == MTL4_STALLED) {
-            // What is still on the old queue ends first, within a few frames, so that the new one need not wait for it on
-            // the GPU; what does not is given up.
-            if (event && last_serial > event.signaledValue) [event waitUntilSignaledValue:last_serial timeoutMS:1000];
-            mtl4_replace_queue_locked("stalled", last_serial, event && event.signaledValue < last_serial, 0);
-        } else if (pend == 2) {
+        if (pend >= 2) {
             mtl4_replace_queue_locked("access-revoked", last_serial, 1, 0);
         } else {
             enum mtl4_probe_result pr = mtl4_probe_queue_locked((id<MTL4CommandQueue>)mtl4_queue, 8, NULL);
@@ -468,8 +438,9 @@ static void mtl4_check_disp_queue_health_locked(
     if (dp >= 2 && mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) {
         mtl4_xev.signaledValue = mtl4_xval;
     }
-    // The main queue waits for the presents that were on the old display queue.
-    if (dp >= 2 && mtl4_disp_ev && mtl4_disp_val > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = mtl4_disp_val;
+    // The main queue may wait for a present that the old display queue never ends: after a timeout too, where only the
+    // probe's signal of `mtl4_xev` freed it while the two shared that event.
+    if (mtl4_disp_ev && mtl4_disp_val > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = mtl4_disp_val;
     pthread_mutex_lock(&mtl4_disp_commit_lock);
     if (*disp_q_slot) {
         if (residency && !detach_on()) [(id<MTL4CommandQueue>)*disp_q_slot removeResidencySet:residency];
