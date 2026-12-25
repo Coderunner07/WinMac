@@ -380,7 +380,7 @@ Left click is the right trigger and right click the left trigger, each a full pr
 | Mac | What to do |
 |---|---|
 | 16 GB | `WINMAC_SET=16gb` (reads `tools/macos/sets/16gb.txt`: unused textures given up near the device's working set with `WINMAC_METAL_GOVERNOR=1`, shader containers kept on disk) |
-| 24 GB | Nothing; the launcher sets a Metal budget of 45 % of memory and logs memory every 5 s |
+| 24 GB | Nothing; the launcher gives empty Metal heaps back past 45 % of memory (not a cap) and logs memory every 5 s |
 | 32 GB | Nothing; as 24 GB |
 | 48 GB and more | Nothing. If runs slow down partway, see [SLOW-RUNS.md](SLOW-RUNS.md) for the wire limit |
 

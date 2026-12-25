@@ -166,8 +166,8 @@ The native Metal launchers take the lighting from `RAYS`, set in front of the co
 **Your own shaders.** WinMac ships no title shaders. `WINMAC_SHADERS_DIR=/path/to/folder` gives a folder of [replacement shaders](shaders/replace/README.md) of your own: the build compiles it, `RAYS=1` takes its tracing replacements and `RAYS=compute` its eight compute helpers, where it has them.
 
 ```bash
-tools/macos/winmac.sh --version
-RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+WINMAC_SHADERS_DIR=/path/to/folder tools/macos/winmac.sh --version
+WINMAC_SHADERS_DIR=/path/to/folder RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
 The build compiles your folder's sources. Set `WINMAC_COMPUTE_PACK=0` to compare with the translated shaders. An explicit `WINMAC_SHADER_REPLACE` list takes precedence. Both runs use `WINMAC_BVH_BRANCH=3` by default. Set it to `2` to restore the previous box test. See [tuning](docs/tuning.md) for profiling instructions.
