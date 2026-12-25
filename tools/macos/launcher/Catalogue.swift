@@ -59,6 +59,8 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
         // Also with a third choice that is a word, such as swap. In 0 to 3 the numbers are steps.
         let numbers = Set((choices ?? []).filter { Double($0) != nil })
         if numbers == ["0", "1"], let word = ["1": "On", "0": "Off"][value] { return word }
+        if let word = ["series-s": "Series S", "series-x": "Series X", "balanced": "Balanced", "quality": "Quality"][value] { return word }
+        if value.range(of: #"^[0-9]{3,4}x[0-9]{3,4}$"#, options: .regularExpression) != nil { return value.replacingOccurrences(of: "x", with: " × ") }
         return value.isEmpty ? "Empty" : value
     }
 
