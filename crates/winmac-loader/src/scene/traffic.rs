@@ -42,7 +42,7 @@ impl Lane {
         ped: Ped,
         own: Ped,
         scene: &Scene,
-        (from, to): (f32, f32),
+        (clear, from, to): (f32, f32, f32),
         t: f32,
     ) {
         for Pending { car, height, gap } in self.pending.drain(..) {
@@ -53,7 +53,7 @@ impl Lane {
             }
             tracing::info!(t, gap, removed, "benchmark scene: moved a vehicle");
         }
-        if t < self.next || !(from - 2.0..to).contains(&t) {
+        if t < self.next || !(clear..to).contains(&t) {
             return;
         }
         self.next = t + STEP;
@@ -138,7 +138,7 @@ fn intercepts(route: &[Point], [x, y, z]: [f32; 3], [vx, vy, vz]: [f32; 3]) -> b
         let [u, v] = p.velocity;
         let speed = u.hypot(v);
         if speed < 1. {
-            return dx.hypot(dy) < 4.5;
+            return dx.hypot(dy) < 7.;
         }
         let along = (dx * u + dy * v) / speed;
         let lateral = (dy * u - dx * v) / speed;

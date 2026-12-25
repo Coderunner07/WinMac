@@ -109,7 +109,7 @@ impl Lights {
                 if let Some(id) = active.take() {
                     call(n, Native::ResetJunction, &[id], 0);
                 }
-            } else if seconds < 12. && active.is_none() {
+            } else if (seconds < 12. || signal.time < scene.drive_from) && active.is_none() {
                 let place = |[x, y]: [f32; 2]| vector([x, y, 2.]);
                 let [a, b] = place(signal.center);
                 let mut id = 0u64;
@@ -473,7 +473,8 @@ impl Run {
         // The entry animation can put the player at the seat a few ticks before the title says so.
         let depart = scene.drive_from - 0.2;
         self.lights.advance(n, scene, t);
-        self.traffic.reserve(n, self.ped, car, scene, (depart, leave.min(scene.seconds)), t);
+        // From before the player reaches the door: they would get into another vehicle that stopped beside this one.
+        self.traffic.reserve(n, self.ped, car, scene, (scene.board.0 - 4., depart, leave.min(scene.seconds)), t);
         if scene.run.iter().any(|&(_, end)| last < end && t >= end) || (last < scene.board.0 && t >= scene.board.0) {
             reset_movement(n, self.ped);
         }
