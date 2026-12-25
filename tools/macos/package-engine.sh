@@ -50,10 +50,9 @@ fresh() {
     [ -s "$1/arm64-unix/winmac_metal.dylib" ] &&
         [ -z "$(find tools/macos/metal-bridge.sh tools/metal -newer "$1/arm64-unix/winmac_metal.dylib" -type f | head -1)" ]
 }
-b=target/engine-bridges
-mkdir -p "$b"
-fresh $b/metal || sh tools/macos/metal-bridge.sh $b/metal "$mingw" >/dev/null
-fresh $b/metal-speaker-trial || sh tools/macos/metal-bridge.sh $b/metal-speaker-trial "$mingw" --speaker-trial >/dev/null
+# metal-bridge.sh builds the speaker bridge under its usual name only, so both go where a build from source has them.
+fresh target/metal || sh tools/macos/metal-bridge.sh target/metal "$mingw" >/dev/null
+fresh target/metal-speaker-trial || sh tools/macos/metal-bridge.sh target/metal-speaker-trial "$mingw" --speaker-trial >/dev/null
 
 mkdir -p target/engine-assets
 stage=$(mktemp -d "$root/target/engine-stage.XXXXXX")
@@ -85,7 +84,7 @@ rsync -a --exclude='man' "$wine/share/" "$t/wine-cx/share/"
 cp target/engine-build/x86_64-pc-windows-gnullvm/release/winmac.exe "$t/engine/x86_64-pc-windows-gnullvm/release/"
 cp target/engine-build/release/winmac "$t/engine/release/"
 for name in metal metal-speaker-trial; do
-    rsync -a --exclude='*.dSYM' --exclude='*-test' --exclude='*.tmp*' --exclude='*.h' "$b/$name/" "$t/$name/"
+    rsync -a --exclude='*.dSYM' --exclude='*-test' --exclude='*.tmp*' --exclude='*.h' "target/$name/" "$t/$name/"
 done
 swiftc -swift-version 5 -O tools/macos/prewarm-window.swift -o "$t/prewarm-window"
 

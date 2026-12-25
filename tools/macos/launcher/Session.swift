@@ -103,7 +103,33 @@ final class Session: ObservableObject {
         return engine.version != version
     }
     @Published var installingEngine = false
+    @Published var benchmarking = false
     @Published var engineFailure: String?
+
+    /// Plays a scene with the settings of the app (tools/macos/benchmark.py), which closes the game itself.
+    func startBenchmark(scene: URL, name: String) {
+        guard !running else { return }
+        if let issue = settings.problem(root: root) { error = issue; return }
+        if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
+        // Apple's Python comes with the command line tools; without them this path only offers to install them.
+        let tools = Process()
+        tools.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        tools.arguments = ["-p"]
+        tools.standardOutput = FileHandle.nullDevice
+        tools.standardError = FileHandle.nullDevice
+        guard (try? tools.run()) != nil else { return }
+        tools.waitUntilExit()
+        guard tools.terminationStatus == 0 else {
+            error = "Benchmarks need Apple’s command line tools, for the Python in them. Run xcode-select --install in Terminal, then try again."
+            return
+        }
+        benchmarking = true
+        run(settings.benchmarkProcess(root: root, scene: scene, name: name), setup: false)
+        if !running { benchmarking = false }
+    }
+
+    /// The runner closes the game when it is asked to stop, as at the end of a scene.
+    func stopBenchmark() { if benchmarking { task?.interrupt() } }
 
     /// Installs the ready-built engine (tools/macos/install-engine.sh). Its log is kept in bench-logs like setup's.
     func installEngine(dmg: URL?, replace: Bool) {
@@ -203,6 +229,12 @@ final class Session: ObservableObject {
                     self.running = false
                     self.task = nil
                     self.settingUp = false
+                    if self.benchmarking {
+                        self.benchmarking = false
+                        // The Benchmarks page shows the result, or why there is none.
+                        self.status = proc.terminationStatus == 0 ? "Benchmark finished" : "Benchmark without a score"
+                        return
+                    }
                     if self.installingEngine {
                         self.installingEngine = false
                         // Said in the step itself, where the button to try again is.

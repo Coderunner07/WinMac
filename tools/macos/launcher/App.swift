@@ -27,10 +27,10 @@ struct WinMacApp: App {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case play = "Play", settings = "Settings", controls = "Controls", configs = "Configs"
+    case play = "Play", settings = "Settings", controls = "Controls", configs = "Configs", benchmarks = "Benchmarks"
     case setup = "Setup", switches = "All switches", log = "Log", help = "Help"
     var id: String { rawValue }
-    static let main: [Page] = [.play, .settings, .controls, .configs]
+    static let main: [Page] = [.play, .settings, .controls, .configs, .benchmarks]
     static let tools: [Page] = [.setup, .switches, .log, .help]
     var icon: String {
         switch self {
@@ -38,6 +38,7 @@ enum Page: String, CaseIterable, Identifiable {
         case .settings: "slider.horizontal.3"
         case .controls: "gamecontroller"
         case .configs: "square.grid.2x2"
+        case .benchmarks: "gauge.with.dots.needle.50percent"
         case .setup: "arrow.down.circle"
         case .switches: "switch.2"
         case .log: "text.alignleft"
@@ -115,7 +116,7 @@ struct Launcher: View {
 
     private func item(_ page: Page) -> some View {
         Label(page.rawValue, systemImage: page.icon)
-            .badge(page == .setup && s.needsSetup ? Text("!") : page == .log && s.running ? Text(s.settingUp ? "Setup" : "Playing") : nil)
+            .badge(page == .setup && s.needsSetup ? Text("!") : page == .log && s.running ? Text(s.settingUp ? "Setup" : s.benchmarking ? "Benchmark" : "Playing") : nil)
             .tag(page as Page?)
     }
 
@@ -162,6 +163,7 @@ struct Launcher: View {
                 }
             }
         case .configs: ConfigsPage(s: s)
+        case .benchmarks: BenchmarksPage(s: s) { page = $0 }
         case .setup: PageBody { system }
         case .switches:
             SwitchesPage(s: s) { key in

@@ -493,6 +493,8 @@ private struct Changes: View {
 struct ShareConfigSheet: View {
     let config: SavedConfig
     let client: CommunityClient
+    /// A benchmark result, shared with the settings it was measured at. It takes the place of a typed frame rate.
+    var measured: CommunityClient.Measured?
     let onShared: (String, [String]) -> Void
     @Environment(\.dismiss) private var dismiss
     @AppStorage("communityAuthor") private var author = ""
@@ -524,7 +526,16 @@ struct ShareConfigSheet: View {
                         TextField("What you noticed while you played", text: $note, axis: .vertical).lineLimit(2...4).textFieldStyle(.roundedBorder).labelsHidden()
                     }
                     field("Your name (optional)", "", $author)
-                    field("Average frame rate (optional)", "As the counter showed it", $fps)
+                    if let measured {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack { Text("Result").font(.callout); Tag("Measured by WinMac", color: mint) }
+                            Text(String(format: "%.1f fps", measured.fps)).font(.title2.bold()).monospacedDigit()
+                            Text("In “\(measured.scene)”, version \(measured.sceneVersion)"
+                                 + (measured.low.map { String(format: ". Slowest 5 seconds: %.1f fps", $0) } ?? "")).font(.callout).foregroundStyle(.secondary).wraps()
+                        }
+                    } else {
+                        field("Average frame rate (optional)", "As the counter showed it", $fps)
+                    }
                 }.frame(maxWidth: .infinity)
                 VStack(alignment: .leading, spacing: 12) {
                     Panel(spacing: 8) {
@@ -567,8 +578,8 @@ struct ShareConfigSheet: View {
     private func send() async {
         sending = true
         defer { sending = false }
-        let measured = Double(fps.replacingOccurrences(of: ",", with: "."))
-        if !fps.trimmingCharacters(in: .whitespaces).isEmpty && measured == nil {
+        let typed = Double(fps.replacingOccurrences(of: ",", with: "."))
+        if !fps.trimmingCharacters(in: .whitespaces).isEmpty && typed == nil {
             error = "Enter the frame rate as a number, or leave it empty."
             return
         }
@@ -576,7 +587,8 @@ struct ShareConfigSheet: View {
         do {
             let result = try await client.upload(.init(
                 name: own.isEmpty ? title : own, author: author.trimmingCharacters(in: .whitespaces),
-                note: note, fps: measured, appVersion: version, hardware: MacHardware.hardware, switches: config.switches))
+                note: note, fps: measured?.fps ?? typed, appVersion: version, hardware: MacHardware.hardware, switches: config.switches,
+                result: measured))
             onShared(result.id, result.dropped ?? [])
             dismiss()
         } catch {
