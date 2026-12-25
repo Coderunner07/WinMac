@@ -161,7 +161,7 @@ struct Launcher: View {
                     }
                 }
             }
-        case .configs: PageBody { CommunityPresets(s: s) }
+        case .configs: ConfigsPage(s: s)
         case .setup: PageBody { system }
         case .switches:
             SwitchesPage(s: s) { key in

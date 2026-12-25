@@ -56,7 +56,9 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
         if value == "unset" { return "Not set" }
         if value == "auto" { return "Automatic" }
         if value == "unknown" { return "Not known" }
-        if isToggle { return value == "1" ? "On" : value == "0" ? "Off" : value }
+        // Also with a third choice that is a word, such as swap. In 0 to 3 the numbers are steps.
+        let numbers = Set((choices ?? []).filter { Double($0) != nil })
+        if numbers == ["0", "1"], let word = ["1": "On", "0": "Off"][value] { return word }
         return value.isEmpty ? "Empty" : value
     }
 

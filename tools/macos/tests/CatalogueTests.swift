@@ -1,4 +1,4 @@
-// swiftc tools/macos/{launcher/{Launch,CommunityModel,Catalogue},tests/CatalogueTests}.swift -o target/test-catalogue && target/test-catalogue
+// swiftc tools/macos/{launcher/{Launch,CommunityModel,Catalogue,ConfigFacts},tests/CatalogueTests}.swift -o target/test-catalogue && target/test-catalogue
 import Foundation
 
 @main
@@ -9,6 +9,7 @@ struct CatalogueTests {
         chips(c)
         tabs(c)
         goals(c)
+        facts(c)
         print("Catalogue: \(c.switches.count) switches, \(c.chips.chips.count) chips, settings tabs and goals passed")
     }
 
@@ -54,6 +55,31 @@ struct CatalogueTests {
         precondition(shown.count == Set(shown).count, "an option is on two tabs")
         precondition(Set(shown) == Set(allOptions.map(\.id)), "missing: \(Set(allOptions.map(\.id)).symmetricDifference(shown))")
         precondition(SettingsTab.holding("WINMAC_DRAW_SCALE") == .world && SettingsTab.holding("WINMAC_KEYMAP") == nil)
+    }
+
+    static func facts(_ c: Catalogue) {
+        var mine = Settings()
+        mine.values = ["WINMAC_OUTPUT": "2304x1440", "RAYS": "1", "WINMAC_MOUSE_SENS": "2", "WINMAC_WINE_RUNTIME": "arm64-fex"]
+        mine.extra = ["WINMAC_CONES_SMOOTH": "1"]
+        let list = ConfigFacts.changes(applying: ["WINMAC_OUTPUT": "1280x720", "RAYS": "1", "WINMAC_CROWD_DENSITY": "0.2", "WINMAC_METALFX_FG": "1",
+                                                  "WINMAC_F16_LEAN": "0"], to: mine, in: c)
+        // Hardware rays stay, a value that is the default changes nothing, and controls and the runtime are the player's own.
+        precondition(list.map(\.id) == ["WINMAC_OUTPUT", "WINMAC_CROWD_DENSITY", "WINMAC_F16_LEAN", "WINMAC_CONES_SMOOTH"], "\(list.map(\.id))")
+        precondition(list[0].from == "2304 × 1440 (16:10)" && list[0].to == "1280 × 720" && list[1].to == "20%" && list[1].from == "50% (default)")
+        precondition(list[2].to == "Off" && list[3].from == "On" && list[3].to == "Off (default)" && list[3].name == "Smoother contact shadows")
+        precondition(ConfigFacts.difference(from: mine, to: mine, in: c).isEmpty)
+
+        let shared = builtinConfigs
+        let output = ConfigFacts.popular("WINMAC_OUTPUT", in: shared, catalogue: c)
+        precondition(output.map(\.count).reduce(0, +) == shared.count && output.first!.value == "Default" && output.first!.count == 3, "\(output)")
+        precondition(ConfigFacts.popular("WINMAC_MOUSE_SENS", in: shared, catalogue: c).isEmpty, "controls are not shared")
+        precondition(ConfigFacts.popular("RAYS", in: [], catalogue: c).isEmpty)
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("winmac-cache-\(getpid())/list.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        precondition(ConfigCache.load(from: file).isEmpty)
+        ConfigCache.save(shared, to: file)
+        precondition(ConfigCache.load(from: file) == shared)
     }
 
     static func goals(_ c: Catalogue) {

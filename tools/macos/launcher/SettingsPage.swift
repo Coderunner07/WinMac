@@ -200,12 +200,22 @@ private struct Explanation: View {
 /// The facts about a switch, the same in Settings and All switches.
 struct SwitchFacts: View {
     let info: SwitchInfo
+    /// The last list of shared configs this Mac loaded. Read once: the page is about explaining, not about news.
+    private static let shared = ConfigCache.load()
+
+    private var others: String? {
+        let top = ConfigFacts.popular(info.key, in: Self.shared, catalogue: .app).prefix(3)
+        guard let first = top.first, top.count > 1 || first.value != ConfigFacts.standard else { return nil }
+        return top.map { "\($0.value): \($0.count)" }.joined(separator: ", ") + " of \(Self.shared.count) configs"
+    }
+
     var body: some View {
         let mine = MacHardware.familyNumber
         VStack(alignment: .leading, spacing: 9) {
             Fact("Default", info.label(info.defaultValue(family: mine)))
             if let needs = info.needs { Fact("Needs", needs) }
             Fact("Status", info.status.label)
+            if let others { Fact("Others use", others) }
         }
         // On a line of its own: a name broken with a hyphen could be copied wrongly.
         Text(info.key).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
