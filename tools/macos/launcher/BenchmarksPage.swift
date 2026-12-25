@@ -86,6 +86,10 @@ struct BenchmarksPage: View {
             if let new = store.runs.first(where: { !before.contains($0.id) }) {
                 if new.result.scored { store.b = store.a; store.a = new.id }
                 else { store.message = "The run got no score: " + (new.result.reasons ?? ["it was stopped"]).joined(separator: ". ") }
+            } else if !s.benchmarkStopped {
+                // The runner says why in its last line, for example that the scene's signature is wrong.
+                let why = s.output.split(whereSeparator: \.isNewline).last { !$0.hasPrefix("PHASE") && !$0.hasPrefix("PROGRESS") }
+                store.message = "The benchmark did not run. " + (why.map(String.init) ?? "The log says more.")
             }
         }
         .alert("Play “\(starting?.name ?? "")”?", isPresented: Binding(get: { starting != nil }, set: { if !$0 { starting = nil } })) {

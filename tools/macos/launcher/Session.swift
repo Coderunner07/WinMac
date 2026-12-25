@@ -124,12 +124,18 @@ final class Session: ObservableObject {
             return
         }
         benchmarking = true
+        benchmarkStopped = false
         run(settings.benchmarkProcess(root: root, scene: scene, name: name), setup: false)
         if !running { benchmarking = false }
     }
 
     /// The runner closes the game when it is asked to stop, as at the end of a scene.
-    func stopBenchmark() { if benchmarking { task?.interrupt() } }
+    func stopBenchmark() {
+        guard benchmarking else { return }
+        benchmarkStopped = true
+        task?.interrupt()
+    }
+    private(set) var benchmarkStopped = false
 
     /// Installs the ready-built engine (tools/macos/install-engine.sh). Its log is kept in bench-logs like setup's.
     func installEngine(dmg: URL?, replace: Bool) {

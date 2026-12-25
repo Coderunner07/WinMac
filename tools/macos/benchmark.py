@@ -571,6 +571,11 @@ def follow(proc: subprocess.Popen, log_path: Path, seconds: int, timeout: float)
     return True
 
 
+def folder_name(name: str) -> str:
+    """The part of a run's folder that shows its name. The name itself, as given, is in result.json."""
+    return re.sub(r"[^A-Za-z0-9_.]+", "-", name).strip("-.")[:48] or "run"
+
+
 def write_windows_csv(path: Path, windows: list[dict]) -> None:
     keys = ["frame", "at_s", "fps", "frame_ms", "gpu_ms", "upload_ms", "present_ms",
             "p50_ms", "p95_ms", "p99_ms", "max_ms", "over_100ms", "worst_ms", "hitches", "gpu_errors"]
@@ -594,8 +599,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command != "scene" or not args.scene:
         return refuse("Give a scene: benchmark.py scene <scene.json> --exe <game.exe>")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.name):
-        return refuse("Use a name of letters, digits, - _ or . (up to 64 characters).")
+    args.name = " ".join(args.name.split())
+    if not args.name or len(args.name) > 80 or not args.name.isprintable():
+        return refuse("Give the run a name of up to 80 characters.")
     if not re.fullmatch(r"[1-9][0-9]{2,3}x[1-9][0-9]{2,3}", args.output):
         return refuse("Output size must be WIDTHxHEIGHT, for example 1920x1080.")
     if args.frame_rate != 0 and not 10 <= args.frame_rate <= 240:
@@ -615,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("PHASE preparing", flush=True)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    run_dir = base_dir / scene["id"] / "runs" / f"{stamp}-{args.name}"
+    run_dir = base_dir / scene["id"] / "runs" / f"{stamp}-{folder_name(args.name)}"
     run_dir.mkdir(parents=True, exist_ok=False)
     # The very file that was checked: the one given could change while the game starts.
     played = run_dir / "scene.json"

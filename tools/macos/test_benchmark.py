@@ -175,6 +175,14 @@ class BenchmarkTests(unittest.TestCase):
         result, _ = benchmark.inspect_log(log() + "\nbenchmark end complete\n", SETTINGS)
         self.assertFalse(result["valid"])
 
+    def test_a_run_may_have_any_name(self):
+        """WinMac.app suggests the title of the settings, which has spaces and commas."""
+        self.assertEqual(benchmark.folder_name("1080p, Balanced, hardware rays"), "1080p-Balanced-hardware-rays")
+        self.assertEqual(benchmark.folder_name("../../etc"), "etc")
+        self.assertEqual(benchmark.folder_name("été / ночь"), "t")
+        self.assertEqual(benchmark.folder_name("日本"), "run")
+        self.assertLessEqual(len(benchmark.folder_name("x" * 200)), 48)
+
 
 if __name__ == "__main__":
     unittest.main()
