@@ -12,6 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <assert.h>
 #if WINMAC_HAVE_MTL4
 enum { FIRST = 20, W = 2560, H = 1440, IW = 1728, IH = 972 };
+static int LS = 1; // the HUD layer over the output: 1, or 2 as where the title's UI is larger than the output
 static uint32_t hash(int x, int y) { uint32_t h = x * 374761393u + y * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return h ^ (h >> 16); }
 static float noise(float x, float y, float s)
 {
@@ -161,20 +162,21 @@ static void title_frame(float t, float vx, float vy, id<MTLTexture> src)
     static u64 st[400];
     if (!scene) {
         scene = tex(MTLPixelFormatRG11B10Float, W, H);
-        layer = tex(MTLPixelFormatRGBA8Unorm, W, H);
-        drawn = tex(MTLPixelFormatRGBA8Unorm, W, H);
+        layer = tex(MTLPixelFormatRGBA8Unorm, W * LS, H * LS);
+        drawn = tex(MTLPixelFormatRGBA8Unorm, W * LS, H * LS);
         over = nothing(MTLPixelFormatRG11B10Float);
         encode = nothing(MTLPixelFormatRGB10A2Unorm);
     }
     float *nits = malloc(W * H * 16);
-    uint32_t *hud = malloc(W * H * 4);
+    uint32_t *hud = malloc((size_t)W * H * 4 * LS * LS);
     for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
         float own, g = light(scene_at(x, y, t, vx, vy)) * 10000;
         int e = 0;
         float m = frexpf(fmaxf(g, 1e-4f), &e) * 2; // 1..2
         uint32_t f6 = (uint32_t)(e - 1 + 15) << 6 | (uint32_t)((m - 1) * 64), f5 = (uint32_t)(e - 1 + 15) << 5 | (uint32_t)((m - 1) * 32);
         ((uint32_t *)nits)[y * W + x] = f6 | f6 << 11 | f5 << 22;
-        hud[y * W + x] = (uint32_t)(hud_of(x, y, t, &own) * 255 + 0.5f) << 24;
+        uint32_t a = (uint32_t)(hud_of(x, y, t, &own) * 255 + 0.5f) << 24;
+        for (int j = 0; j < LS; ++j) for (int i = 0; i < LS; ++i) hud[(size_t)(y * LS + j) * W * LS + x * LS + i] = a;
     }
     fill(scene, nits);
     fill(drawn, hud);
@@ -189,7 +191,7 @@ static void title_frame(float t, float vx, float vy, id<MTLTexture> src)
         st[n] = K_PASS | 53ull << 16;
         o[0] = words_of(k == 1 ? layer : k == 3 ? src : scene);
         o[2] = k == 1;
-        o[48] = W; o[49] = H; o[50] = o[51] = 1;
+        o[48] = k == 1 ? W * LS : W; o[49] = k == 1 ? H * LS : H; o[50] = o[51] = 1;
         n += 53;
         if (k > 1) {
             st[n] = K_RENDER_PIPELINE | 3ull << 16; st[n + 1] = words_of(k == 2 ? over : encode); n += 3;
@@ -199,7 +201,7 @@ static void title_frame(float t, float vx, float vy, id<MTLTexture> src)
         if (k == 1) {
             st[n] = K_COPY_TEXTURE | 16ull << 16;
             o = st + n + 1;
-            o[0] = words_of(drawn); o[6] = W; o[7] = H; o[8] = 1; o[9] = words_of(layer);
+            o[0] = words_of(drawn); o[6] = W * LS; o[7] = H * LS; o[8] = 1; o[9] = words_of(layer);
             n += 16;
         }
     }
@@ -209,7 +211,12 @@ static void title_frame(float t, float vx, float vy, id<MTLTexture> src)
 }
 int main(int argc, char **argv)
 {
-    (void)argv; setbuf(stdout, NULL);
+    setbuf(stdout, NULL);
+    if (argc > 2) LS = atoi(argv[2]);
+    // The title's UI size over its output: the same, larger in the same shape (16:10 seen in play), and what is no HUD layer.
+    assert(fg_scene_layer_size(2560, 1440, 2560, 1440) && fg_scene_layer_size(3840, 2400, 2304, 1440));
+    assert(fg_scene_layer_size(3840, 2160, 2560, 1440) && fg_scene_layer_size(3840, 2160, 1366, 768) && fg_scene_layer_size(3840, 2400, 1280, 800));
+    assert(!fg_scene_layer_size(3840, 2160, 2304, 1440) && !fg_scene_layer_size(1344, 840, 2304, 1440) && !fg_scene_layer_size(2048, 2048, 1920, 1080));
     if (@available(macOS 26.0, *)) @autoreleasepool {
         static u64 words[3];
         struct init_args ia = {.abi = ABI, .completion = (u64)(uintptr_t)words, .errors = (u64)(uintptr_t)(words + 1), .gpu_ns = (u64)(uintptr_t)(words + 2), .flags = 1};
@@ -249,7 +256,8 @@ int main(int argc, char **argv)
         for (int i = 0; i < IW * IH; ++i) z[i] = 0.02f;
         fill(fg_depth_r32f, z);
         static const float speed[][2] = {{3, 1}, {12, -4}, {24, 8}, {48, 16}, {110, 30}};
-        for (int s = 0; s < 5; ++s) {
+        const int first = LS > 1 ? 4 : 0; // the larger layer: the fastest motion only
+        for (int s = first; s < 5; ++s) {
             float vx = speed[s][0], vy = speed[s][1];
             __fp16 *m = malloc(IW * IH * 4);
             for (int i = 0; i < IW * IH; ++i) { m[2 * i] = -vx * IW / W; m[2 * i + 1] = -vy * IH / H; }
@@ -271,7 +279,7 @@ int main(int argc, char **argv)
                 show(layer, pipe, src);
                 // Neither the first frame after a gap nor the one after a slow frame is MetalFX's, and none is left out.
                 // The very first pictures are without the scene (its size is not known yet): one more frame to start its history.
-                if (f > -FIRST + (!s ? 2 : 0)) assert(fg_was_projected && fg_project_ready);
+                if (f > -FIRST + (s == first ? 2 : 0)) assert(fg_was_projected && fg_project_ready);
             }
             uint32_t *got = read_back(fg_interp_out), *want = summed(0.5f, 1, vx, vy);
             double e[7];
@@ -300,3 +308,6 @@ TEST
     -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/t"
 env WINMAC_METALFX_FG_HITCH_SKIP=1 WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METAL4_CMD=1 WINMAC_METAL_CACHE=0 \
     WINMAC_METALFX_FG_SCENE=1 "$tmp/t" --table 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
+# A HUD layer twice the output, as with a 3840x2400 UI over a smaller picture.
+env WINMAC_METALFX_FG_HITCH_SKIP=1 WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METAL4_CMD=1 WINMAC_METAL_CACHE=0 \
+    WINMAC_METALFX_FG_SCENE=1 "$tmp/t" --table 2 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
