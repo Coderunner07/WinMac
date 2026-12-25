@@ -203,10 +203,13 @@ say "Metal Shader Converter (arm64) ready at $MSC_LIB"
 # available, else auto-detecting your Apple Development identity & provisioning profile).
 WINE_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
 # A build made with another set of Wine patches (build-wine-arm64.sh stamps it) is brought up to date; only what they
-# change compiles again. Without a stamp it cannot be told, and the build stays.
+# change compiles again. Without a stamp it cannot be told, and the build stays, unless its sound driver is older than
+# coreaudio-z-timer-and-level.patch (winmac.sh warns of that one).
 WINE_PATCHES=("$ROOT"/tools/macos/patches-wine12/*.patch(N))
 WINE_PATCHES_STAMP="$ALIAS/target/wine-arm64-src/.winmac-patches-sha"
 wine_patches_current() {
+  local driver="$WINE_DIR/lib/wine/aarch64-unix/winecoreaudio.so"
+  [[ ! -f $driver ]] || grep -a -q WINMAC_AUDIO_LEVEL "$driver" || return 1
   [[ ! -f $WINE_PATCHES_STAMP ]] || (( ! ${#WINE_PATCHES} )) ||
     [[ $(<"$WINE_PATCHES_STAMP") == "$(cat "${WINE_PATCHES[@]}" | shasum -a 256 | awk '{print $1}')" ]]
 }
