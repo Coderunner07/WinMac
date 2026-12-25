@@ -43,6 +43,8 @@ struct SetupSteps: View {
     private var engineReady: Bool { !s.engineOutdated && !s.checks.contains { !$0.1 } }
     private var hasToolkit: Bool { toolkit != nil || engineReady }
     private var gameReady: Bool { !s.settings.exe.isEmpty && s.settings.problem(root: root) == nil }
+    /// Everything is there but the Wine that the settings name, for example after moving to a new folder.
+    private var runtimeMissing: Bool { current == 4 && s.settings.wineArm64 && !s.arm64Installed }
     /// The step that is open: 0 to 3, or 4 when all is done.
     private var current: Int { !engineReady && !macReady ? 0 : !hasToolkit ? 1 : !engineReady ? 2 : !gameReady ? 3 : 4 }
 
@@ -51,14 +53,20 @@ struct SetupSteps: View {
             if root.path.contains("/AppTranslocation/") || !fm.isReadableFile(atPath: root.appendingPathComponent("setup.sh").path) {
                 SetupGuide(s: s, part: .source) { open(.log) }
             } else {
-                Text(current == 4 ? "Everything is ready" : engineReady ? "One thing is left" : "Set up your Mac").font(.title2.bold())
+                Text(runtimeMissing ? "Native ARM64 Wine is missing" : current == 4 ? "Everything is ready" : engineReady ? "One thing is left" : "Set up your Mac").font(.title2.bold())
                 Text(current == 4 ? "You can change any part below."
                      : "You can stop at any point. WinMac goes on where you were.").foregroundStyle(.secondary)
                 step(0, "Check this Mac", done: engineReady || macReady, note: macNote) { macStep }
                 step(1, "Get Apple’s Game Porting Toolkit", done: hasToolkit, note: engineReady ? "Its files are in the engine" : toolkit?.lastPathComponent ?? "You download it from Apple") { toolkitStep }
                 step(2, "Install the engine", done: engineReady, note: engineNote) { engineStep }
                 step(3, "Choose your game", done: gameReady, note: gameReady ? s.settings.exe : "Your own copy") { gameStep }
-                if current == 4 {
+                if runtimeMissing {
+                    Panel(spacing: 10) {
+                        line("Your settings use Native ARM64 Wine, and it is not installed in this folder", false)
+                        Text("Install it under Optional parts below, or play with Rosetta 2, which is ready.").foregroundStyle(.secondary).wraps()
+                        Button("Play with Rosetta 2") { s.settings.values[wineRuntime.id] = nil }.buttonStyle(Primary())
+                    }
+                } else if current == 4 {
                     HStack {
                         Button("Go to Play") { open(.play) }.buttonStyle(Primary())
                         Button("Install the engine again…") { replace = true }.disabled(s.running)
