@@ -51,5 +51,28 @@ curl -s -o /dev/null -X POST "$B/v1/admin/configs/$id" -H 'authorization: Bearer
 ok "$(curl -s -X POST "$B/v1/configs/$id/report" -H "x-winmac-install: $C" -d '{"reason":"broken"}' | j 'd["reported"]')" True "report accepted"
 ok "$(curl -s "$B/v1/admin/reported" -H 'authorization: Bearer test-admin' | j 'd["configs"][0]["reasons"]')" broken "admin sees report reasons"
 ok "$(curl -s -X DELETE "$B/v1/configs/$id" -H "x-winmac-install: $A" | j 'd["deleted"]')" "$id" "owner deletes"
+res=$(curl -s -X POST "$B/v1/configs" -H "x-winmac-install: $C" -H 'content-type: application/json' \
+  -d '{"name":"Measured","fps":99,"hardware":{"chip":"M5 Pro","ramGB":24},"switches":{"RAYS":"1","WINMAC_HDR":"1"},"result":{"scene":"test-scene","sceneVersion":1,"fps":27.23,"low":25.1,"p99":50.9,"gpuMs":36.5,"hitches":2,"seconds":60}}')
+ok "$(echo "$res" | j 'd["fps"], d["fpsSource"], d["result"]["scene"], d["result"]["low"]')" "27.2 measured test-scene 25.1" "a result decides the frame rate"
+curl -s -o /dev/null -X DELETE "$B/v1/configs/$(echo "$res" | j 'd["id"]')" -H "x-winmac-install: $C"
+
+# Scenes: made up here, so the test needs no scene of ours. send <version> <name> [admin key]
+send() {
+  python3 - "$1" "$2" <<'PY' | curl -s -o /dev/null -w '%{http_code}' -X POST "$B/v1/admin/scenes" -H "authorization: Bearer ${3:-test-admin}" -d @-
+import json, sys
+file = json.dumps({"format": 1, "id": "test-scene", "version": int(sys.argv[1]), "name": sys.argv[2], "seconds": 60,
+                   "clock": "15:00", "weather": "clear"}, indent=1)
+print(json.dumps({"scene": file, "signature": "-----BEGIN SSH SIGNATURE-----\nU1NI\n-----END SSH SIGNATURE-----\n"}))
+PY
+}
+ok "$(send 1 One wrong)" 401 "a scene needs the admin key"
+ok "$(send 1 One)" 201 "admin adds a scene"
+ok "$(send 1 Other)" 409 "a version cannot become another file"
+ok "$(send 1 One)" 201 "the same file again is fine"
+ok "$(send 2 Two)" 201 "a newer version"
+ok "$(curl -s "$B/v1/scenes" | j '[(s["version"], s["name"], s["bytes"] > 50) for s in d["scenes"] if s["id"] == "test-scene"]')" "[(2, 'Two', True)]" "only the newest version is listed"
+ok "$(curl -s "$B/v1/scenes/test-scene" | j 'd["version"], json.loads(d["scene"])["name"], d["signature"][:14]')" "2 Two -----BEGIN SSH" "a scene comes with its file and signature"
+ok "$(curl -s -X DELETE "$B/v1/admin/scenes/test-scene" -H 'authorization: Bearer test-admin' | j 'd["hidden"]')" test-scene "admin hides a scene"
+ok "$(curl -s -o /dev/null -w '%{http_code}' "$B/v1/scenes/test-scene")" 404 "a hidden scene is gone"
 ok "$(curl -s -o /dev/null -w '%{http_code}' "$B/")" 200 "browse page served"
 exit "$failed"
