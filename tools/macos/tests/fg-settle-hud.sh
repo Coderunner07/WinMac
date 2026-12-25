@@ -281,6 +281,8 @@ int main(int argc, char **argv)
             assert(fg_made_layered && fg_was_projected);
             // Beside and behind the HUD it is as good as on the open background.
             assert(e[0] < 5 && e[1] < 0.6 && e[2] < e[0] + 3 && e[3] < 5 && e[4] < 5 && e[5] < 3);
+            // The split alone leaves the fastest reflection at about 91 code values.
+            if (vx == 110) assert(e[6] < 55);
             free(got); free(want); free(m);
         }
         free(z);

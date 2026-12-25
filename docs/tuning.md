@@ -540,8 +540,18 @@ Requesting HDR does not mean the display accepted it. If the scene is not recogn
 the usual interpolation path is available. If projection declines a split frame and
 the interpolator cannot use its HUD, the real picture can repeat. After eight such
 refusals the scene path backs off for 60 HDR presents and then tries again.
+With a separated scene, fast road motion is extrapolated from nearby samples instead of
+snapping back at the screen edge. The generated frame checks whether shadows and
+reflections move with the surface behind them. It prefers a local estimate when
+both rendered pictures contradict that motion. This can soften a moving detail or
+mistake a repeating pattern for a stationary one. It does not remove reflections.
+
 Coverage costs one byte per output pixel plus a pass. No frame-rate improvement is claimed.
 Run `sh tools/macos/tests/fg-settle-hud.sh` for a synthetic 10-bit comparison.
+In the synthetic 110×30 pixel motion case, mean absolute error over the reflection
+region fell from 90.6 to 41.5 on a scale of 1023 compared with scene separation alone.
+This measures a drawn pattern, not gameplay or FPS. `sh tools/macos/tests/fg-settle.sh`
+also checks a receding plane, drifting reflections and repeating lane marks.
 
 ### Switching frame generation during play
 
