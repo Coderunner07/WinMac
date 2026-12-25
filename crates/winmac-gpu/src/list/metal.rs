@@ -3384,6 +3384,60 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
     Ok((textures, records, need_barrier, scope))
 }
 
+/// The textures `groups` take out of unordered access, once each.
+///
+/// # Safety
+/// Each group's `records` is null or `count` records of its kind.
+unsafe fn group_written(groups: &[BarrierGroup]) -> Vec<This> {
+    const UNORDERED: u32 = 0x10;
+    let mut out: Vec<This> = Vec::new();
+    for g in groups.iter().filter(|g| g.kind == GROUP_TEXTURE && !g.records.is_null() && g.count <= RECORDS_READ) {
+        for i in 0..g.count as usize {
+            // SAFETY: `g.count` records; the accesses before and after are the third and fourth words.
+            let (before, after, resource) = unsafe {
+                let base = g.records.add(i * TEXTURE_RECORD.0);
+                (
+                    base.add(8).cast::<u32>().read_unaligned(),
+                    base.add(12).cast::<u32>().read_unaligned(),
+                    base.add(TEXTURE_RECORD.1).cast::<This>().read_unaligned(),
+                )
+            };
+            if before & UNORDERED != 0
+                && after & UNORDERED == 0
+                && after != BARRIER_ACCESS_NO_ACCESS
+                && !resource.is_null()
+                && !out.contains(&resource)
+            {
+                out.push(resource);
+            }
+        }
+    }
+    out
+}
+
+/// The depth textures `groups` take out of unordered access, to be brought up to date from their writable twins
+/// ([`Recording::use_depth_twin`]), as [`barrier`] does for a transition. It cannot wait for the texture's next
+/// use: a shader may read it by an index into the heap, which no list sees. The title fills its lamps' shadow
+/// maps with a dispatch and reads them so; a map nothing was drawn into afterwards kept what it held before.
+///
+/// `WINMAC_DEPTH_TWIN_GROUPS=0` leaves them as they are.
+///
+/// # Safety
+/// As [`group_written`]; the resources named are live.
+unsafe fn group_twins(groups: &[BarrierGroup]) -> Vec<(Arc<MetalTexture>, bool)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WINMAC_DEPTH_TWIN_GROUPS").as_deref() != Ok("0")) {
+        return Vec::new();
+    }
+    // SAFETY: the caller's.
+    unsafe { group_written(groups) }
+        .into_iter()
+        .filter_map(crate::metal::texture::texture)
+        .filter(|t| format::has_depth(t.format) && t.depth_twin().is_some())
+        .map(|t| (t, true))
+        .collect()
+}
+
 /// mac, `WINMAC_METAL_BARRIER_REACH=1` (off unless set; needs `WINMAC_METAL_SCOPED_BARRIERS`): a barrier the
 /// title asks for with barrier groups is about the textures and buffers it names. Metal's barriers are about
 /// stages, so each made the next dispatch wait for every one before it, about 690 times a frame, most of
@@ -3572,37 +3626,41 @@ fn after_group_census(p: &crate::pipeline::metal::MetalPipeline, group: (u64, u6
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     GROUP_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    if !barrier_groups_read() || count == 0 || count > GROUPS_READ || groups.is_null() {
+    if count == 0 || count > GROUPS_READ || groups.is_null() {
         barrier(this, 0, std::ptr::null());
         return;
     }
     // SAFETY: the title passes `count` groups, each with its records.
-    let read = unsafe {
-        group_textures(std::slice::from_raw_parts(
-            groups.cast::<BarrierGroup>(),
-            count as usize,
-        ))
-    };
-    match read {
-        Err(why) => barrier_apply(this, Some(why), true, None, false, &[], Vec::new(), false, false),
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+    // SAFETY: as above; the textures it names are live.
+    let twins = unsafe { group_twins(groups) };
+    if !barrier_groups_read() {
+        barrier_apply(this, Some("barrier: groups not read"), true, None, false, &[], twins, false, false);
+        return;
+    }
+    // SAFETY: as above.
+    match unsafe { group_textures(groups) } {
+        Err(why) => barrier_apply(this, Some(why), true, None, false, &[], twins, false, false),
         Ok((textures, records, need_barrier, scope)) => {
             GROUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
             GROUP_COUNTS[2].fetch_add(records[0], Ordering::Relaxed);
             GROUP_COUNTS[3].fetch_add(records[1], Ordering::Relaxed);
-            if !need_barrier && barrier_groups_filter() {
+            let twinned = !twins.is_empty();
+            if !need_barrier && !twinned && barrier_groups_filter() {
                 GROUP_COUNTS[4].fetch_add(1, Ordering::Relaxed);
                 return;
             }
             if need_barrier {
                 AFTER_GROUP.with(|g| g.set(Some((records[0], records[1], scope))));
             }
-            let scoped = barrier_groups_scoped().then_some(scope);
+            // The copies out of the twins wait for the writes and are waited for: a barrier about every stage.
+            let scoped = (barrier_groups_scoped() && !twinned).then_some(scope);
             // The open pass ends as it did (keeping it open across calls that name none of its targets was
             // measured: no fewer passes a frame). A clear waits for the next pass on its target, and no pass
             // is open while one waits (a clear ends it): whatever reads the target runs the clear first, a
             // pass that opens, a dispatch, a copy, the segment's end. A barrier reads nothing, so a clear of
             // a texture it names goes on waiting.
-            barrier_apply(this, None, true, scoped, need_barrier && barrier_reach(), &textures, Vec::new(), true, true);
+            barrier_apply(this, None, true, scoped, need_barrier && !twinned && barrier_reach(), &textures, twins, true, true);
         }
     }
 }
@@ -5022,6 +5080,69 @@ mod tests {
                 assert_eq!(&out[out.len() - 4..], &[0x78, 0x56, 0x34, 0x12]);
             }
         }
+    }
+
+    /// A texture record with accesses `before` and `after`, both sides compute.
+    fn access_record(resource: usize, before: u32, after: u32) -> [u8; 64] {
+        let mut r = [0u8; 64];
+        r[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        r[4..8].copy_from_slice(&0x80u32.to_le_bytes());
+        r[8..12].copy_from_slice(&before.to_le_bytes());
+        r[12..16].copy_from_slice(&after.to_le_bytes());
+        r[24..32].copy_from_slice(&resource.to_le_bytes());
+        r
+    }
+
+    /// The textures a group takes out of unordered access, once each: not those that go into it, stay in it or
+    /// are let go of.
+    #[test]
+    fn barrier_groups_name_the_textures_written_unordered() {
+        let textures = [
+            access_record(0x1000, 0x10, 0x80), // written, then read by shaders
+            access_record(0x2000, 0x80, 0x10), // read, then written
+            access_record(0x3000, 0x10, 0x10), // written, then written
+            access_record(0x4000, 0x10, BARRIER_ACCESS_NO_ACCESS),
+            access_record(0x5000, 0x10, 0x20), // written, then a depth target
+            access_record(0x1000, 0x10, 0x80),
+            access_record(0, 0x10, 0x80),
+        ]
+        .concat();
+        let groups = [
+            BarrierGroup { kind: GROUP_BUFFER, count: 1, records: textures.as_ptr() },
+            BarrierGroup { kind: GROUP_TEXTURE, count: 7, records: textures.as_ptr() },
+            BarrierGroup { kind: GROUP_TEXTURE, count: 0, records: std::ptr::null() },
+        ];
+        // SAFETY: the records above.
+        assert_eq!(unsafe { group_written(&groups) }, [0x1000 as This, 0x5000 as This]);
+    }
+
+    /// A depth texture written through its twin is copied from it by the group that takes it out of unordered
+    /// access, once; a colour texture has no twin to copy from.
+    #[test]
+    fn barrier_groups_bring_a_depth_texture_up_to_date() {
+        use crate::metal::texture::TWIN;
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED barrier_groups_bring_a_depth_texture_up_to_date: no Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
+            return;
+        }
+        let depth = test_texture(16, 16, 55, 1); // DXGI_FORMAT_D16_UNORM
+        let colour = test_texture(16, 16, 28, 1); // DXGI_FORMAT_R8G8B8A8_UNORM
+        let records = [access_record(depth as usize, 0x10, 0x80), access_record(colour as usize, 0x10, 0x80)].concat();
+        let groups = [BarrierGroup { kind: GROUP_TEXTURE, count: 2, records: records.as_ptr() }];
+        // SAFETY: the records above, of live textures.
+        let twins = unsafe { group_twins(&groups) };
+        let texture = crate::metal::texture::texture(depth).expect("depth metal texture");
+        assert_eq!(twins.len(), 1);
+        assert!(Arc::ptr_eq(&twins[0].0, &texture) && twins[0].1);
+
+        let mut r = Recording::default();
+        r.use_depth_twin(&texture, TWIN, true);
+        assert!(r.current.stream.is_empty(), "a write to the twin copies nothing");
+        r.use_depth_twin(&twins[0].0, crate::metal::texture::DEPTH, false);
+        let copied = r.current.stream.words().len();
+        assert!(copied > 0, "the depth texture is behind its twin");
+        r.use_depth_twin(&twins[0].0, crate::metal::texture::DEPTH, false);
+        assert_eq!(r.current.stream.words().len(), copied, "it is up to date");
     }
 
     /// Barrier groups as the title builds them: the textures named, once each; a buffer record names no
