@@ -414,6 +414,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_METALFX_FG_PASS_CAPTURE` | off | Set `1` to track render passes (`>= 640×360`) writing `Depth32Float[_Stencil8]` and `RG16Float` motion-vector targets so MetalFX Frame Generation (`WINMAC_METALFX_FG=1`) can run even when the title does not invoke FidelityFX (`K_TEMPORAL_UPSCALE`), such as RAGE `type 6`. Snapshots targets ahead of any overwriting pass (or during `present()` when intact). Distinct from `WINMAC_METALFX_FG_FALLBACK`. Not measured on any Apple family yet. |
 | `WINMAC_METALFX_FG_REVERSE_Z` | auto | Optional `0` or `1` override for the reverse-Z depth convention inferred by `WINMAC_METALFX_FG_PASS_CAPTURE=1`. Pairs with `WINMAC_METALFX_FG_MV_SCALE` (`sx,sy`) if motion-vector scaling needs tuning. Not measured on any Apple family yet. |
 | `WINMAC_METALFX_FG_PROJECT` | `1` | [Motion projection](#projected-frames) for the frame between two rendered pictures. Apple family 10 GPUs only: other GPUs keep MetalFX interpolation whatever this is set to. Requires frame generation. `0` goes back to MetalFX interpolation. |
+| `WINMAC_METALFX_FG_SCENE` | `0` | Opt into projected HDR10 with a [separate HUD](#hdr10-with-a-separate-hud). Requires Apple family 10 and the Metal 4 presenter; measured on M5 Pro only. |
 | `WINMAC_METALFX_FG_SETTLE` | `1` | Apple family 10 only, with `WINMAC_METALFX_FG_PROJECT=1` on the Metal 4 presenter; other GPUs keep MetalFX. Every generated frame is made by one step that checks each motion against both rendered frames, in place of MetalFX interpolation, projection and the colour guard: far less tearing in the shadow under the car, at poles and at overhead wires. The road behind the car is taken from the picture that shows it, in the light of its place, so the pale outline of the car's shadow at the bottom edge is gone lane lines reach the bumper, and no ring in the shape of the car stands on the road. The title darkens the picture towards its edges, more so at speed; that is measured in every frame and evened out. GPU time a generated frame, in one drive on an M5 Pro: about 2.2 ms against 3.3 of MetalFX (and 0.45 of projection, which made a quarter of the frames, the slow ones). The car's shadow on dirt can still break up, and at very high speed a faint cut can show near the bottom edge. `0` goes back; `swap`: 8 s with it, marked by a green dot at the top middle, and 8 s without, to compare. |
 | `WINMAC_METALFX_FG_UI_SPLIT` | off (on with `WINMAC_METALFX_FG_PROJECT=1`) | Opt-in, macOS 26+. Not measured per Apple family: on M5 (family 10) an FG-on run with it on by default was 0.8 fps slower, and each frame the HUD pass is not found restarts the interpolator's history. Decouples single-plane HUD composite splitting from `WINMAC_METALFX_FG_PROJECT` so native `MTLFXFrameInterpolator` receives a clean pre-UI `colorTexture` and post-UI `uiTexture` (`uiTextureComposited = YES`) on all Apple Silicon GPUs when the title blends its HUD onto the backbuffer in a final single-quad pass. Set `1` to enable (always on when `WINMAC_METALFX_FG_PROJECT=1`). |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
@@ -518,6 +519,41 @@ If memory is tight or textures turn to coloured noise:
 **Water and fog.** `WINMAC_WATER_FIX` and `WINMAC_FOG_FIX` come from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), ported in `crates/winmac-shader/src/emit/water.rs`: stretches of a program's console code are replaced before translation, and only in the program whose code has the length and hash looked for; the resolve's fallback loads get the ray-ID test the program makes everywhere else. The first start after a change of either switch translates those programs again.
 
 **Screen effects.** The last four rows are screen-effect rows from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), from Darner, ported in `crates/winmac-shader/src/emit/postfx.rs`: the console code of a program is patched before translation, and only where it has exactly the shape looked for. A switch that is off translates only the programs it changes again, under keys of their own; every other program keeps its translation. In WinMac.app they are **Graphics → Screen effects**, and a change applies on the next start. To check a cache's programs: `WINMAC_TEST_POSTFX_DIR=<cache>/shader-containers cargo test --release -p winmac-shader --lib postfx::tests::real_containers -- --ignored --nocapture`.
+
+### HDR10 with a separate HUD
+
+Applies to: Apple family 10 (M5), measured on M5 Pro only, macOS 26 or newer.
+With `WINMAC_METALFX_FG_SCENE=1` the Metal 4 presenter looks for the scene in linear light,
+the transparent HUD layer, their blend and the final PQ picture, in order. It takes the scene
+and coverage just before the blend. Only the generated picture is changed: under a translucent
+HUD it adds the uncovered part of the scene change in linear light. An opaque HUD stays as drawn.
+
+Example from a 24 GB M5 Pro, Series X, 1440p Quality (1728×972 motion and depth):
+
+```sh
+WINMAC_GPU=metal WINMAC_CONSOLE=series-x WINMAC_OUTPUT=2560x1440 WINMAC_UPSCALER_MODE=quality \
+WINMAC_HDR=1 WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_METALFX_FG=1 \
+WINMAC_METALFX_FG_PROJECT=1 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_SCENE=1 \
+RAYS=1 RAYS_PLUS=1 tools/macos/repro-native.sh "/path/to/the executable.exe"
+```
+
+Check for HDR10 output, `FG scene: frames are made without the HUD` and `ui_split=1`.
+Requesting HDR does not mean the display accepted it. If the scene is not recognized,
+the usual interpolation path is available. If projection declines a split frame and
+the interpolator cannot use its HUD, the real picture can repeat. After eight such
+refusals the scene path backs off for 60 HDR presents and then tries again.
+With a separated scene, fast road motion is extrapolated from nearby samples instead of
+snapping back at the screen edge. The generated frame checks whether shadows and
+reflections move with the surface behind them. It prefers a local estimate when
+both rendered pictures contradict that motion. This can soften a moving detail or
+mistake a repeating pattern for a stationary one. It does not remove reflections.
+
+Coverage costs one byte per output pixel plus a pass. No frame-rate improvement is claimed.
+Run `sh tools/macos/tests/fg-settle-hud.sh` for a synthetic 10-bit comparison.
+In the synthetic 110×30 pixel motion case, mean absolute error over the reflection
+region fell from 90.6 to 41.5 on a scale of 1023 compared with scene separation alone.
+This measures a drawn pattern, not gameplay or FPS. `sh tools/macos/tests/fg-settle.sh`
+also checks a receding plane, drifting reflections and repeating lane marks.
 
 ### Switching frame generation during play
 
