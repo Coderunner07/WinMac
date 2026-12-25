@@ -61,13 +61,8 @@ struct BenchmarksPage: View {
     private func run(_ id: String?) -> BenchmarkRun? { store.runs.first { $0.id == id } }
 
     var body: some View {
-        PageBody {
-            if let message = store.message {
-                HStack { Text(message).wraps(); Spacer(); Button("OK") { store.message = nil } }
-                    .padding(12).background(warning.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
-            }
-            if s.benchmarking { running } else { scenes }
-            results
+        GeometryReader { space in
+            page(wide: space.size.width > 620)
         }
         .inspector(isPresented: $inspector) {
             comparison.inspectorColumnWidth(min: 280, ideal: 320, max: 420)
@@ -106,6 +101,17 @@ struct BenchmarksPage: View {
                     store.message = "Shared with its result. You find it under Configs."
                 }
             }
+        }
+    }
+
+    private func page(wide: Bool) -> some View {
+        PageBody {
+            if let message = store.message {
+                HStack { Text(message).wraps(); Spacer(); Button("OK") { store.message = nil } }
+                    .padding(12).background(warning.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+            }
+            if s.benchmarking { running } else { scenes }
+            results(wide: wide)
         }
     }
 
@@ -167,7 +173,7 @@ struct BenchmarksPage: View {
 
     // MARK: Results
 
-    @ViewBuilder private var results: some View {
+    @ViewBuilder private func results(wide: Bool) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Heading("Results")
             Spacer()
@@ -179,13 +185,13 @@ struct BenchmarksPage: View {
             VStack(spacing: 0) {
                 ForEach(store.runs.prefix(40)) { run in
                     if run.id != store.runs.first?.id { Divider().padding(.leading, 16) }
-                    row(run)
+                    row(run, wide: wide)
                 }
             }.card()
         }
     }
 
-    private func row(_ run: BenchmarkRun) -> some View {
+    private func row(_ run: BenchmarkRun, wide: Bool) -> some View {
         let r = run.result
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -196,8 +202,10 @@ struct BenchmarksPage: View {
             Spacer(minLength: 8)
             if r.scored {
                 number(r.fps, "fps", bold: true)
-                number(r.windows?.fps_min, "slowest 5 s")
-                number(r.windows?.gpu_ms_mean, "GPU ms")
+                if wide {
+                    number(r.windows?.fps_min, "slowest 5 s")
+                    number(r.windows?.gpu_ms_mean, "GPU ms")
+                }
                 Picker("Compare", selection: Binding(
                     get: { store.a == run.id ? "a" : store.b == run.id ? "b" : "" },
                     set: { value in
