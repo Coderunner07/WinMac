@@ -48,6 +48,12 @@ enum ConfigFacts {
             .sorted { (place[$0.id] ?? .max, $0.name) < (place[$1.id] ?? .max, $1.name) }
     }
 
+    /// What the player set away from the defaults, without the controls: first what a goal would decide, then the rest.
+    static func own(_ settings: Settings, in catalogue: Catalogue) -> (goal: [SettingChange], others: [SettingChange]) {
+        let list = difference(from: Settings(), to: settings, in: catalogue).filter { !ConfigMapping.personal.contains($0.id) }
+        return (list.filter { Goal.managed.contains($0.id) }, list.filter { !Goal.managed.contains($0.id) })
+    }
+
     /// What the shared configs choose for one setting: the default's share, then the most common other values.
     static func popular(_ key: String, in configs: [CommunityConfig], catalogue: Catalogue) -> [(value: String, count: Int)] {
         guard !configs.isEmpty, !ConfigMapping.personal.contains(key), ConfigMapping.shareable(key) else { return [] }

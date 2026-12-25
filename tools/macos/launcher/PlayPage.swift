@@ -63,7 +63,8 @@ struct PlayPage: View {
             Spacer(minLength: 0)
             Text(game).font(.system(size: 34, weight: .bold)).lineLimit(1).truncationMode(.middle).foregroundStyle(.white)
             Text(s.running ? s.status : s.needsSetup ? "Finish the setup first. It is a one-time job."
-                 : s.settings.exe.isEmpty ? "WinMac plays a copy of the game that you own." : "Ready to play.")
+                 : s.settings.exe.isEmpty ? "WinMac plays a copy of the game that you own."
+                 : "Ready to play with \(Goal.current(s.settings).map { "the goal “\($0.name)”" } ?? "your own settings").")
                 .foregroundStyle(.white.opacity(0.85))
             HStack(spacing: 14) {
                 Button(action: play) {
@@ -83,12 +84,14 @@ struct PlayPage: View {
     private var goals: some View {
         let current = Goal.current(s.settings)
         let pick = recommended
+        let own = ConfigFacts.own(s.settings, in: .app)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Heading("How should it run?")
                 Spacer()
                 Button("Change single settings") { open(.settings) }.buttonStyle(.link)
             }
+            if current == nil { ownCard(own) }
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 4), spacing: 12) {
                 ForEach(Goal.all) { goal in
                     let on = goal == current
@@ -112,9 +115,45 @@ struct PlayPage: View {
                     .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
-            Text(kept ?? (current == nil ? "You chose your own settings. " + pick.why : pick.why))
-                .font(.callout).foregroundStyle(.secondary).wraps()
+            // A goal decides nine settings. What the player changed besides them stays, and is said here.
+            if let current, !own.others.isEmpty {
+                HStack(spacing: 8) {
+                    Tag(own.others.count == 1 ? "1 setting of your own" : "\(own.others.count) settings of your own", color: mint)
+                    Text("on top of \(current.name): \(Self.names(own.others))").font(.callout).lineLimit(1).truncationMode(.tail)
+                }.help(own.others.map(\.name).joined(separator: ", "))
+            }
+            Text(kept ?? pick.why).font(.callout).foregroundStyle(.secondary).wraps()
         }
+    }
+
+    private static func names(_ list: [SettingChange]) -> String {
+        list.prefix(3).map(\.name).joined(separator: ", ") + (list.count > 3 ? " and \(list.count - 3) more" : "")
+    }
+
+    /// Shown, as chosen, while the settings are none of the goals: else nothing here would say what the game runs with.
+    private func ownCard(_ own: (goal: [SettingChange], others: [SettingChange])) -> some View {
+        let all = own.goal + own.others
+        return Button { open(.settings) } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(mint).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text("Your own settings").font(.headline)
+                        Tag("In use", color: mint)
+                    }
+                    Text(ConfigTitle.of(ConfigMapping.switches(from: s.settings))).font(.callout)
+                    if !all.isEmpty {
+                        Text((all.count == 1 ? "1 setting is" : "\(all.count) settings are") + " not at the default: " + Self.names(all))
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 8)
+                Text("Change").foregroundStyle(mint)
+                Image(systemName: "chevron.right").foregroundStyle(mint).accessibilityHidden(true)
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).card(selected: true)
+        }
+        .buttonStyle(.plain).help(all.map { "\($0.name): \($0.to)" }.joined(separator: "\n")).accessibilityAddTraits(.isSelected)
     }
 
     /// Choosing a goal replaces nine settings. A mix of the player's own is kept under Configs first.
@@ -146,7 +185,8 @@ struct PlayPage: View {
             }
             check(controllers == 0 ? "No controller connected. Keyboard and mouse work" : controllers == 1 ? "Controller connected" : "\(controllers) controllers connected",
                   symbol: controllers == 0 ? "keyboard" : nil)
-            if let largest = apps.first {
+            // While the game runs it is itself the largest of them.
+            if !s.running, let largest = apps.first {
                 check(apps.count == 1 ? "\(largest.name) uses \(largest.size) of memory"
                       : "\(apps.count) open apps use \(OpenApp(id: 0, name: "", bytes: apps.map(\.bytes).reduce(0, +)).size) of memory", good: false)
                 Button("Review open apps…") { showApps = true }

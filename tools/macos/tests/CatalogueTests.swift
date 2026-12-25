@@ -70,6 +70,11 @@ struct CatalogueTests {
         precondition(list[2].to == "Off" && list[3].from == "On" && list[3].to == "Off (default)" && list[3].name == "Smoother contact shadows")
         precondition(ConfigFacts.difference(from: mine, to: mine, in: c).isEmpty)
 
+        // The Play page names what is the player's own, and leaves the controls out of it.
+        let own = ConfigFacts.own(mine, in: c)
+        precondition(own.goal.map(\.id) == ["WINMAC_OUTPUT", "RAYS"] && own.others.map(\.id) == ["WINMAC_CONES_SMOOTH"], "\(own)")
+        precondition(ConfigFacts.own(Settings(), in: c).goal.isEmpty && ConfigFacts.own(Settings(), in: c).others.isEmpty)
+
         let shared = builtinConfigs
         let output = ConfigFacts.popular("WINMAC_OUTPUT", in: shared, catalogue: c)
         precondition(output.map(\.count).reduce(0, +) == shared.count && output.first!.value == "Default" && output.first!.count == 3, "\(output)")
