@@ -28,7 +28,7 @@ for family in 1007 1008 1009 1010; do
 done
 
 {
-    printf '%s\n' '#import <Metal/Metal.h>' '#import <MetalFX/MetalFX.h>' '#include <assert.h>' '#include <math.h>' '#include <stdio.h>' 'static id<MTLDevice> device;' 'static id present_linear_pipeline;'
+    printf '%s\n' '#import <Metal/Metal.h>' '#import <MetalFX/MetalFX.h>' '#include <assert.h>' '#include <stdio.h>' 'static id<MTLDevice> device;' 'static id present_linear_pipeline;'
     sed -n '/^static BOOL present_linear(/,/^}/p' tools/metal/bridge/layer-hud.h
     # The Objective-C source is embedded in the bridge's build script.
     sed -n '/^static id<MTLFXSpatialScaler> fx_scaler;/,/^}/p' tools/macos/metal-bridge.sh
@@ -52,8 +52,8 @@ int main(void)
         assert(LINEAR(2, nil, 1920, 1079));   // one side is enough
         assert(LINEAR(2, nil, 960, 540));     // half size: nearest would drop every other row
         assert(LINEAR(2, nil, 3024, 1701));   // MetalFX refused an uneven enlargement
-        assert(!LINEAR(2, nil, 1920, 1080));  // the same size and whole multiples: nearest is exact
-        assert(!LINEAR(2, nil, 3840, 2160));
+        assert(!LINEAR(2, nil, 1920, 1080));  // the same size: nearest is exact
+        assert(LINEAR(2, nil, 3840, 2160));   // refused at a whole multiple: as the generated frames
         assert(!LINEAR(2, out, 3024, 1701));  // MetalFX did the scaling
         assert(LINEAR(1, nil, 1920, 1080));   // linear and nearest stay as asked for
         assert(!LINEAR(0, nil, 1512, 850));
