@@ -180,7 +180,7 @@ if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi
 
-# Leave the running app intact when the player starts setup from its System page.
+# Leave the running app intact when the player starts setup from its Setup page.
 if [[ ${WINMAC_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
   say "building the macOS launcher"
   if bash "./Build Launcher.command"; then

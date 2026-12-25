@@ -206,7 +206,7 @@ struct CommunityPresets: View {
             }
             if !store.online {
                 Text("The community list cannot be reached, so the built-in configs are shown. Prefer and share need a connection.")
-                    .font(.callout).foregroundStyle(.orange)
+                    .font(.callout).foregroundStyle(warning)
             }
             if store.configs.isEmpty && !store.loading {
                 Panel {
@@ -242,9 +242,9 @@ struct CommunityPresets: View {
             }
             HStack(spacing: 6) {
                 pill(c.chipTag, color: mint)
-                pill(c.ramTag, color: .orange)
+                pill(c.ramTag, color: warning)
                 if let macos = c.hardware.macos { pill("macOS " + macos, color: .secondary) }
-                if let fps = c.fps { pill(String(format: "%g fps", fps), color: .orange) }
+                if let fps = c.fps { pill(String(format: "%g fps", fps), color: warning) }
             }
             lineBox(c.line)
             if !c.note.isEmpty {
@@ -327,7 +327,7 @@ struct CommunityPresets: View {
         return Panel {
             HStack(spacing: 8) {
                 Text(c.name).font(.title3.bold())
-                if c.backup { pill("Backup", color: .orange) }
+                if c.backup { pill("Backup", color: warning) }
                 if c.sharedID != nil { pill("Shared", color: mint) }
                 Spacer()
                 Text(c.created.formatted(date: .abbreviated, time: .shortened)).foregroundStyle(.secondary)
@@ -358,7 +358,7 @@ struct CommunityPresets: View {
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
-            .background(ink.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func copyButton(id: String, text: String) -> some View {
@@ -422,7 +422,7 @@ struct ShareConfigSheet: View {
             Text(SwitchLine.format(config.switches))
                 .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                .background(ink.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             Text("Shared publicly with macOS \(MacHardware.macOS). Controls, folders and paths are never shared. Do not add links, file hashes or build numbers: the server refuses them.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let error { Text(error).foregroundStyle(.red) }

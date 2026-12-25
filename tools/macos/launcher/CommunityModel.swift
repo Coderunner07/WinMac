@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 
 // Community configs: launch settings that players share, with the Mac they measured them on. The list lives on
 // the community server (tools/community); the built-in sets below are shown when it cannot be reached.
@@ -35,6 +36,22 @@ enum MacHardware {
 
     /// Installed memory in whole gigabytes, matching what the Play page shows.
     static var ramGB: Int { Int(ProcessInfo.processInfo.physicalMemory >> 30) }
+
+    /// The Mac's own name, e.g. "MacBook Pro (14-inch, M5 Pro)", from the device tree. Empty when macOS does not say.
+    static let model: String = {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+        guard entry != 0 else { return "" }
+        defer { IOObjectRelease(entry) }
+        let data = IORegistryEntryCreateCFProperty(entry, "product-name" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Data
+        return data.map { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } ?? ""
+    }()
+
+    /// The kind of Mac without its size and chip, e.g. "MacBook Pro".
+    static var kind: String { model.components(separatedBy: " (").first ?? "" }
+
+    /// Every Apple Silicon MacBook Air is without a fan; the other Macs with these chips have one.
+    static var fanless: Bool { kind == "MacBook Air" }
 
     static var macOS: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion

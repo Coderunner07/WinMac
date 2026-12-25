@@ -21,7 +21,7 @@ WinMac for Apple Silicon • First launch
    folder you extracted), and open WinMac.app again:
        xattr -dr com.apple.quarantine ~/Desktop/WinMac
 
-4. Follow the System page to install prerequisites and choose your own
+4. Follow the Setup page to install prerequisites and choose your own
    Apple Game Porting Toolkit .dmg. The first build takes about an hour
    and needs about 15 GB free. Keep WinMac open while setup runs.
 

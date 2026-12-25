@@ -245,9 +245,9 @@ struct SetupGuide: View {
                     row("Out of date: its sound can start to stutter while you play. Update takes a few minutes, up to 20.", false)
                 }
                 if crossArch {
-                    row("Installed with Apple CrossArchitecture.framework. Choose Native ARM64 (CrossArch) under Performance → Wine runtime.", true)
+                    row("Installed with Apple CrossArchitecture.framework. Choose Native ARM64 (CrossArch) under Settings → Speed and memory → Wine runtime.", true)
                 } else {
-                    row("Installed with FEX-darwin. Choose Native ARM64 (FEX) under Performance → Wine runtime.", true)
+                    row("Installed with FEX-darwin. Choose Native ARM64 (FEX) under Settings → Speed and memory → Wine runtime.", true)
                     Text("Optional: add Apple Game Porting Toolkit 4.0 beta 4+ .dmg to upgrade from FEX to Apple CrossArchitecture.framework.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -374,10 +374,10 @@ struct SetupGuide: View {
                 else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
             }
             if installed {
-                row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
+                row("Installed. Settings → Upscaler uses FSR 4 Lite unless you choose another."
                     + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
                 if !s.fsrReducedGrid {
-                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
+                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Settings → Upscaler.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else if !recent {
@@ -389,7 +389,7 @@ struct SetupGuide: View {
                     Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
                 } else {
                     Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
-                         + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Graphics → Upscaler."))
+                         + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Settings → Upscaler."))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let info = prerequisites, !info.metal {
@@ -489,7 +489,7 @@ struct SetupGuide: View {
 
     func row(_ label: String, _ ready: Bool) -> some View {
         Label(label, systemImage: ready ? "checkmark.circle.fill" : "exclamationmark.triangle")
-            .foregroundStyle(ready ? mint : .orange)
+            .foregroundStyle(ready ? mint : warning)
     }
 
     func command(_ text: String) -> some View {

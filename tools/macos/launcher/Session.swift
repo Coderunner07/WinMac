@@ -7,7 +7,7 @@ let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
 WinMac translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
 
-To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipelines (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
+To avoid in-game pipeline stutters altogether, use Settings → Speed and memory → Prepare all (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
 """
 
 @MainActor
@@ -138,7 +138,7 @@ final class Session: ObservableObject {
     func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
-        if needsSetup { error = "Missing components. See System for setup instructions."; return }
+        if needsSetup { error = "Missing components. See Setup for what is left to do."; return }
         run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
@@ -150,13 +150,13 @@ final class Session: ObservableObject {
     var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64) }
     var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
-    /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
+    /// The optional FSR 4 upscaler, from the Setup page. Its log is kept in bench-logs like setup's.
     func installFSR() {
         guard !running else { return }
         run(Settings.fsrProcess(root: root), setup: true)
     }
 
-    /// The optional Native ARM64 Wine runtime, from the System page. Its log is kept in bench-logs like setup's.
+    /// The optional Native ARM64 Wine runtime, from the Setup page. Its log is kept in bench-logs like setup's.
     func installARM64() {
         guard !running else { return }
         run(Settings.arm64SetupProcess(root: root, dmg: arm64Dmg ?? dmg, signedLoader: arm64Loader, profile: arm64Profile), setup: true)
@@ -185,7 +185,7 @@ final class Session: ObservableObject {
                     self.task = nil
                     self.settingUp = false
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
-                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Session for details.\n\n" + String(self.output.suffix(450)) }
+                    if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Log for details.\n\n" + String(self.output.suffix(450)) }
                 }
             }
             try p.run()
