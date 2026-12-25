@@ -16,10 +16,16 @@ CREATE TABLE IF NOT EXISTS configs (
   prefers    INTEGER NOT NULL DEFAULT 0,
   reports    INTEGER NOT NULL DEFAULT 0,
   hidden     INTEGER NOT NULL DEFAULT 0,
-  verified   INTEGER NOT NULL DEFAULT 0  -- tested by the maintainer
+  verified   INTEGER NOT NULL DEFAULT 0, -- tested by the maintainer
+  model      TEXT,              -- "MacBook Air"; NULL when not known (this and the next: migrations/0002-hardware.sql)
+  fanless    INTEGER,           -- 1 = no fan, 0 = has one, NULL = not known
+  gpu_cores  INTEGER,
+  app_version TEXT,             -- the WinMac version it was shared from
+  fps_source TEXT NOT NULL DEFAULT 'typed'  -- 'typed' by the player, or 'measured'
 );
 CREATE INDEX IF NOT EXISTS configs_preferred ON configs (hidden, prefers DESC, created_at DESC);
 CREATE INDEX IF NOT EXISTS configs_new ON configs (hidden, created_at DESC);
+CREATE INDEX IF NOT EXISTS configs_fps ON configs (hidden, fps DESC);
 CREATE INDEX IF NOT EXISTS configs_owner ON configs (owner, created_at);
 
 CREATE TABLE IF NOT EXISTS prefers (

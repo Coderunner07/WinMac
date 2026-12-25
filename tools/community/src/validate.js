@@ -1,7 +1,8 @@
 // Validation for community launcher configs. Pure functions, tested by test/validate.test.js.
 //
 // A config is one machine's launch switches plus who measured it on what:
-//   { name, author?, note?, fps?, hardware: { chip?, ramGB?, macos? }, switches: { KEY: "value" } }
+//   { name, author?, note?, fps?, appVersion?, hardware: { chip?, ramGB?, macos?, model?, gpuCores? },
+//     switches: { KEY: "value" } }
 // The switches are what the launcher passes to the game (the same KEY='value' line a player can paste in front
 // of a launch script), so every value must stay safe to paste into a shell.
 
@@ -11,6 +12,9 @@ const KEY = /^(RAYS|RAYS_PLUS|WINEMSYNC|WINMAC_[A-Z0-9_]{1,48})$/;
 const VALUE = /^[A-Za-z0-9._%:,+-]*$/;
 const CHIP = /^M([1-9][0-9]?)( Pro| Max| Ultra)?$/;
 const MACOS = /^[1-9][0-9](\.[0-9]{1,2}){0,2}$/;
+const APP_VERSION = /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/;
+// The kinds of Mac with Apple Silicon. Only the MacBook Air has no fan.
+const MODELS = new Set(["MacBook Air", "MacBook Pro", "Mac mini", "iMac", "Mac Studio", "Mac Pro"]);
 
 // Paths, the player's own game folder and switches that only describe this machine's install: never shared.
 const PRIVATE_KEY = /_(DIR|PATH|FILE|ROOT|LOG|URL|EXE)$/;
@@ -104,12 +108,39 @@ export function validateConfig(body, terms = []) {
   const fps = body.fps == null || body.fps === "" ? null : Number(body.fps);
   if (fps !== null && !(fps > 0 && fps <= 240)) throw new Error("fps must be between 0 and 240");
 
+  // The app fills these in. A kind of Mac or a version this server does not know yet must not stop a share.
+  const model = MODELS.has(hw.model) ? hw.model : null;
+  const cores = Number(hw.gpuCores);
+  const gpuCores = Number.isInteger(cores) && cores >= 5 && cores <= 200 ? cores : null;
+  const appVersion = APP_VERSION.test(String(body.appVersion ?? "")) ? String(body.appVersion) : null;
+
   const { switches, dropped } = normalizeSwitches(body.switches, terms);
   return {
     name, author, note, chip, family: familyOf(chip), ramGB, macos,
+    model, fanless: model === null ? null : model === "MacBook Air", gpuCores, appVersion,
     fps: fps === null ? null : Math.round(fps * 10) / 10,
     switches, dropped,
   };
+}
+
+const SIZES = { "1280x720": "720p", "1664x936": "936p", "1920x1080": "1080p", "2560x1440": "1440p", "3840x2160": "4K" };
+const RAYS = { 1: "hardware rays", compute: "compute rays", hybrid: "hybrid rays" };
+
+/**
+ * What a config is, from its switches: "1080p, Balanced, hardware rays". Players name configs after themselves or
+ * their Mac, so lists show this first. The app has the same rule (ConfigTitle in CommunityModel.swift), and
+ * test/titles.json holds both to it.
+ */
+export function configTitle(switches) {
+  const output = switches.WINMAC_OUTPUT || "1920x1080";
+  const mode = switches.WINMAC_UPSCALER_MODE || "balanced";
+  const parts = [
+    SIZES[output] ?? output.replace("x", " × "),
+    mode === "quality" ? "Quality" : mode === "balanced" || mode === "58%" ? "Balanced" : mode,
+    RAYS[switches.RAYS] ?? "no rays",
+  ];
+  if (switches.WINMAC_CONSOLE === "series-x") parts.push("Series X");
+  return parts.join(", ");
 }
 
 /** The one-line form players paste in front of a launch script. Values are already shell-safe. */

@@ -1,6 +1,6 @@
 // Community launcher configs for WinMac: a Cloudflare Worker over one D1 database.
 //
-//   GET    /v1/configs?sort=match|preferred|new&chip=M5 Pro&ram=24&family=10&limit=&offset=&mine=1
+//   GET    /v1/configs?sort=match|preferred|new|old|fps&chip=M5 Pro&ram=24&family=10&limit=&offset=&mine=1
 //   GET    /v1/configs/:id
 //   POST   /v1/configs                 upload (JSON body, see validate.js)
 //   DELETE /v1/configs/:id             the uploader removes their own config
@@ -12,7 +12,7 @@
 // Players are anonymous: the launcher sends a random install id (X-WinMac-Install). Only its SHA-256 is stored,
 // and addresses only as an HMAC with the IP_SALT secret, to limit uploads and repeated prefers from one network.
 
-import { validateConfig, blockedTerms, switchLine, INSTALL_ID } from "./validate.js";
+import { validateConfig, blockedTerms, switchLine, configTitle, INSTALL_ID } from "./validate.js";
 
 const REPORTS_TO_HIDE = 5;
 const UPLOADS_PER_DAY = { install: 5, ip: 15 };
@@ -66,10 +66,16 @@ function present(row, mineHash) {
   return {
     id: row.id,
     name: row.name,
+    title: configTitle(switches),
     author: row.author,
     note: row.note,
-    hardware: { chip: row.chip, family: row.family, ramGB: row.ram_gb, macos: row.macos },
+    hardware: {
+      chip: row.chip, family: row.family, ramGB: row.ram_gb, macos: row.macos,
+      model: row.model, fanless: row.fanless === null ? null : !!row.fanless, gpuCores: row.gpu_cores,
+    },
     fps: row.fps,
+    fpsSource: row.fps === null ? null : row.fps_source,
+    appVersion: row.app_version,
     switches,
     line: switchLine(switches),
     prefers: row.prefers,
@@ -82,7 +88,7 @@ function present(row, mineHash) {
 
 async function list(url, env, who) {
   const p = url.searchParams;
-  const sort = ["match", "preferred", "new"].includes(p.get("sort")) ? p.get("sort") : "preferred";
+  const sort = ["match", "preferred", "new", "old", "fps"].includes(p.get("sort")) ? p.get("sort") : "preferred";
   const limit = Math.min(Math.max(parseInt(p.get("limit") ?? "50", 10) || 50, 1), 100);
   const offset = Math.min(Math.max(parseInt(p.get("offset") ?? "0", 10) || 0, 0), 5000);
   const chip = (p.get("chip") ?? "").replace(/^Apple /, "").slice(0, 20);
@@ -104,6 +110,8 @@ async function list(url, env, who) {
   let score = "0";
   const scoreArgs = [];
   if (sort === "new") order = "c.created_at DESC";
+  if (sort === "old") order = "c.created_at ASC";
+  if (sort === "fps") order = "c.fps IS NULL, c.fps DESC, c.prefers DESC";
   if (sort === "match") {
     score = "(CASE WHEN c.chip = ? THEN 8 WHEN c.family = ? THEN 4 WHEN c.chip IS NULL THEN 2 ELSE 0 END)"
       + " + (CASE WHEN c.ram_gb = ? THEN 3 WHEN c.ram_gb IS NULL THEN 1 ELSE 0 END)";
@@ -146,10 +154,11 @@ async function upload(request, env, who) {
 
   const id = newId();
   await env.DB.prepare(
-    `INSERT INTO configs (id, name, author, note, chip, family, ram_gb, macos, fps, switches, owner, ip, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    `INSERT INTO configs (id, name, author, note, chip, family, ram_gb, macos, fps, switches, owner, ip, created_at,
+       model, fanless, gpu_cores, app_version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .bind(id, c.name, c.author, c.note, c.chip, c.family, c.ramGB, c.macos, c.fps, switches, who.install, who.ip,
-      Math.floor(Date.now() / 1000)).run();
+      Math.floor(Date.now() / 1000), c.model, c.fanless === null ? null : Number(c.fanless), c.gpuCores, c.appVersion).run();
   const created = await one(env, id, who);
   const out = await created.json();
   return json({ ...out, dropped: c.dropped }, 201);
