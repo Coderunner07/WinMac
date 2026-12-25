@@ -1,10 +1,11 @@
 //! The defaults of the switches that name the title's shader programs:
 //! `WINMAC_UAV_SIZE_LEVEL0`, `WINMAC_HALVES_WHOLE_WAVE_LDS`,
-//! `WINMAC_NO_DEPTH_WRITE`, `WINMAC_TEXTURE_BACK`, and the program
-//! `WINMAC_EXPOSURE_REALTIME` changes. They come from the user's title
-//! profile (its `[shaders]`, which `apps/winmac` gives here at start), else
-//! from the values built in, until every profile carries them; a switch set
-//! in the environment wins over both.
+//! `WINMAC_TEXTURE_BACK`, and the program `WINMAC_EXPOSURE_REALTIME`
+//! changes. They come from the user's title profile (its `[shaders]`, which
+//! `apps/winmac` gives here at start), else from the values built in, until
+//! every profile carries them; a switch set in the environment wins over
+//! both. `WINMAC_NO_DEPTH_WRITE` is opt-in via the environment variable only
+//! (never auto-enabled from defaults or profiles).
 //!
 //! Given once, before the first shader is translated; until then (and in a
 //! process that gives none, such as a test) no switch has a default and no
@@ -35,7 +36,7 @@ pub fn built_in() -> Defaults {
              11276d0c8bbe180a"
                 .into(),
         ),
-        no_depth_write: Some("edc1cad8ffb79bc9".into()),
+        no_depth_write: None,
         // The water's four kinds (`crate::texback`), and the phone camera's photo: the title draws it into a
         // 960x536 R8G8B8A8_UNORM texture of a linear layout and encodes the gallery's JPEG from that memory on the
         // CPU, which read zeros (black photos) while the texels stayed in the host texture.
@@ -97,7 +98,8 @@ mod tests {
     fn the_built_in_values_are_what_the_switches_take() {
         let d = built_in();
         let hashes = |v: &Option<String>| v.as_deref().unwrap().split(',').all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(hashes(&d.uav_size_level0) && hashes(&d.halves_whole_wave_lds) && hashes(&d.no_depth_write));
+        assert!(hashes(&d.uav_size_level0) && hashes(&d.halves_whole_wave_lds));
+        assert_eq!(d.no_depth_write, None);
         assert_eq!(d.halves_whole_wave_lds.unwrap().split(',').count(), 7);
         let back = crate::texback::parse(d.texture_back.as_deref()).unwrap();
         // What `1` stands for (the water's kinds), and the phone camera's photo.
