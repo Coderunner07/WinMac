@@ -109,7 +109,7 @@ impl Lights {
                 if let Some(id) = active.take() {
                     call(n, Native::ResetJunction, &[id], 0);
                 }
-            } else if seconds < 12. && active.is_none() {
+            } else if (seconds < 12. || signal.time < scene.drive_from) && active.is_none() {
                 let place = |[x, y]: [f32; 2]| vector([x, y, 2.]);
                 let [a, b] = place(signal.center);
                 let mut id = 0u64;
@@ -246,13 +246,12 @@ fn reset_movement(n: &Natives<'_>, ped: Ped) {
 }
 
 /// Pushes the player toward `to`, as the stick and as a speed: animations alone drift from the clock.
-fn go(n: &Natives<'_>, ped: Ped, at: Place, to: Place, ahead: Option<[f32; 2]>, yaw: f32, pad: &mut Pad) {
+fn go(n: &Natives<'_>, ped: Ped, at: Place, to: Place, running: bool, ahead: Option<[f32; 2]>, yaw: f32, pad: &mut Pad) {
     let (dx, dy) = (to[0] - at[0], to[1] - at[1]);
-    let running = ahead.is_some();
     let scale = (dx.hypot(dy) / if running { 6. } else { 4.5 }).max(0.35).recip();
     let (mut vx, mut vy) = (dx * scale, dy * scale);
     if let Some([ux, uy]) = ahead {
-        // Never slower than 2 m/s along the path, or a jump would stop short of its obstacle.
+        // Not slower than 2 m/s until the jump is over, or it would stop short of its obstacle.
         let along = vx * ux + vy * uy;
         if along < 2. {
             vx += (2. - along) * ux;
@@ -299,8 +298,10 @@ fn walk(n: &Natives<'_>, ped: Ped, scene: &Scene, t: f32, at: Place, hands: &mut
     }
     if hands.boarding.is_none() && t < scene.board.1 {
         let to = if t >= scene.board.0 { scene.door } else { Scene::step(&scene.walk, t + 0.35) };
-        let ahead = scene.running(t).then(|| heading(&scene.walk, t)).flatten();
-        go(n, ped, at, to, ahead, yaw, &mut pad);
+        let running = scene.running(t);
+        let jumping = scene.jump.is_some() && hands.jump.is_none_or(|start| t - start < 2.4);
+        let ahead = if running && jumping { heading(&scene.walk, t) } else { None };
+        go(n, ped, at, to, running, ahead, yaw, &mut pad);
     }
     controls(Some(pad));
 }
@@ -472,7 +473,8 @@ impl Run {
         // The entry animation can put the player at the seat a few ticks before the title says so.
         let depart = scene.drive_from - 0.2;
         self.lights.advance(n, scene, t);
-        self.traffic.reserve(n, self.ped, car, scene, (depart, leave.min(scene.seconds)), t);
+        // From before the player reaches the door: they would get into another vehicle that stopped beside this one.
+        self.traffic.reserve(n, self.ped, car, scene, (scene.board.0 - 4., depart, leave.min(scene.seconds)), t);
         if scene.run.iter().any(|&(_, end)| last < end && t >= end) || (last < scene.board.0 && t >= scene.board.0) {
             reset_movement(n, self.ped);
         }
@@ -542,7 +544,7 @@ impl Run {
             // Look where the path goes, a little down as a player does.
             let view = heading(path, t).map(|[x, y]| ((-x).atan2(y), -0.08));
             let yaw = self.hands.follow(view, dt, forward, &mut pad);
-            go(n, self.ped, at, Scene::step(path, t + 0.35), None, yaw, &mut pad);
+            go(n, self.ped, at, Scene::step(path, t + 0.35), false, None, yaw, &mut pad);
         }
         controls(Some(pad));
         Ok(())
