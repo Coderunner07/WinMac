@@ -36,6 +36,12 @@ struct BenchmarkTests {
         precondition(Comparison(a: get("a"), b: get("stopped")).title == "No score to compare")
         precondition(Comparison(a: get("a"), b: get("a")).title == "Choose two different runs")
 
+        var one = BenchmarkResult(), two = BenchmarkResult()
+        precondition(one.menuDifferences(from: two).isEmpty)
+        one.menu = ["frame_generation": "on", "taa": "0"]
+        two.menu = ["frame_generation": "off", "taa": "0", "motion_blur": "off"]
+        precondition(one.menuDifferences(from: two) == ["frame generation: on, instead of off", "motion blur: default, instead of off"])
+
         var p = BenchmarkProgress(output: "PHASE preparing\nPHASE loading\nnoise PHASE done\n")
         precondition(p.phase == .loading && p.fraction == nil)
         p = BenchmarkProgress(output: "PHASE measuring\nPROGRESS 15 60\nPROGRESS 30 60\n")

@@ -46,6 +46,8 @@ struct BenchmarkResult: Codable, Equatable {
     var scene: Scene?
     /// Every switch the run was given, as it was.
     var switches: [String: String]?
+    /// The choices saved in the game's F10 menu, which the run copied with the saves.
+    var menu: [String: String]?
     var app_version: String?
     /// Seconds into the scene, and the frame rate of the five seconds that end there.
     var series: [[Double]]?
@@ -80,6 +82,16 @@ enum BenchmarkStore {
                   let result = try? JSONDecoder().decode(BenchmarkResult.self, from: data) else { return nil }
             return BenchmarkRun(id: run.path, folder: run, result: result)
         }.sorted { ($0.result.utc ?? "") > ($1.result.utc ?? "") }
+    }
+}
+
+extension BenchmarkResult {
+    /// F10 choices that are not the same in two runs, in words. They count as settings, but are not in the app's.
+    func menuDifferences(from other: BenchmarkResult) -> [String] {
+        guard let mine = menu, let theirs = other.menu else { return [] }
+        return Set(mine.keys).union(theirs.keys).filter { mine[$0] != theirs[$0] }.sorted().map {
+            "\($0.replacingOccurrences(of: "_", with: " ")): \(mine[$0] ?? "default"), instead of \(theirs[$0] ?? "default")"
+        }
     }
 }
 

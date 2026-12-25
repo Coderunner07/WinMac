@@ -300,6 +300,11 @@ struct BenchmarksPage: View {
                     Text("\(change.to), instead of \(change.from)")
                 }.font(.callout).help(change.id)
             }
+            let menu = a.result.menuDifferences(from: b.result)
+            if !menu.isEmpty {
+                Text("In the F10 menu, A had").font(.headline)
+                ForEach(menu, id: \.self) { Text($0).font(.callout).wraps() }
+            }
             if a.result.app_version != b.result.app_version {
                 Text("The runs are of different WinMac versions: \(a.result.app_version ?? "unknown") and \(b.result.app_version ?? "unknown").")
                     .font(.callout).foregroundStyle(warning).wraps()
