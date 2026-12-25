@@ -11,7 +11,7 @@ mod vehicle;
 #[path = "world.rs"]
 mod world;
 
-use super::{COOLDOWN, Scene, WARMUP, distance, scene};
+use super::{COOLDOWN, Scene, WARMUP, scene};
 use anyhow::{Result, ensure};
 use native::{Cells, Native, Natives};
 use std::sync::{
