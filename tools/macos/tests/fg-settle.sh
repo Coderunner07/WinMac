@@ -52,7 +52,7 @@ static int still_car(id<MTLDevice> d, id<MTLLibrary> lib)
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     int32_t fl[4] = { W / 16, H / 16, 2, 0 };
     [ce setComputePipelineState:run];
-    [ce setTextures:t withRange:NSMakeRange(0, 8)];
+    [ce setTextures:t withRange:NSMakeRange(0, 8)]; [ce setTexture:t[4] atIndex:8];
     [ce setBuffer:mid offset:0 atIndex:0]; [ce setBytes:&a length:sizeof a atIndex:1]; [ce setBuffer:camera offset:0 atIndex:2];
     [ce setBuffer:field offset:0 atIndex:3]; [ce setBuffer:scene offset:0 atIndex:4]; [ce setBytes:fl length:sizeof fl atIndex:5];
     [ce dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
