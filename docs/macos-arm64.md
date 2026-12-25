@@ -8,7 +8,7 @@ If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command t
 |---|---|---|
 | Wine host | CrossOver x86_64 Wine (Rosetta 2) | Upstream Wine 12 (`arm64`, zero Rosetta) |
 | x86-64 translation | Rosetta 2 | Apple `CrossArchitecture.framework` (GPTK 4.0 beta 4+) or FEX-darwin |
-| `winmac.exe` | `x86_64-pc-windows-gnullvm` | the same with CrossArchitecture; `arm64ec-pc-windows-msvc` with FEX, or with `WINMAC_ARM64EC=1` |
+| `winmac.exe` | `x86_64-pc-windows-gnullvm` | `arm64ec-pc-windows-msvc` (auto-enabled) |
 | Metal bridge | `target/metal/x86_64-unix/winmac_metal.so` | `target/metal-arm64/aarch64-unix/winmac_metal.so` |
 | Metal Shader Converter | D3DMetal (`x86_64`-only) | Standalone Apple MSC (`/usr/local/lib/libmetalirconverter.dylib`, universal `arm64`) |
 
@@ -24,7 +24,7 @@ From the command line, run the guided setup script from the top of the repositor
 tools/macos/setup-arm64.sh
 ```
 
-Just like `./setup.sh`, **you can run it as many times as you like**: completed steps are skipped automatically. It installs Homebrew tools, sets up Rust `x86_64-pc-windows-gnullvm` and `arm64ec-pc-windows-msvc`, downloads and checksum-verifies `llvm-mingw`, fetches Microsoft's ARM64EC SDK import libraries, checks your signing certificate and provisioning profile, builds ARM64 Wine 12 + FEX, stages Apple CrossArchitecture.framework if GPTK 4.0 beta 4+ is in `~/Downloads`, builds `target/metal-arm64`, and smoke-tests `winmac.exe --version`.
+Just like `./setup.sh`, **you can run it as many times as you like**: completed steps are skipped automatically. It installs Homebrew tools, sets up Rust `arm64ec-pc-windows-msvc`, downloads and checksum-verifies `llvm-mingw`, fetches Microsoft's ARM64EC SDK import libraries, checks your signing certificate and provisioning profile, builds ARM64 Wine 12 + FEX, stages Apple CrossArchitecture.framework if GPTK 4.0 beta 4+ is in `~/Downloads`, builds `target/metal-arm64`, and smoke-tests `winmac.exe --version`.
 
 Whenever an Apple sign-in step is missing, the script stops with exact numbered instructions (including **your Mac's exact Provisioning UDID**) and picks up right where it left off when you run `tools/macos/setup-arm64.sh` again.
 
@@ -129,7 +129,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 |---|---|
 | `WINMAC_WINE_ARM64=1` | Opt into native ARM64 Wine (`target/wine-arm64/bin/wine` or `~/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine`) in `winmac.sh`, `repro-native.sh`, and `test-wine.sh` |
 | `WINMAC_ARM64_TRANSLATOR` | `auto` (prefers CrossArchitecture when `libcrossarchitecture.dll` is installed), `crossarch`, or `fex` |
-| `WINMAC_ARM64EC=1\|0` | Which `winmac.exe` runs under ARM64 Wine: `1` the ARM64EC one (needs the cached ARM64EC SDK + Rust target), `0` the x86-64 one. Unset: x86-64 with CrossArchitecture, since the sound stuttered with ARM64EC there (Apple family 10, M5 Pro; cause not known yet), and ARM64EC with FEX, where the two were not compared. A setup made before 25 Dec 2026 lacks the tools for the x86-64 one and keeps ARM64EC, with a line that says so, until `tools/macos/setup-arm64.sh` has run once more |
+| `WINMAC_ARM64EC=1\|0` | Auto-enabled when `WINE` is `arm64` and the cached ARM64EC SDK + Rust target exist; set `0` to run x86-64 `winmac.exe` under FEX/CrossArch |
 | `WINMAC_BRIDGE_ARCH` | `arm64` or `x86_64` for `tools/macos/metal-bridge.sh` (auto-selected in `repro-native.sh`) |
 | `WINMAC_ARM64EC_SDK` | Override cached ARM64EC SDK path (default `~/Library/Caches/winmac-macos-arm64/arm64ec-sdk`) |
 | `WINMAC_LLVM_MINGW` | Override `llvm-mingw` root (default `target/llvm-mingw`) |

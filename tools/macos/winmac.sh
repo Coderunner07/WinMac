@@ -53,21 +53,10 @@ if [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ "$WINE_IS_ARM64" = 0 ]; then
     exit 1
 fi
 SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"
-# Which winmac.exe runs under ARM64 Wine, unless WINMAC_ARM64EC says. With CrossArchitecture the x86-64 one, as under
-# Rosetta: the sound stuttered with the ARM64EC one (Apple family 10, M5 Pro). With FEX, not compared, the ARM64EC one as
-# before; and also where the tools that build the x86-64 one are missing (an ARM64 setup made before 25 Dec 2026).
-if [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ]; then
-    _rustlib="$(rustc --print sysroot 2>/dev/null)/lib/rustlib"
-    if [ -f "$SDK_DIR/crt/lib/arm64ec/msvcrt.lib" ] && [ -d "$_rustlib/arm64ec-pc-windows-msvc" ]; then
-        if [ "${WINMAC_ARM64_TRANSLATOR:-auto}" = fex ] ||
-           { [ "${WINMAC_ARM64_TRANSLATOR:-auto}" != crossarch ] &&
-             [ ! -f "$(dirname "$WINE")/../lib/wine/aarch64-windows/libcrossarchitecture.dll" ]; }; then
-            WINMAC_ARM64EC=1
-        elif [ ! -d "$_rustlib/$TARGET" ] || [ ! -d "${MINGW_PREFIX:-/opt/homebrew/opt/mingw-w64/toolchain-x86_64}" ]; then
-            WINMAC_ARM64EC=1
-            echo "winmac.sh: running the ARM64EC winmac.exe, whose sound can stutter. Run tools/macos/setup-arm64.sh once more: it adds what builds the x86-64 one, which is then used." >&2
-        fi
-    fi
+if [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
+    && [ -f "$SDK_DIR/crt/lib/arm64ec/msvcrt.lib" ] \
+    && [ -d "$(rustc --print sysroot 2>/dev/null)/lib/rustlib/arm64ec-pc-windows-msvc" ]; then
+    WINMAC_ARM64EC=1
 fi
 if [ "${WINMAC_ARM64EC:-0}" = 1 ]; then
     [ "$WINE_IS_ARM64" = 1 ] || {

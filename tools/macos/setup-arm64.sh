@@ -112,9 +112,9 @@ if [[ ! -x $WINE_DIR/bin/wine ]]; then
   (( free_gb >= 20 )) || die "first-time ARM64 Wine + FEX setup needs about 20 GB free and this disk has ${free_gb} GB. Free some space and run tools/macos/setup-arm64.sh again"
 fi
 
-# 2. Homebrew tools and the Rust targets: winmac.exe is x86-64 with CrossArchitecture and ARM64EC with FEX (winmac.sh).
+# 2. Homebrew tools and Rust arm64ec target.
 BREW="$(brew --prefix)"
-wanted=(rustup cmake ninja bison flex msitools llvm lld mingw-w64 pkgconf sdl2 gnutls freetype)
+wanted=(rustup cmake ninja bison flex msitools llvm lld pkgconf sdl2 gnutls freetype)
 missing=()
 for f in $wanted; do brew list --formula "$f" > /dev/null 2>&1 || missing+=("$f"); done
 if (( ${#missing} )); then
@@ -126,9 +126,9 @@ if (( ${#missing} )); then
 fi
 export PATH="$BREW/opt/rustup/bin:$PATH"
 
-say "setting up Rust (x86_64-pc-windows-gnullvm, arm64ec-pc-windows-msvc)"
+say "setting up Rust (arm64ec-pc-windows-msvc)"
 rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
-rustup target add x86_64-pc-windows-gnullvm arm64ec-pc-windows-msvc > /dev/null
+rustup target add arm64ec-pc-windows-msvc > /dev/null
 
 # 3. llvm-mingw (arm64ec-w64-mingw32-clang), downloaded and checksum-verified automatically.
 LLVM_MINGW_VER="20261202"
@@ -516,7 +516,7 @@ else
   warn "FEX is ready now. To upgrade to Apple CrossArchitecture.framework later, download Game Porting Toolkit 4.0 beta 4+ from https://developer.apple.com/download/all/?q=game%20porting%20toolkit into ~/Downloads and re-run tools/macos/setup-arm64.sh."
 fi
 
-# 9. Build native ARM64 Metal bridge and verify winmac.exe starts under ARM64 Wine.
+# 9. Build native ARM64 Metal bridge and verify arm64ec winmac.exe starts under ARM64 Wine.
 bridge_dll="$ROOT/target/metal-arm64/aarch64-windows/winmac_metal.dll"
 bridge_so="$ROOT/target/metal-arm64/aarch64-unix/winmac_metal.so"
 bridge_dylib="$ROOT/target/metal-arm64/arm64-unix/winmac_metal.dylib" # the native shader preparation's
@@ -540,7 +540,7 @@ if [[ -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
     || warn "the ARM64 FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds"
 fi
 
-say "building and smoke-testing WinMac"
+say "building and smoke-testing WinMac (arm64ec-pc-windows-msvc)"
 [[ -f winmac.toml ]] || cp winmac.example.toml winmac.toml
 version_out=$(WINMAC_WINE_ARM64=1 WINMAC_GPU=metal WINMAC_MSC_LIB="$MSC_LIB" WINMAC_LLVM_MINGW="$LLVM_MINGW" tools/macos/winmac.sh --version) || {
   [[ -n "$version_out" ]] && print -r -- "$version_out" >&2
