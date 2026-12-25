@@ -61,7 +61,8 @@ tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 That is the recommended launcher (native Metal backend, the measured defaults). A macOS path or a `Z:\...` path
 both work.
 
-For the game's own ray-traced lighting (lamps and headlamps that light and shadow the scene; no shader files needed), put `RAYS=compute` in front of either launcher:
+For the game's own ray-traced lighting (lamps and headlamps that light and shadow the scene; no shader files needed),
+put `RAYS=compute` in front of either launcher:
 
 ```bash
 RAYS=compute tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"

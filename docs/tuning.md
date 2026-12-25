@@ -602,10 +602,10 @@ Balanced, FSR 4, `RAYS=1`). Each one can be turned off on its own if it misbehav
 The F10 menu writes `settings.ini` beside the saves:
 
 ```
-<Wine prefix>/drive_c/users/crossover/AppData/Local/winmac/data/<title id>/settings.ini
+~/Library/Application Support/WinMac/Saves/<title id>/settings.ini
 ```
 
-The default prefix is `target/wineprefix-play` (set `WINEPREFIX` to use another). You can edit the file by hand with the game closed. Example:
+Every Wine prefix shares that folder (`tools/macos/saves-folder.sh path` prints it; `WINMAC_SAVES_FOLDER=0` keeps the file inside the Wine prefix). You can edit the file by hand with the game closed. Example:
 
 ```ini
 [picture]
