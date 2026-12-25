@@ -4903,7 +4903,7 @@ static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
 
 static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t prewarm_done = PTHREAD_COND_INITIALIZER;
-static id prewarmed; // MTL4FXTemporalScaler if prewarmed_four, else MTLFXTemporalScaler
+static id prewarmed; // the Metal 4 kind if prewarmed_four
 static int prewarmed_four;
 static id mtl4_make_temporal_scaler(struct mfx_temporal_key key); // mtl4-fx.h
 static struct mfx_temporal_key prewarm_key;
@@ -4956,7 +4956,7 @@ static void mfx_prepare(struct mfx_temporal_key key, int remembered)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             u64 began = now_ns();
-            // The kind the upscale will ask for: a Metal 3 one is no use to the Metal 4 path.
+            // The kind the upscale will ask for.
             id ready = mtl4_make_temporal_scaler(key);
             int four = ready != nil;
             if (!ready) ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
@@ -5019,9 +5019,13 @@ static id mfx_take_prewarmed(struct mfx_temporal_key want, int four)
     // The one being made is the one wanted: the rest of its making is shorter than making a second beside it.
     while (prewarm_making && !prewarm_consumed && !memcmp(&prewarm_key, &want, sizeof(want)))
         pthread_cond_wait(&prewarm_done, &prewarm_lock);
+    if (prewarmed && prewarmed_four != four) { // for the other path
+        pthread_mutex_unlock(&prewarm_lock);
+        return nil;
+    }
     prewarm_consumed = 1;
     id ready = prewarmed;
-    int match = ready && prewarmed_four == four && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
+    int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
     prewarmed = nil;
     prewarm_device = nil;
     pthread_mutex_unlock(&prewarm_lock);

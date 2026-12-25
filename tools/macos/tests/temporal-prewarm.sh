@@ -36,11 +36,11 @@ int main(void)
         assert(mfx_take_prewarmed(key, 0) == standin);
         assert(!mfx_take_prewarmed(key, 0));
         prewarmed = standin;
-        assert(!mfx_take_prewarmed(key, 1)); // A Metal 3 scaler never goes to the Metal 4 path, nor the reverse.
+        assert(!mfx_take_prewarmed(key, 1)); // A Metal 3 scaler never goes to the Metal 4 path, nor the reverse,
+        assert(mfx_take_prewarmed(key, 0) == standin); // and stays for the path that can use it.
         prewarmed = standin;
         prewarmed_four = 1;
         assert(!mfx_take_prewarmed(key, 0));
-        prewarmed = standin;
         assert(mfx_take_prewarmed(key, 1) == standin);
     }
     return 0;
