@@ -210,7 +210,7 @@ static PRESENT_CV: Condvar = Condvar::new();
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
 /// Held from taking finished work off `owed` until it is paid, so serials are paid in order whichever thread
 /// pays. Only the completion thread may block on it: a title thread or the submit thread that did could close a
-/// lock cycle through `flush_submits`.
+/// lock cycle.
 static PAYING: Mutex<()> = Mutex::new(());
 /// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
@@ -474,11 +474,16 @@ fn pay_finished(
     done: u64,
     pay: impl FnMut(Owed),
 ) -> bool {
+    // Nothing finished: do not hold `lock`, or the submit thread's try could miss for no reason.
+    let ready = |c: &CompletionState| c.owed.front().is_some_and(|(serial, _)| *serial <= done);
+    if !ready(&completion.lock().unwrap_or_else(|e| e.into_inner())) {
+        return false;
+    }
     let Some(_paying) = paying(lock, wait) else { return false };
     let finished: Vec<Owed> = {
         let mut c = completion.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
+        while ready(&c) {
             out.push(c.owed.pop_front().unwrap().1);
         }
         out
