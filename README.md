@@ -215,6 +215,12 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Sound stutters on native ARM64 Wine (CrossArchitecture)
+
+**Applies to:** seen on Apple family 10 (M5 Pro) with the optional native ARM64 setup; other families are not measured. Rosetta is not affected.
+
+It came with the ARM64EC build of `winmac.exe`, and was gone with the x86-64 one, which starts now use. If you set ARM64 up before 25 Dec 2026, run `tools/macos/setup-arm64.sh` once more: it adds the tools that build it. `WINMAC_ARM64EC=1` brings the ARM64EC build back.
+
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
 **Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.
