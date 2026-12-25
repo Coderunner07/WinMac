@@ -54,9 +54,16 @@ struct BenchmarksPage: View {
     @StateObject private var store = BenchmarkStoreModel()
     @State private var starting: SceneInfo?
     @State private var name = ""
-    @State private var sharing: (config: SavedConfig, result: CommunityClient.Measured)?
-    @State private var showShare = false
+    /// The run to share. The sheet is made from this value itself: shown by a separate flag, it was built before the
+    /// value was there, and came up as an empty box that could not be closed.
+    @State private var sharing: Shared?
     @AppStorage("benchmarkInspector") private var inspector = true
+
+    private struct Shared: Identifiable {
+        let config: SavedConfig
+        let result: CommunityClient.Measured
+        var id: UUID { config.id }
+    }
 
     private func run(_ id: String?) -> BenchmarkRun? { store.runs.first { $0.id == id } }
 
@@ -99,11 +106,9 @@ struct BenchmarksPage: View {
         } message: {
             Text("The game starts with your settings, plays the scene by itself and closes. Allow about \(max(3, (starting?.seconds ?? 60) / 60 + 3)) minutes, and leave the keyboard and mouse alone. Your saves stay untouched.")
         }
-        .sheet(isPresented: $showShare) {
-            if let sharing {
-                ShareConfigSheet(config: sharing.config, client: CommunityClient(), measured: sharing.result) { _, _ in
-                    store.message = "Shared with its result. You find it under Configs."
-                }
+        .sheet(item: $sharing) { shared in
+            ShareConfigSheet(config: shared.config, client: CommunityClient(), measured: shared.result) { _, _ in
+                store.message = "Shared with its result. You find it under Configs."
             }
         }
     }
@@ -247,10 +252,9 @@ struct BenchmarksPage: View {
     private func share(_ run: BenchmarkRun) {
         let r = run.result
         guard let switches = r.switches, let fps = r.fps, let scene = r.scene, let version = scene.version else { return }
-        sharing = (SavedConfig(name: r.name ?? "", switches: switches),
-                   .init(scene: scene.id, sceneVersion: version, fps: fps, low: r.windows?.fps_min, p99: r.windows?.p99_ms_median,
+        sharing = Shared(config: SavedConfig(name: r.name ?? "", switches: switches),
+                   result: .init(scene: scene.id, sceneVersion: version, fps: fps, low: r.windows?.fps_min, p99: r.windows?.p99_ms_median,
                          gpuMs: r.windows?.gpu_ms_mean, hitches: r.windows?.hitches, seconds: r.duration_s ?? scene.seconds))
-        showShare = true
     }
 
     // MARK: Comparison
