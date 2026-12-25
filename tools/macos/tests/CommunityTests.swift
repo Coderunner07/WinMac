@@ -107,6 +107,18 @@ struct CommunityTests {
         precondition(reloaded.items.map(\.name) == ["Imported", "Before B", "Mine"], "\(reloaded.items.map(\.name))")
         precondition(reloaded.items[2].apply(to: mine).values == applied.values)
         precondition(reloaded.items[0].switches["WINMAC_SET"] == "16gb")
+        // Applying a saved import should leave the same controls as applying it directly.
+        var player = mine
+        player.values["WINMAC_KEYMAP"] = "xbox"
+        player.extra["WINMAC_DATA_DIR"] = "/local"
+        let restored = reloaded.items[0].apply(to: player)
+        let direct = ConfigMapping.apply(any16.switches, to: player)
+        precondition(restored.values == direct.values, "saved import lost local controls")
+        precondition(restored.extra == direct.extra && restored.extra["WINMAC_DATA_DIR"] == "/local")
+        precondition(restored.values["WINMAC_KEYMAP"] == "xbox" && restored.values["WINMAC_MOUSE_SENS"] == "2")
+        // A local snapshot still restores the recorded controls, including a default layout.
+        precondition(reloaded.items[1].apply(to: player).values == mine.values)
+        precondition(reloaded.items[2].apply(to: player).values == applied.values)
         reloaded.remove(reloaded.items[1].id)
         precondition(SavedConfigs(defaults: defaults).items.count == 2)
 
