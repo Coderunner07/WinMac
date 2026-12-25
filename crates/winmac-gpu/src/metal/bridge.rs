@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 41;
+pub(crate) const ABI: u64 = 42;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +59,7 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     HdrDisplay = 30,
+    MemoryWritable = 31,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -644,6 +645,28 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
     // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
     let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
+}
+
+/// Whether `[at, at + len)` is mapped and writable, asked of the kernel (`memory_writable`) and not of Wine, whose
+/// `VirtualQuery` holds its process-wide memory lock. `None`: no bridge, or memory Wine did not map; ask Wine.
+pub(crate) fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    #[repr(C)]
+    struct Args {
+        at: u64,
+        len: u64,
+        answer: u64,
+        tag: u64,
+    }
+    static BRIDGE: std::sync::OnceLock<Option<Bridge>> = std::sync::OnceLock::new();
+    let bridge = (*BRIDGE.get_or_init(|| SHARED.get().copied().or_else(|| Bridge::load().ok())))?;
+    let mut args = Args { at: at as u64, len: len as u64, answer: 2, tag: 0 };
+    // SAFETY: `Args` matches `struct memory_writable_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::MemoryWritable, &mut args) };
+    match (status, args.answer) {
+        (0, 1) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
