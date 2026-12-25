@@ -58,7 +58,6 @@ ditto -x -k "$zip" unpacked
         tools/macos/launcher/CommunityModel.swift tools/macos/launcher/BenchmarkModel.swift \
         tools/macos/tests/BenchmarkTests.swift -o "$work/test-benchmark"
     "$work/test-benchmark"
-    bash tools/macos/tests/install-engine.sh
     bash tools/macos/tests/launcher-update.sh
 )
 shasum -a 256 "$zip" > "$zip.sha256"

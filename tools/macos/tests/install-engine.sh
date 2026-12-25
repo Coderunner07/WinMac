@@ -13,6 +13,12 @@ mkdir "$tmp/in" && mv "$tmp/redist" "$tmp/in/redist"
 hdiutil create -quiet -srcfolder "$tmp/in" -volname inner "$tmp/outer/Evaluation environment.dmg"
 hdiutil create -quiet -srcfolder "$tmp/outer" -volname outer "$HOME/Downloads/Game_Porting_Toolkit_test.dmg"
 
+# The Rosetta check of the installer is not what is tested here, and a build machine may not have it.
+mkdir "$tmp/bin"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/arch"
+chmod +x "$tmp/bin/arch"
+export PATH=$tmp/bin:$PATH
+
 root=$tmp/WinMac
 mkdir -p "$root/tools/macos"
 cp "$repo/tools/macos/install-engine.sh" "$root/tools/macos/"
