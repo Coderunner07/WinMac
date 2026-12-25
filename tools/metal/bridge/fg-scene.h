@@ -4,7 +4,7 @@
 // UI size, which can be larger than the output (3840x2400 over 2304x1440). With the HUD in the two
 // pictures a made frame takes HUD pixels along with the scene's motion: second icons, pieces of text. So the scene is
 // taken just before the layer goes over it, with the layer's alpha (its coverage), and wmSettle puts the HUD on top.
-// WINMAC_METALFX_FG_SCENE=1 opts in. Recognize the passes by their order, formats and sizes in each frame.
+// WINMAC_METALFX_FG_SCENE=1, which the launcher sets with WINMAC_HDR=1. Recognize the passes by their order, formats and sizes in each frame.
 #pragma once
 
 static id<MTLTexture> fg_scene_cover;     // the layer's alpha for the scene in fg_curr_color
