@@ -93,7 +93,9 @@ final class Session: ObservableObject {
     var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
     var arm64Outdated: Bool { Settings.arm64WineOutdated(root: root) }
 
-    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } || engineOutdated }
+    /// The engine under Rosetta, whichever Wine the settings name.
+    var engineReady: Bool { !engineOutdated && !checks.contains { !$0.1 } }
+    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : !engineReady }
 
     /// The ready-built engine, or nil for one built from source.
     var engine: EngineInfo? { EngineInfo.installed(root: root) }
@@ -198,7 +200,8 @@ final class Session: ObservableObject {
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
     }
 
-    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64) }
+    /// For the Wine that plays. While the native one is chosen but not there, that is the engine's.
+    var fsrInstalled: Bool { Settings.fsrInstalled(root: root, arm64: settings.wineArm64 && arm64Installed) }
     var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
     /// The optional FSR 4 upscaler, from the Setup page. Its log is kept in bench-logs like setup's.

@@ -211,13 +211,20 @@ struct SetupGuide: View {
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 16) {
             if part == .source {
                 setup
             } else {
-                if !s.needsSetup && !root.path.contains("/AppTranslocation/") { fsr }
+                // Also while the Wine of the settings is missing: FSR 4 belongs to the engine, which is there.
+                if (s.engineReady || !s.needsSetup) && !root.path.contains("/AppTranslocation/") { fsr }
                 if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
             }
+        }
+        // For both parts: on the build from source alone, the optional parts waited for a check that never started.
+        .task(id: revision) {
+            prerequisites = nil
+            let result = await Task.detached { Prerequisites.inspect() }.value
+            if !Task.isCancelled { prerequisites = result }
         }
     }
 
@@ -343,6 +350,7 @@ struct SetupGuide: View {
                         Button("Install Native ARM64 Wine") { confirmARM64 = true }
                             .buttonStyle(.borderedProminent)
                             .disabled(s.running || !info.tools || !info.brew || !space || !info.mscArm64 || !hasSigning)
+                        Button("Check again") { revision += 1 }
                         Button("Skip for now") { arm64Skipped = true }
                     }
                 } else {
@@ -401,6 +409,7 @@ struct SetupGuide: View {
                 if let info = prerequisites, !info.metal {
                     row("Xcode Metal toolchain. FSR 4 is compiled on this Mac, so it needs Apple’s developer tools", false)
                     command("xcodebuild -downloadComponent MetalToolchain")
+                    Button("Check again") { revision += 1 }
                 }
                 if !fsrSkipped {
                     HStack {
@@ -408,6 +417,10 @@ struct SetupGuide: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(s.running || prerequisites?.metal != true)
                         Button("Skip for now") { fsrSkipped = true }
+                        if prerequisites == nil {
+                            ProgressView().controlSize(.small)
+                            Text("Checking this Mac…").foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -479,11 +492,6 @@ struct SetupGuide: View {
                     }
                 }
             }
-        }
-        .task(id: revision) {
-            prerequisites = nil
-            let result = await Task.detached { Prerequisites.inspect() }.value
-            if !Task.isCancelled { prerequisites = result }
         }
         .alert("Run setup on this Mac?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}

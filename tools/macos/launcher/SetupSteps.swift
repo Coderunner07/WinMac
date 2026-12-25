@@ -40,7 +40,7 @@ struct SetupSteps: View {
 
     private var toolkit: URL? { s.dmg ?? mac?.toolkit }
     private var macReady: Bool { mac.map { $0.rosetta && ($0.freeGB ?? 99) >= 4 } ?? false }
-    private var engineReady: Bool { !s.engineOutdated && !s.checks.contains { !$0.1 } }
+    private var engineReady: Bool { s.engineReady }
     private var hasToolkit: Bool { toolkit != nil || engineReady }
     private var gameReady: Bool { !s.settings.exe.isEmpty && s.settings.problem(root: root) == nil }
     /// Everything is there but the Wine that the settings name, for example after moving to a new folder.
