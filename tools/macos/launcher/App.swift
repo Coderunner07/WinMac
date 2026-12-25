@@ -212,8 +212,10 @@ struct Launcher: View {
 
     var system: some View {
         Group {
-            SetupGuide(s: s) { page = .log }
-            Heading("Game files")
+            SetupSteps(s: s) { page = $0 }
+            Heading("Optional parts")
+            SetupGuide(s: s, part: .extras) { page = .log }
+            Heading("Files")
             Panel {
                 path("Game executable", s.settings.exe, "exe")
                 path("Game folder", s.settings.folder, "folder")

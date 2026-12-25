@@ -454,7 +454,7 @@ struct CommunityClient {
         return id
     }
 
-    private func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
+    func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
         var components = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         var r = URLRequest(url: components.url!, timeoutInterval: 12)
@@ -471,7 +471,7 @@ struct CommunityClient {
 
     private struct Failure: Decodable { let error: String }
 
-    private func send<T: Decodable>(_ r: URLRequest, as type: T.Type) async throws -> T {
+    func send<T: Decodable>(_ r: URLRequest, as type: T.Type) async throws -> T {
         let (data, response) = try await session.data(for: r)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
@@ -505,6 +505,19 @@ struct CommunityClient {
         var appVersion: String?
         var hardware: CommunityConfig.Hardware
         var switches: [String: String]
+        var result: Measured?
+    }
+
+    /// A benchmark result that goes with the settings it was measured at.
+    struct Measured: Encodable, Equatable {
+        var scene: String
+        var sceneVersion: Int
+        var fps: Double
+        var low: Double?
+        var p99: Double?
+        var gpuMs: Double?
+        var hitches: Int?
+        var seconds: Double?
     }
 
     struct Uploaded: Decodable {

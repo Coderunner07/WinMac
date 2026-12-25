@@ -93,7 +93,26 @@ final class Session: ObservableObject {
     var arm64CrossArch: Bool { Settings.arm64CrossArchInstalled(root: root) }
     var arm64Outdated: Bool { Settings.arm64WineOutdated(root: root) }
 
-    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } }
+    var needsSetup: Bool { settings.wineArm64 ? !arm64Installed : checks.contains { !$0.1 } || engineOutdated }
+
+    /// The ready-built engine, or nil for one built from source.
+    var engine: EngineInfo? { EngineInfo.installed(root: root) }
+    /// A ready-built engine belongs to one version of WinMac: an update of the app brings its own.
+    var engineOutdated: Bool {
+        guard let engine, let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return false }
+        return engine.version != version
+    }
+    @Published var installingEngine = false
+    @Published var engineFailure: String?
+
+    /// Installs the ready-built engine (tools/macos/install-engine.sh). Its log is kept in bench-logs like setup's.
+    func installEngine(dmg: URL?, replace: Bool) {
+        guard !running else { return }
+        engineFailure = nil
+        installingEngine = true
+        run(Settings.engineProcess(root: root, dmg: dmg, replace: replace), setup: true)
+        if !running { installingEngine = false }
+    }
 
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
@@ -184,6 +203,14 @@ final class Session: ObservableObject {
                     self.running = false
                     self.task = nil
                     self.settingUp = false
+                    if self.installingEngine {
+                        self.installingEngine = false
+                        // Said in the step itself, where the button to try again is.
+                        self.engineFailure = proc.terminationStatus == 0 ? nil
+                            : EngineProgress.failure(log: self.output) ?? "The engine could not be installed. The log says more."
+                        self.status = proc.terminationStatus == 0 ? "Engine installed" : "Engine not installed"
+                        return
+                    }
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
                     if proc.terminationStatus != 0 { self.error = "WinMac stopped. See Log for details.\n\n" + String(self.output.suffix(450)) }
                 }

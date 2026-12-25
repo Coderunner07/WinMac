@@ -56,6 +56,14 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # test-wine.sh take this checkout's own target/wine-cx first.
 ALIAS="$HOME/Library/Caches/winmac-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
+# This folder builds from source from here on. A ready-built engine would be started in its place, so it is set aside.
+export WINMAC_PREBUILT=0
+if [[ -f $ROOT/target/engine/engine.json ]]; then
+  aside="$ROOT/target/ready-built-$(date +%Y%m%d-%H%M%S)"
+  say "setting the ready-built engine aside in target/${aside:t}"
+  mkdir "$aside"
+  mv "$ROOT/target/engine" "$ROOT/target/wine-cx" "$aside/"
+fi
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-cx"
 

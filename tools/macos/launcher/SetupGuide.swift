@@ -189,7 +189,10 @@ private struct LoaderCheck: Equatable, Sendable {
 }
 
 struct SetupGuide: View {
+    /// The build from source, or the optional parts. SetupSteps shows the way most players take.
+    enum Part { case source, extras }
     @ObservedObject var s: Session
+    let part: Part
     let showSession: () -> Void
     @State private var prerequisites: Prerequisites?
     @State private var revision = 0
@@ -209,9 +212,12 @@ struct SetupGuide: View {
 
     var body: some View {
         Group {
-            setup
-            if !s.needsSetup && !root.path.contains("/AppTranslocation/") { fsr }
-            if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
+            if part == .source {
+                setup
+            } else {
+                if !s.needsSetup && !root.path.contains("/AppTranslocation/") { fsr }
+                if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
+            }
         }
     }
 
@@ -393,7 +399,7 @@ struct SetupGuide: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let info = prerequisites, !info.metal {
-                    row("Xcode Metal toolchain", false)
+                    row("Xcode Metal toolchain. FSR 4 is compiled on this Mac, so it needs Apple’s developer tools", false)
                     command("xcodebuild -downloadComponent MetalToolchain")
                 }
                 if !fsrSkipped {
@@ -422,7 +428,7 @@ struct SetupGuide: View {
         let needsToolkit = !fm.fileExists(atPath: root.appendingPathComponent("target/wine-cx/lib/external/D3DMetal.framework").path)
         Panel {
             HStack {
-                Text(missing ? "Set up WinMac" : "Installed components").font(.title3.bold())
+                Text(missing ? "Build from source" : "Installed components").font(.title3.bold())
                 Spacer()
                 Button("Check again") { revision += 1 }
             }
