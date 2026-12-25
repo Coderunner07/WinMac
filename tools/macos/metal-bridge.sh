@@ -4903,7 +4903,9 @@ static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
 
 static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t prewarm_done = PTHREAD_COND_INITIALIZER;
-static id<MTLFXTemporalScaler> prewarmed;
+static id prewarmed; // MTL4FXTemporalScaler if prewarmed_four, else MTLFXTemporalScaler
+static int prewarmed_four;
+static id mtl4_make_temporal_scaler(struct mfx_temporal_key key); // mtl4-fx.h
 static struct mfx_temporal_key prewarm_key;
 static id<MTLDevice> prewarm_device;
 static int prewarm_consumed, prewarm_making;
@@ -4954,17 +4956,21 @@ static void mfx_prepare(struct mfx_temporal_key key, int remembered)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             u64 began = now_ns();
-            id<MTLFXTemporalScaler> ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
+            // The kind the upscale will ask for: a Metal 3 one is no use to the Metal 4 path.
+            id ready = mtl4_make_temporal_scaler(key);
+            int four = ready != nil;
+            if (!ready) ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
             pthread_mutex_lock(&prewarm_lock);
             if (ready && !prewarm_consumed) {
                 prewarmed = ready;
+                prewarmed_four = four;
                 prewarm_device = selected;
             }
             prewarm_making = 0;
             pthread_cond_broadcast(&prewarm_done);
             pthread_mutex_unlock(&prewarm_lock);
-            fprintf(stderr, "winmac_metal: MetalFX temporal scaler %lux%lu -> %lux%lu %s in the background in %.0f ms%s\n",
-                    (unsigned long)key.in_w, (unsigned long)key.in_h, (unsigned long)key.out_w, (unsigned long)key.out_h,
+            fprintf(stderr, "winmac_metal: MetalFX %stemporal scaler %lux%lu -> %lux%lu %s in the background in %.0f ms%s\n",
+                    four ? "4 " : "", (unsigned long)key.in_w, (unsigned long)key.in_h, (unsigned long)key.out_w, (unsigned long)key.out_h,
                     ready ? "made" : "not made", (double)(now_ns() - began) / 1e6,
                     remembered ? " (the last start's)" : "");
         }
@@ -5007,15 +5013,15 @@ static void mfx_next_size(struct mfx_temporal_key key)
     mfx_prepare(key, 0);
 }
 
-static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
+static id mfx_take_prewarmed(struct mfx_temporal_key want, int four)
 {
     pthread_mutex_lock(&prewarm_lock);
     // The one being made is the one wanted: the rest of its making is shorter than making a second beside it.
     while (prewarm_making && !prewarm_consumed && !memcmp(&prewarm_key, &want, sizeof(want)))
         pthread_cond_wait(&prewarm_done, &prewarm_lock);
     prewarm_consumed = 1;
-    id<MTLFXTemporalScaler> ready = prewarmed;
-    int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
+    id ready = prewarmed;
+    int match = ready && prewarmed_four == four && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
     prewarmed = nil;
     prewarm_device = nil;
     pthread_mutex_unlock(&prewarm_lock);
@@ -6992,7 +6998,7 @@ static NTSTATUS submit(void *p)
                             mfx_temporal = nil;
                         }
                         MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
-                        mfx_temporal = mfx_take_prewarmed(want) ?: [md newTemporalScalerWithDevice:device];
+                        mfx_temporal = mfx_take_prewarmed(want, 0) ?: [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
