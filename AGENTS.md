@@ -27,6 +27,9 @@ memory or more (24 GB is the measured size).
 ./setup.sh
 ```
 
+(A player who only wants to play does not need this: WinMac.app installs a ready-built engine in minutes, from its
+Setup page or with `tools/macos/install-engine.sh`. Build when you change the code, or when the user asks for it.)
+
 One command, safe to run again (finished steps are skipped). It installs Homebrew tools and Rust, builds Wine from
 CodeWeavers' CrossOver source (the long part, about an hour), adds D3DMetal from the `.dmg`, builds WinMac and
 builds the Metal bridge. Run it in the background and tell the user it takes about an hour the first time.

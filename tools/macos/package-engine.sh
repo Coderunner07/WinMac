@@ -102,12 +102,12 @@ for lib in "$t"/wine-cx/lib/*.dylib; do
         install_name_tool -change "$ref" "@loader_path/${ref##*/}" "$lib" 2>/dev/null
     done
 done
-# The folders Wine and the bridges were built in are left as text in a few files (Wine falls back to them when it cannot
-# find itself). Each is overwritten in place, at the same length, with a path that exists nowhere.
+# The folders Wine was built in are compiled into it, and it needs them: it works out where its libraries are from how
+# its bin and lib folders lie to each other. So only the front, this Mac's home folder, is replaced, at the same length.
 python3 - "$t" "$HOME" <<'P'
-import os, re, subprocess, sys
+import os, subprocess, sys
 top, home = sys.argv[1], sys.argv[2].encode()
-pattern = re.compile(re.escape(home) + rb'[^\x00"\n]*')
+stand_in = b'/winmac'.ljust(len(home), b'_')[:len(home)]
 for folder, _, files in os.walk(top):
     for name in files:
         path = os.path.join(folder, name)
@@ -117,7 +117,7 @@ for folder, _, files in os.walk(top):
         if mach:
             subprocess.run(['strip', '-S', path], stderr=subprocess.DEVNULL)
         data = open(path, 'rb').read()
-        new = pattern.sub(lambda m: b'/winmac-engine'.ljust(len(m[0]), b'_')[:len(m[0])], data)
+        new = data.replace(home, stand_in)
         if new != data:
             mode = os.stat(path).st_mode
             with open(path, 'wb') as f:

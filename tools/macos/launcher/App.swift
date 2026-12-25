@@ -215,8 +215,11 @@ struct Launcher: View {
     var system: some View {
         Group {
             SetupSteps(s: s) { page = $0 }
-            Heading("Optional parts")
-            SetupGuide(s: s, part: .extras) { page = .log }
+            // First the one engine that every player needs.
+            if !s.needsSetup || s.settings.wineArm64 {
+                Heading("Optional parts")
+                SetupGuide(s: s, part: .extras) { page = .log }
+            }
             Heading("Files")
             Panel {
                 path("Game executable", s.settings.exe, "exe")

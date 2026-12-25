@@ -27,10 +27,11 @@
 ## Requirements
 
 - Apple Silicon Mac (M1 or newer), macOS 15 or newer. Measured mostly on a Mac mini M5 Pro with 24 GB.
-- Rosetta 2 (`softwareupdate --install-rosetta`), the Xcode command line tools and [Homebrew](https://brew.sh).
-- About 15 GB of free disk space. The first `./setup.sh` run takes about an hour.
+- Rosetta 2 (`softwareupdate --install-rosetta`).
+- For the ready-built engine that WinMac.app installs: 4 GB of free disk space.
+- To build it yourself instead: the Xcode command line tools, [Homebrew](https://brew.sh) and about 15 GB. The first `./setup.sh` run takes about an hour.
 - Apple's **Game Porting Toolkit 4.0 beta 3 or newer** (the `.dmg`, left unopened in `~/Downloads`).
-- An `x86_64-w64-mingw32` C compiler for the Windows side of the Metal bridge (`brew install mingw-w64`, or llvm-mingw).
+- When you build it yourself: an `x86_64-w64-mingw32` C compiler for the Windows side of the Metal bridge (`brew install mingw-w64`, or llvm-mingw).
 - Your own copy of the title, in its original folder layout.
 
 ## Start with the macOS launcher
@@ -45,9 +46,16 @@ Updates keep your settings, Wine prefix, saves and logs. Saves, F10 settings and
 
 **If macOS cannot verify the developer**, open WinMac.app once and dismiss the warning. This preview is not notarized. Only proceed if you trust the source and are confident the files are intact. Go to **Apple menu → System Settings → Privacy & Security → Security**, find WinMac and click **Open Anyway**. Authenticate if asked and confirm **Open**. This creates an exception for WinMac. If macOS reports malware or damage, stop. See [Apple’s guidance](https://support.apple.com/en-us/102445) and [START HERE.txt](START%20HERE.txt).
 
-WinMac.app always uses native Metal. Apple’s Game Porting Toolkit supplies required shader tools. On a fresh installation the **Setup** page guides you through Rosetta, Xcode Command Line Tools and Homebrew. Download the **Game Porting Toolkit** disk image yourself from Apple and select it with **Choose .dmg**. Click **Run setup** to review the installation before approving it. Keep the launcher open and follow progress under **Log**. Setup saves a log in `bench-logs/`. If a step fails, fix the problem and run setup again from **Setup**.
+WinMac.app always uses native Metal. On a fresh installation the **Setup** page leads you through four steps:
 
-Once setup finishes, choose your own game’s `.exe` under **Play**. Start with Series S. Series X is untested. On native Metal, press **F10** or **fn + F10** in game for quick settings. Read step 5 below before the first launch.
+1. **Check this Mac**: chip, memory, free space and Rosetta 2.
+2. **Get Apple’s Game Porting Toolkit**: only Apple may hand it out, so you download the `.dmg` yourself with a free Apple Account and leave it in Downloads. WinMac finds it there.
+3. **Install the engine**: Wine, WinMac and the Metal bridges come ready-built from the release of the same version. It takes a few minutes and 4 GB, and needs no Homebrew or Xcode tools. **Build it from source instead** runs `setup.sh`, which takes about an hour and 15 GB.
+4. **Choose your game**: pick or drop the folder that holds your own copy. WinMac finds the right `.exe` in it.
+
+Setup saves a log in `bench-logs/`, and a step that stops can be started again. FSR 4 and Native ARM64 Wine are optional parts on the same page; both are compiled on your Mac, so they need Apple’s developer tools. An update of the app offers its own ready-built engine again; an engine built from source is rebuilt as before.
+
+Once setup finishes, open **Play** and choose how the game should run. One of the four goals is recommended for your Mac. On native Metal, press **F10** or **fn + F10** in game for quick settings. Read step 5 below before the first launch.
 
 ## Quick start
 
