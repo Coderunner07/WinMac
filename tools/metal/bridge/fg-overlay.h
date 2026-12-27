@@ -4,14 +4,14 @@
 #include "fg-overlay-source.h"
 
 static id<MTLComputePipelineState> fg_hud_tiles, fg_hud_icons, fg_hud_motion, fg_hud_mid;
-static id<MTLTexture> fg_overlay_prev, fg_overlay_mid[2]; // (the second with two made pictures only)
+static id<MTLTexture> fg_overlay_prev, fg_overlay_mid[1 + FG_PROJECT_MORE]; // (those after the first with more made pictures only)
 static id<MTLBuffer> fg_overlay_field;
 static u64 fg_overlay_frame;
 
 static void fg_overlay_release(void)
 {
     if (fg_overlay_prev) defer_unresident(fg_overlay_prev);
-    for (int i = 0; i < 2; i++) { if (fg_overlay_mid[i]) defer_unresident(fg_overlay_mid[i]); fg_overlay_mid[i] = nil; }
+    for (int i = 0; i <= FG_PROJECT_MORE; i++) { if (fg_overlay_mid[i]) defer_unresident(fg_overlay_mid[i]); fg_overlay_mid[i] = nil; }
     if (fg_overlay_field) defer_unresident(fg_overlay_field);
     fg_overlay_prev = nil;
     fg_overlay_field = nil;
@@ -38,7 +38,7 @@ static BOOL fg_overlay_init(NSUInteger w, NSUInteger h, int count)
     if (!fg_hud_tiles || !fg_hud_icons || !fg_hud_motion || !fg_hud_mid) return NO;
     NSUInteger tiles = ((w + 15) / 16) * ((h + 15) / 16);
     if (fg_overlay_prev.width == w && fg_overlay_prev.height == h && fg_overlay_field.length == FG_HUD_HEADER + tiles * FG_HUD_CELL
-        && (count < 2 || fg_overlay_mid[1])) return YES;
+        && fg_overlay_mid[count - 1]) return YES;
     fg_overlay_release();
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                              width:w height:h mipmapped:NO];
@@ -46,16 +46,14 @@ static BOOL fg_overlay_init(NSUInteger w, NSUInteger h, int count)
     d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> prev = [device newTextureWithDescriptor:d];
     d.usage |= MTLTextureUsageShaderWrite;
-    id<MTLTexture> made = [device newTextureWithDescriptor:d], second = count > 1 ? [device newTextureWithDescriptor:d] : nil;
+    id<MTLTexture> made[1 + FG_PROJECT_MORE] = {nil};
+    for (int i = 0; i < count; i++) if (!(made[i] = [device newTextureWithDescriptor:d])) return NO;
     id<MTLBuffer> field = [device newBufferWithLength:FG_HUD_HEADER + tiles * FG_HUD_CELL options:MTLResourceStorageModePrivate];
-    if (!prev || !made || !field || (count > 1 && !second)) return NO;
+    if (!prev || !field) return NO;
     fg_overlay_prev = prev;
-    fg_overlay_mid[0] = made;
-    fg_overlay_mid[1] = second;
+    for (int i = 0; i < count; i++) { fg_overlay_mid[i] = made[i]; make_resident(made[i]); }
     fg_overlay_field = field;
     make_resident(prev);
-    make_resident(made);
-    if (second) make_resident(second);
     make_resident(field);
     mtl4_fg_project_sync_residency();
     return YES;

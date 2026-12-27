@@ -1,10 +1,10 @@
-// WINMAC_METALFX_FG_FACTOR=3 (off unless set; measured on Apple family 10, an M5 Pro, only): two pictures are made between
-// every two of the title's, at one and two thirds of the way, by the settle step (fg-settle-source.h). MetalFX's own
+// WINMAC_METALFX_FG_FACTOR=3 or 4 (off unless set; measured on Apple family 10, an M5 Pro, only): two or three pictures are made
+// between every two of the title's, evenly spread, by the settle step (fg-settle-source.h). MetalFX's own
 // interpolator has no time to choose, it makes the middle one only, so where the settle step cannot run one picture is
 // made as without the switch.
 //
-// A layer has three drawables at most, and one of them is on the screen. A frame that shows three pictures can therefore
-// not take its drawables before the first of them is shown, and the presenting thread must not wait for that. So the three
+// A layer has three drawables at most, and one of them is on the screen. A frame that shows three or four pictures can therefore
+// not take its drawables before the first of them is shown, and the presenting thread must not wait for that. So the
 // pictures are drawn into textures of our own, and a thread copies each one to a drawable and gives it the time it is due
 // (fg-triple-clock.h). presentAfterMinimumDuration is no use here: it rounds each wait up to the display's next step.
 //
@@ -13,7 +13,7 @@
 #include "fg-triple-clock.h"
 #include "command-errors.h"
 
-enum { FG3_SETS = 2 };
+enum { FG3_SETS = 2, FG3_REAL = 1 + FG_PROJECT_MORE, FG3_PICTURES };
 // The GPU's writes to a set for one frame. The display's event cannot say that they were made: the recovery of a queue
 // raises it too, for a frame that is given up. So each command buffer tells here that it is done.
 @interface WinMacFG3Writes : NSObject {
@@ -54,7 +54,7 @@ static void fg3_written(WinMacFG3Writes *w, BOOL failed)
 
 typedef struct {
     __strong WinMacFG3Writes *writes;
-    __strong id<MTLTexture> tex[3]; // one third, two thirds (or the only made one in [0]), the real one
+    __strong id<MTLTexture> tex[FG3_PICTURES]; // the made ones in order, and in [FG3_REAL] the real one
     int busy;
 } FG3Set;
 static FG3Set fg3_sets[FG3_SETS];
@@ -79,9 +79,9 @@ static int fg3_on(void)
     static int on;
     dispatch_once(&once, ^{
         const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
-        on = e && !strcmp(e, "3");
-        if (e && e[0] && strcmp(e, "3") && strcmp(e, "2"))
-            fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_FACTOR=%s is not 2 or 3: 2\n", e);
+        on = fg_project_factor() > 2;
+        if (e && e[0] && !on && strcmp(e, "2"))
+            fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_FACTOR=%s is not 2, 3 or 4: 2\n", e);
     });
     return on && !fg3_bad;
 }
@@ -103,7 +103,7 @@ static void fg3_give_up(int set)
     const BOOL busy = w->left > 0;
     if (busy) {
         NSMutableArray<id<MTLTexture>> *old = [NSMutableArray new];
-        for (int i = 0; i < 3; i++) { if (s->tex[i]) [old addObject:s->tex[i]]; s->tex[i] = nil; }
+        for (int i = 0; i < FG3_PICTURES; i++) { if (s->tex[i]) [old addObject:s->tex[i]]; s->tex[i] = nil; }
         w->old = old;
     }
     os_unfair_lock_unlock(&w->lock);
@@ -157,7 +157,7 @@ static BOOL fg3_init(MTLPixelFormat format)
     return YES;
 }
 
-// A set of three textures of the layer's size, or -1. Waits for one as the ordinary way waits for a drawable, and holds
+// A set of textures of the layer's size, or -1. Waits for one as the ordinary way waits for a drawable, and holds
 // the title back in the same way: two frames are under way at most. Not under submit_lock.
 static void fg3_drain(void);
 static int fg3_take(void)
@@ -175,7 +175,8 @@ static int fg3_take(void)
     os_unfair_lock_unlock(&fg3_lock);
     FG3Set *s = &fg3_sets[set];
     s->writes = [WinMacFG3Writes new];
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < FG3_PICTURES; i++) {
+        if (i < FG3_REAL && i >= fg_project_factor() - 1) continue;
         id<MTLTexture> t = s->tex[i];
         if (t && t.width == (NSUInteger)size.width && t.height == (NSUInteger)size.height && t.pixelFormat == format) continue;
         if (t) unresident(t); // (a free set is done on the GPU)
@@ -214,7 +215,7 @@ static void fg3_drain(void)
     while (atomic_load(&fg3_showing) > 0 && CACurrentMediaTime() < until) usleep(1000);
 }
 
-// The set's pictures are drawn once `ev` reaches `value`. `made`: 0 to 2 of them were made. Never waits.
+// The set's pictures are drawn once `ev` reaches `value`. `made`: 0 to 3 of them were made. Never waits.
 static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int limit_s, double dt, u64 frame, BOOL fresh)
 {
     BOOL trace = pace_on();
@@ -242,7 +243,7 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 return;
             }
             const int count = made + 1;
-            double due[3], ready = CACurrentMediaTime();
+            double due[FG3_PICTURES], ready = CACurrentMediaTime();
             if (fresh) fg3_clock = (FG3Clock){0};
             fg3_plan(&fg3_clock, ready, dt, count, due);
             if (trace) fprintf(stderr, "pace32 triple frame=%llu made=%d ready_ns=%llu due_ns=%llu dt_us=%.0f\n",
@@ -263,7 +264,7 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 id<MTLCommandBuffer> cb = [fg3_queue commandBuffer];
                 id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
                 [e setRenderPipelineState:fg3_copy];
-                [e setFragmentTexture:fg3_sets[set].tex[real ? 2 : i] atIndex:0];
+                [e setFragmentTexture:fg3_sets[set].tex[real ? FG3_REAL : i] atIndex:0];
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 [e endEncoding];
                 if (trace) pace_display(d, frame, real ? 0 : i + 1);

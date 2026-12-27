@@ -1,4 +1,4 @@
-// When each picture of an interval is due with WINMAC_METALFX_FG_FACTOR=3 (fg-triple.h). Plain C, so that
+// When each picture of an interval is due with WINMAC_METALFX_FG_FACTOR=3 or 4 (fg-triple.h). Plain C, so that
 // tools/macos/tests/fg-triple.sh can try it without a display. All times are seconds on one clock.
 #pragma once
 #include <math.h>

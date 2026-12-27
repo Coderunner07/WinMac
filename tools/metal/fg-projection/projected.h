@@ -31,11 +31,12 @@ _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
 static id<MTLComputePipelineState> fg_settle_pso, fg_settle_layered_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
 static BOOL fg_settle_third_failed; // one picture is made then
-static id<MTLComputePipelineState> fg_settle_third_pso[2]; // the same two for a time other than the middle, with WINMAC_METALFX_FG_FACTOR=3
+static id<MTLComputePipelineState> fg_settle_third_pso[2]; // the same two for a time other than the middle, with WINMAC_METALFX_FG_FACTOR=3 or 4
 static id<MTLComputePipelineState> fg_around_pso; // its helper, there with it
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
-static id<MTLTexture> fg_project_second; // the second made picture of the next call, with WINMAC_METALFX_FG_FACTOR=3 (mtl4-fx.h)
+enum { FG_PROJECT_MORE = 2 };
+static id<MTLTexture> fg_project_more[FG_PROJECT_MORE]; // the made pictures after the first of the next call, with WINMAC_METALFX_FG_FACTOR=3 or 4 (mtl4-fx.h)
 static BOOL fg_project_failed, fg_project_ready;
 static BOOL fg_project_no_depth; // the last picture's depth was not kept: the settle step does without
 static FGProjectParams fg_project_previous;
@@ -52,17 +53,18 @@ static id<MTLTexture> fg_project_plane(id<MTLDevice> d, id<MTLTexture> src)
     return [d newTextureWithDescriptor:desc];
 }
 
-static BOOL fg_project_thirds(void)
+// Pictures shown for each rendered one: 2, or 3 or 4 as WINMAC_METALFX_FG_FACTOR says.
+static int fg_project_factor(void)
 {
     const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
-    return e && !strcmp(e, "3");
+    return e && (!strcmp(e, "3") || !strcmp(e, "4")) ? *e - '0' : 2;
 }
 // The middle picture does not need the two for other times: without them it is made alone.
 static void fg_settle_check_thirds(void)
 {
-    if (!fg_project_thirds() || !fg_settle_pso) return;
+    if (fg_project_factor() < 3 || !fg_settle_pso) return;
     if (fg_settle_third_pso[0].maxTotalThreadsPerThreadgroup >= 128 && fg_settle_third_pso[1].maxTotalThreadsPerThreadgroup >= 128) return;
-    fprintf(stderr, "winmac_metal: FG factor 3 unavailable: its settle step did not compile, going on with 2\n");
+    fprintf(stderr, "winmac_metal: FG factor %d unavailable: its settle step did not compile, going on with 2\n", fg_project_factor());
     fg_settle_third_pso[0] = fg_settle_third_pso[1] = nil;
     fg_settle_third_failed = YES;
 }
@@ -413,7 +415,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         if (fg_settle_mode()) {
             id<MTLFunction> around = [lib newFunctionWithName:@"wmAround"];
             fg_around_pso = around ? [d newComputePipelineStateWithFunction:around error:&err] : nil;
-            for (int k = 0; k < (fg_project_thirds() ? 4 : 2); k++) {
+            for (int k = 0; k < (fg_project_factor() > 2 ? 4 : 2); k++) {
                 bool is_layered = k & 1, third = k > 1;
                 MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
                 [fc setConstantValue:&is_layered type:MTLDataTypeBool atIndex:0];
