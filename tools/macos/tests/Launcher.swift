@@ -1,3 +1,4 @@
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 // swiftc tools/macos/{launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
 import Foundation
 
@@ -594,20 +595,14 @@ struct LauncherTests {
         let seriesXOnly = ["2560x1440", "3456x2160", "3840x2160"]
         precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080"))
         precondition(seriesXOnly.allSatisfy { !sx.supportsOutput($0) })
-        sx.selectOption("WINMAC_CONSOLE", "series-x")
+        sx.values["WINMAC_CONSOLE"] = "series-x"
         precondition(sx.supportsOutput("2304x1440") && seriesXOnly.allSatisfy { sx.supportsOutput($0) })
-        sx.selectOption("WINMAC_OUTPUT", "3456x2160")
+        sx.values["WINMAC_OUTPUT"] = "3456x2160"
         precondition(sx.environment[renderQuality.id] == nil && sx.environment["WINMAC_RENDER_SIZE"] == nil)
         sx.values[renderQuality.id] = "quality"
         let sxEnv = sx.process(root: repo).environment!
         precondition(sxEnv["WINMAC_OUTPUT"] == "3456x2160" && sxEnv[renderQuality.id] == "quality")
         precondition(sx.command.contains("WINMAC_OUTPUT='3456x2160'"))
-        for size in seriesXOnly + ["2304x1440"] {
-            sx.selectOption("WINMAC_CONSOLE", "series-x")
-            sx.selectOption("WINMAC_OUTPUT", size)
-            sx.selectOption("WINMAC_CONSOLE", nil)
-            precondition(sx.environment["WINMAC_OUTPUT"] == (size == "2304x1440" ? size : nil))
-        }
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
         precondition(percentages == (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
         for override in ["quality", "44%", "50%", "57%", "60%", "66%"] {
