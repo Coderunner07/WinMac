@@ -346,6 +346,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # family 10 (M5, M6): 0.3 to 0.9 ms a frame on a sunny deck, no cost seen in a busy street (24 GB M5 Pro, 27 Dec 2026;
   # an M6 is not measured). On the other families it comes with WINMAC_PRO_LOOK=1. 0 turns it off.
   if [ "$fg_family" = 1010 ]; then d WINMAC_FULL_SUN_SHADOWS 1; fi
+  # The picture's depth without the GPU's compression: no black squares that blink around leaves and edges on Apple
+  # family 9. Up to 2,000 broken pixels a frame without it, none with it (M3 Max only; GPU time not measured). 0: off.
+  if [ "$fg_family" = 1009 ]; then d WINMAC_METAL_PLAIN_DEPTH 1; fi
   # Apple family 9 (M3, M4) goes back to what v0.1.15 had for three switches measured on family 10 only. With v0.1.16's
   # values the Metal 4 queue reported GPU hangs there (iogpu=3) and whole Macs froze (#663: M3 Pro, M4 Pro; #241: M4 Max).
   # On the M4 Max the same save gave 29 GPU errors in 2.8 minutes with alias visibility on and none in 3.2 with it off,
