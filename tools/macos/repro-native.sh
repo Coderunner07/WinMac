@@ -95,6 +95,8 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     if [ "$BRIDGE_DIR" = metal-arm64 ] && { [ ! -f "$bridge_root/$WIN_SUB/winmac_metal.dll" ] ||
        [ ! -f "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
        [ "$REPO/tools/macos/metal-bridge.sh" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/metal/bridge/ambient-source.h" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ] ||
+       [ "$REPO/tools/metal/bridge/ambient-source.h" -nt "$bridge_root/arm64-unix/winmac_metal.dylib" ] ||
        [ "$REPO/tools/metal/bridge/arm64-wine.h" -nt "$bridge_root/$UNIX_SUB/winmac_metal.so" ]; }; then
         if [ -n "${WINMAC_METAL_CC:-}" ]; then
             CC_WIN="$WINMAC_METAL_CC"

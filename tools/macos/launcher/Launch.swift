@@ -857,6 +857,11 @@ struct Settings: Codable {
         if let built = modified(dll),
            let changed = modified(root.appendingPathComponent("tools/macos/metal-bridge.sh")),
            changed > built { return false }
+        if let changed = modified(root.appendingPathComponent("tools/metal/bridge/ambient-source.h")) {
+            let dylib = root.appendingPathComponent("target/metal-arm64/arm64-unix/winmac_metal.dylib")
+            guard let built = modified(so), let prepared = modified(dylib),
+                  changed <= min(built, prepared) else { return false }
+        }
         return fm.fileExists(atPath: dll.path) && fm.fileExists(atPath: so.path)
     }
 

@@ -781,7 +781,7 @@ struct LauncherTests {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
         }
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
-        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
+        for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so", "arm64-unix/winmac_metal.dylib"] {
             let f = repo.appendingPathComponent("target/metal-arm64/" + part)
             try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: f)
@@ -802,6 +802,14 @@ struct LauncherTests {
         precondition(Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
         try Data("\0WINMAC_AUDIO_CUSHION_MS\0WINMAC_AUDIO_LEVEL\0".utf8).write(to: soundDriver)
         precondition(!Settings.arm64WineOutdated(root: repo, cache: arm64Cache))
+        let ambientHeader = repo.appendingPathComponent("tools/metal/bridge/ambient-source.h")
+        try fm.createDirectory(at: ambientHeader.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: ambientHeader)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: ambientHeader.path)
+        precondition(Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: ambientHeader.path)
+        precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        try fm.removeItem(at: ambientHeader)
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
