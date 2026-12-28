@@ -67,7 +67,7 @@ fn given() -> Option<&'static Defaults> {
 
 /// The value of `name`, one of the switches above: the environment's, else
 /// the given default.
-pub(crate) fn switch(name: &str) -> Option<String> {
+pub fn switch(name: &str) -> Option<String> {
     std::env::var(name).ok().or_else(|| default_of(given()?, name))
 }
 

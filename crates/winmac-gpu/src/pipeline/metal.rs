@@ -469,6 +469,13 @@ fn wire_overlay_on() -> bool {
 }
 
 impl MetalPipeline {
+    /// Whether this pipeline's stages are converted with bounds checks (`WINMAC_METAL_BOUNDS_FOR` names one of
+    /// its programs); its variants (other target formats, the rain layer, the wire overlay) keep them too.
+    #[cfg(windows)]
+    fn keeps_bounds(&self) -> bool {
+        self.stages.iter().any(|(s, _)| keeps_bounds(&s.hash))
+    }
+
     /// `WINMAC_WIRE_OVERLAY`: this wire pipeline's first program with the bridge's coverage fragment program,
     /// drawing into the coverage and wire depth targets; made at its first use.
     #[cfg(windows)]
@@ -485,7 +492,8 @@ impl MetalPipeline {
             return None;
         };
         let started = std::time::Instant::now();
-        let h = match crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology)) {
+        let keep = self.keeps_bounds();
+        let h = match crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology, keep)) {
             Some(Ok(h)) => {
                 tracing::info!(
                     first = %self.stages.first().map_or("", |(s, _)| s.hash.as_str()),
@@ -522,7 +530,8 @@ impl MetalPipeline {
                 return None;
             };
             let containers = stage_containers(&self.stages, &self.layout)?;
-            match crate::metal::metal()?.render_pipeline(Program::Vertex(&containers[0]), Some(&containers[1]), &targets, &[]) {
+            let keep = self.keeps_bounds();
+            match crate::metal::metal()?.render_pipeline_with(Program::Vertex(&containers[0]), Some(&containers[1]), &targets, &[], keep) {
                 Ok(p) => {
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer made");
                     Some(p.handle)
@@ -571,7 +580,7 @@ impl MetalPipeline {
         };
         let fragment = containers.get(1).map(Vec::as_slice);
         let targets = RenderTargets { colors: want, ..src.targets };
-        let keep = self.stages.iter().any(|(s, _)| keeps_bounds(&s.hash));
+        let keep = self.keeps_bounds();
         let made_again = match src.glass.as_deref() {
             Some(bytes) => m
                 .render_pipeline_with(first, Some(bytes), &targets, &src.inputs, keep)
