@@ -731,6 +731,20 @@ With `WINMAC_SHORT_YIELD=1` a yield is `swtch()`: threads of the same priority g
 
 The native ARM64 Wine yields with `swtch()` already, so there a yield keeps its place without the switch. What it lacks is the nap: `patches-wine12/ntdll-short-yield.patch` adds that to it, behind the same switch.
 
+### `winebus-input-report-queue.patch`: controller input no longer piles up
+
+Wine's `winebus.sys` added every HID input report to an unbounded queue, and
+the SDL backend queued a full report for each changed axis of a pad poll. A
+moving Bluetooth controller could send several reports per poll; when they
+arrived faster than XInput read them, the queue grew and the title saw older
+and older input (delayed, then queued, until the pad stopped). The patch keeps
+at most 32 unread reports (dropping the oldest, as native HID's 32-report ring
+does) and coalesces consecutive SDL absolute-axis events per device into one
+report before the bus returns reports. Buttons, hats and relative motion keep
+their order. Measured on Apple family 9 (M4 Pro, 24 GB, macOS 27.3) only: with a
+Gulikit TT Max in XInput mode, the delayed and queued controller input
+stopped. `./setup.sh` rebuilds and installs `winebus.sys` and `winebus.so`.
+
 ### `setupapi-devinst-lock.patch`: a crash when a controller appears
 
 Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
