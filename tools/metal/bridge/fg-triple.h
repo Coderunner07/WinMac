@@ -86,11 +86,37 @@ static int fg3_on(void)
     return fg3_bad ? 0 : on;
 }
 
-// Pictures to make for this frame, with `dt` the title's usual time between two.
+// What the count of WINMAC_METALFX_FG_FACTOR=4 goes by: the usual wait in fg3_take (the presenting thread's), and the GPU's
+// time, of command buffers that may overlap.
+static double fg3_waited;
+static os_unfair_lock fg3_gpu_lock = OS_UNFAIR_LOCK_INIT;
+static double fg3_gpu_end, fg3_gpu_busy;
+static void fg3_gpu_note(double start, double end)
+{
+    if (fg3_on() != 4 || !(start > 0 && end > start)) return;
+    os_unfair_lock_lock(&fg3_gpu_lock);
+    if (end > fg3_gpu_end) {
+        fg3_gpu_busy += end - fmax(start, fg3_gpu_end);
+        fg3_gpu_end = end;
+    }
+    os_unfair_lock_unlock(&fg3_gpu_lock);
+}
+static double fg3_own_dt(double dt)
+{
+    static double gpu;
+    os_unfair_lock_lock(&fg3_gpu_lock);
+    gpu = 0.85 * gpu + 0.15 * fg3_gpu_busy;
+    fg3_gpu_busy = 0;
+    os_unfair_lock_unlock(&fg3_gpu_lock);
+    return fg3_own(dt, fg3_waited, gpu);
+}
+
+// Pictures to make for this frame, with `dt` the title's usual time between two. Once a frame.
 static int fg3_count(double dt)
 {
     static double hz, asked;
     if (fg3_on() != 4) return 2;
+    dt = fg3_own_dt(dt);
     if (!(CACurrentMediaTime() - asked < 2)) {
         asked = CACurrentMediaTime();
         // shortcut: the main display's rate, wherever the window is; ask the window's screen once displays are mixed.
@@ -99,7 +125,8 @@ static int fg3_count(double dt)
         if (mode) CGDisplayModeRelease(mode);
         if (!(hz > 1)) hz = 60;
     }
-    return fg3_wanted(dt, hz);
+    static int made = 1;
+    return made = fg3_wanted(dt, hz, made);
 }
 
 static void fg3_give_back(int set)
@@ -183,7 +210,9 @@ static int fg3_take(void)
     if (size.width < 1 || size.height < 1) return -1;
     if (fg3_copy_format != format) fg3_drain();
     if (!fg3_init(format)) return -1;
+    const double asked = CACurrentMediaTime();
     if (dispatch_semaphore_wait(fg3_free, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return -1;
+    fg3_waited = 0.85 * fg3_waited + 0.15 * (CACurrentMediaTime() - asked);
     int set = 0;
     os_unfair_lock_lock(&fg3_lock);
     while (set < FG3_SETS - 1 && fg3_sets[set].busy) set++;

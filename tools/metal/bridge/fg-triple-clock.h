@@ -35,12 +35,25 @@ static void fg3_plan(FG3Clock *c, double ready, double dt, int count, double *du
     c->step = step;
 }
 
-// How many pictures to make for an interval of `dt` with WINMAC_METALFX_FG_FACTOR=4: as many as a display of `hz` can show
-// beside the real one, 1 to 3. More would be drawn and never shown (20 rendered at 60 Hz: 2, 15 rendered: 3).
-static int fg3_wanted(double dt, double hz)
+// The title's own time for a frame, out of the `dt` between two: the wait for a free set is ours. The GPU works during that
+// wait, so its time counts where it is longer. With `dt` itself three made pictures held the title at 15 rendered a second on
+// a 60 Hz display for good: four steps of the display are what 15 takes, and at 15 there is room for three.
+static double fg3_own(double dt, double waited, double gpu)
 {
-    double fit = dt * hz + 0.25; // (a quarter of a step short still counts: frame times are uneven)
-    return !(fit >= 3) ? 1 : fit >= 4 ? 3 : 2;
+    double own = dt - waited;
+    if (gpu > own) own = gpu;
+    return own < dt ? own : dt;
+}
+// How many pictures to make with WINMAC_METALFX_FG_FACTOR=4 for a title that needs `own` for a frame, 1 to 3: the fewest that
+// fill the steps of a display of `hz` until its next frame can be there. Each picture then has a step of its own, and the
+// title runs at a half, a third or a quarter of the display's rate (60 Hz: 40 ms gives 2, so 20 rendered and 60 shown).
+// `now` is the count before: a little slower adds a picture, only clearly faster takes one away.
+static int fg3_wanted(double own, double hz, int now)
+{
+    double steps = own * hz;
+    if (!(steps > 2.15)) return 1;
+    int made = steps > 3.15 ? 3 : 2;
+    return made < now && steps > made + 0.9 ? made + 1 : made;
 }
 // A made picture whose time has gone by a whole step only delays those after it.
 static int fg3_stale(double now, double due, double dt, int count) { return now > due + dt / count; }

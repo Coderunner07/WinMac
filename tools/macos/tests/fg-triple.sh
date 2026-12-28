@@ -79,9 +79,16 @@ int main(void) {
     double four[4];
     c = (FG3Clock){0}; fg3_plan(&c, 700, 1 / 15.0, 4, four);
     for (int i = 1; i < 4; i++) assert(NEAR(four[i] - four[i - 1], 1 / 60.0));
-    assert(fg3_wanted(1 / 15.0, 60) == 3 && fg3_wanted(1 / 20.0, 60) == 2 && fg3_wanted(1 / 30.0, 60) == 1);
-    assert(fg3_wanted(1 / 30.0, 120) == 3 && fg3_wanted(1 / 40.0, 120) == 2 && fg3_wanted(1 / 60.0, 120) == 1);
-    assert(fg3_wanted(1, 60) == 3 && fg3_wanted(0, 60) == 1 && fg3_wanted(NAN, 60) == 1);
+    assert(fg3_wanted(1 / 15.0, 60, 1) == 3 && fg3_wanted(1 / 20.0, 60, 1) == 2 && fg3_wanted(1 / 30.0, 60, 1) == 1);
+    assert(fg3_wanted(1 / 30.0, 120, 1) == 3 && fg3_wanted(1 / 40.0, 120, 1) == 2 && fg3_wanted(1 / 60.0, 120, 1) == 1);
+    assert(fg3_wanted(1, 60, 1) == 3 && fg3_wanted(0, 60, 3) == 1 && fg3_wanted(NAN, 60, 3) == 1);
+    // Between two steps the frame waits for the next one; near a step the count stays what it was.
+    assert(fg3_wanted(0.040, 60, 1) == 2 && fg3_wanted(0.056, 60, 1) == 3 && fg3_wanted(0.025, 60, 1) == 1);
+    assert(fg3_wanted(0.051, 60, 3) == 3 && fg3_wanted(0.051, 60, 2) == 2 && fg3_wanted(0.047, 60, 3) == 2);
+    // Held at 15 a second by three made pictures at 60 Hz, a title that needs 40 ms (or the GPU does) goes on to 20.
+    assert(NEAR(fg3_own(1 / 15.0, 0.034, 0.040), 0.040) && NEAR(fg3_own(1 / 15.0, 0.0267, 0.020), 1 / 15.0 - 0.0267));
+    assert(fg3_wanted(fg3_own(1 / 15.0, 0.034, 0.040), 60, 3) == 2);
+    assert(NEAR(fg3_own(1 / 15.0, 0, 0.070), 1 / 15.0) && fg3_wanted(fg3_own(1 / 15.0, 0.001, 0.064), 60, 3) == 3);
     puts("clock passed");
 }
 C
