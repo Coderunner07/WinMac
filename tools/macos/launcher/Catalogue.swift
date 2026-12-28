@@ -211,7 +211,9 @@ enum HDRAdvice {
     /// `f10`: what is saved in settings.ini. `screen`: whether a connected screen has room for HDR.
     static func wanted(_ settings: Settings, f10: [String: String], chips: ChipTable, family: Int?, screen: Bool) -> Bool {
         guard screen, chips.families.first(where: { $0.family == family })?.ownFrameGeneration == true,
-              settings.chosen("WINMAC_HDR") == nil, f10["hdr"] == nil else { return false }
+              settings.chosen("WINMAC_HDR") == nil, f10["hdr"] == nil,
+              // Without these two the frames are made another way, which HDR does nothing for.
+              settings.chosen("WINMAC_METALFX_FG_PROJECT") != "0", settings.chosen("WINMAC_METALFX_FG_SCENE") != "0" else { return false }
         // The launcher's own choice beats F10 here, as in the game.
         let made = settings.chosen("WINMAC_METALFX_FG") ?? (["off", "0"].contains(f10["frame_generation"]?.lowercased()) ? "0" : "1")
         return made != "0" && settings.blocked("WINMAC_METALFX_FG") == nil

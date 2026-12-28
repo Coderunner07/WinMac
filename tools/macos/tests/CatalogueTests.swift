@@ -159,6 +159,7 @@ struct CatalogueTests {
         for value in ["off", "on"] { precondition(!asked(f10: ["hdr": value]), "chosen in the game") }
         precondition(!asked({ $0.choose("WINMAC_METALFX_FG", "0") }) && !asked(f10: ["frame_generation": "off"]), "no generated frames")
         precondition(asked({ $0.choose("WINMAC_METALFX_FG", "1") }, f10: ["frame_generation": "off"]), "the launcher's choice wins")
+        precondition(!asked({ $0.choose("WINMAC_METALFX_FG_PROJECT", "0") }) && !asked({ $0.choose("WINMAC_METALFX_FG_SCENE", "0") }), "frames made without the projection")
         precondition(!asked({ $0.choose(upscaler.id, "spatial") }), "frame generation needs a temporal upscaler")
         Settings.frameGeneration = false
         precondition(!asked(), "nor before macOS 26")
