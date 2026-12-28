@@ -226,6 +226,15 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Deep shadows at low sun with ray tracing off
+
+Applies to Apple family 7, measured on M1 Max only. With Metal, `RAYS=0` and
+`WINMAC_AMBIENT=estimate`, try `WINMAC_AMBIENT_ADAPTIVE=1` to lift daylight
+shadows. This experiment uses distant surfaces in the upper half of the view
+to limit extra sky light in rooms. Looking at a nearby wall can reduce the
+effect outdoors. Large windows can admit too much light. Unset it to restore
+the usual lighting.
+
 ### Stretched startup videos on 16:10 and ultrawide screens
 
 **Applies to** native Metal with a non-16:9 output (#491). Reported on M5 (Apple family 10). Tested on M1 Max (Apple family 7) only.

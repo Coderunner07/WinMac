@@ -189,6 +189,10 @@ fn mix() -> [f32; 4] {
     *SET.get_or_init(|| set::mix(var("WINMAC_AMBIENT_MIX").as_deref()))
 }
 
+fn extra_sky_gain(follows: Option<[f32; 3]>, base: f32) -> f32 {
+    follows.map_or(0.0, |[gain, _, _]| (gain - base).max(0.0))
+}
+
 /// The floor: the least any texel gets, as a share of the constant
 /// stand-in's light (`WINMAC_AMBIENT_FLOOR`, `set::floor`; 0: none).
 fn floor_share() -> f32 {
@@ -1104,7 +1108,10 @@ pub(crate) fn metal_keep(
     KEPT_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (level, tint, follows) = crate::ambient::light_settings();
     let dome = METAL_SKY.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let (sky, floor) = set::floor_of(floor_share(), level, tint, follows, dome.is_some());
+    let (sky, mut floor) = set::floor_of(floor_share(), level, tint, follows, dome.is_some());
+    // With a valid dome, floor_of leaves the constant colour zero and the
+    // Metal mean pass uses sky instead. Pass the optional extra gain in
+    // that unused slot only after a compatible sky view has been made.
     let dome = dome.filter(|_| sky[0] > 0.0);
     let mut sky_size = [0u32; 2];
     let mut sky_handle = 0u64;
@@ -1112,6 +1119,10 @@ pub(crate) fn metal_keep(
         && let Some(sv) = d.view((mtl::RGBA16_FLOAT, kind::TWO, 0, 1, 0, 1, 0))
     {
         sky_size = [d.width, d.height];
+        static ADAPTIVE: OnceLock<bool> = OnceLock::new();
+        if *ADAPTIVE.get_or_init(|| crate::switch::on("WINMAC_AMBIENT_ADAPTIVE")) {
+            floor[0] = extra_sky_gain(follows, sky[0]);
+        }
         sky_handle = sv.handle;
         keep.push(d.clone());
     }
@@ -1367,6 +1378,16 @@ mod tests {
     use super::*;
     use crate::host::transition;
     use set::reference::{self, Scene, V3, V4};
+
+    #[test]
+    fn adaptive_sky_only_adds_the_unused_gain() {
+        let follows = Some([2.0, 0.1, 0.5]);
+        let (sky, floor) = set::floor_of(0.25, 1.0, [1.0; 3], follows, true);
+        assert_eq!(floor, [0.0; 3]);
+        assert_eq!(extra_sky_gain(follows, sky[0]), 1.5);
+        assert_eq!(extra_sky_gain(follows, 2.0), 0.0);
+        assert_eq!(extra_sky_gain(None, 0.0), 0.0);
+    }
 
     /// The passes compile with the system's compiler and the host takes
     /// them.
