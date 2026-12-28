@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 40;
+pub(crate) const ABI: u64 = 43;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +59,8 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     HdrDisplay = 30,
+    MemoryWritable = 31,
+    ReleaseBatch = 32,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -210,7 +212,8 @@ pub(crate) struct MemoryArgs {
 /// `placed`'s: the title's alias pool as a placement heap
 /// (`super::poolheap`). `op` 0: the size and alignment a private texture of
 /// the description takes in a heap; 1: a placement heap of `size` bytes; 2:
-/// a texture of the description in `heap` at `offset`.
+/// a texture of the description in `heap` at `offset`; 3 to 7: `super::direct`'s
+/// (`tools/metal/bridge/direct-textures.h` says what the fields hold).
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct PlacedArgs {
@@ -286,10 +289,16 @@ pub(crate) struct ViewArgs {
     pub(crate) slice: u64,
     pub(crate) slices: u64,
     pub(crate) swizzle: u64,
+    /// In: [`VIEW_ID_ONLY`] or 0. Out: 1 if made.
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
 }
+
+/// `ok` of [`ViewArgs`] and [`BufferViewArgs`] going in: the caller uses the view's resource id alone, never the
+/// object, so the library may answer with a place in a texture view pool (tools/metal/bridge/view-pool.h). The handle
+/// then names that place: good for [`Call::Release`](Call) and nothing else.
+pub(crate) const VIEW_ID_ONLY: u64 = 2;
 
 #[repr(C)]
 pub(crate) struct InitArgs {
@@ -350,6 +359,7 @@ pub(crate) struct PresentArgs {
 
 /// `hdr_display`'s (entry 30): what HDR10 output can show, in nits; `on` 0 for
 /// SDR (`WINMAC_HDR` unset, or no screen with headroom). Decided once in the library.
+/// Given with `on` over 0 it sets an option of the picture instead (`crate::hdr::ask`).
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct DisplayArgs {
@@ -383,6 +393,12 @@ pub(crate) struct ReleaseArgs {
     pub(crate) handle: u64,
 }
 
+#[repr(C)]
+pub(crate) struct ReleaseBatchArgs {
+    pub(crate) handles: u64,
+    pub(crate) count: u64,
+}
+
 /// Set in `InitArgs::flags`: keep binary archives read-only.
 pub(crate) const INIT_ARCHIVE_READONLY: u64 = 1;
 /// Set in `InitArgs::flags`: offline archive-only prebuild mode.
@@ -398,6 +414,9 @@ pub(crate) const WARM_IR_ONLY: u64 = 1 << 33;
 /// (`WINMAC_WIRE_OVERLAY`, tools/metal/bridge/wire-overlay.h); not cached in binary archives.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
+/// Set in `Call::Pipeline`'s `kind`: converted with bounds checks where `WINMAC_METAL_BOUNDS` leaves them out
+/// (tools/metal/bridge/kept-bounds.h). A library built before refuses the kind.
+pub(crate) const KEEP_BOUNDS: u64 = 1 << 36;
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
@@ -646,6 +665,44 @@ pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64
     (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
+/// Which frame threads `WINMAC_METAL_THREAD_PRIORITY` promotes: `1` all, or a list of `submit`, `completion`, `heap`
+/// and `upload`; unset or `0` none.
+fn promotes(value: &str, thread: &str) -> bool {
+    value.trim() == "1" || value.split(',').any(|v| v.trim().eq_ignore_ascii_case(thread))
+}
+
+/// `WINMAC_METAL_THREAD_PRIORITY`: promotes the calling thread, one of the few a frame waits for, so that macOS keeps
+/// it on the performance cores while the storage and shader workers are busy. macOS refuses a QoS class on Wine's
+/// threads, and the bridge then raises the thread's precedence instead. For Macs where the CPU holds the frame back.
+pub(crate) fn promote_frame_thread(thread: &str) {
+    if promotes(&std::env::var("WINMAC_METAL_THREAD_PRIORITY").unwrap_or_default(), thread) {
+        let (ok, status, qos_rc, _) = promote_current_thread_qos(false);
+        tracing::info!(thread, ok, status, qos_rc, "metal: frame thread promoted (WINMAC_METAL_THREAD_PRIORITY)");
+    }
+}
+
+/// Whether `[at, at + len)` is mapped and writable, asked of the kernel (`memory_writable`) and not of Wine, whose
+/// `VirtualQuery` holds its process-wide memory lock. `None`: no bridge, or memory Wine did not map; ask Wine.
+pub(crate) fn memory_writable(at: usize, len: usize) -> Option<bool> {
+    #[repr(C)]
+    struct Args {
+        at: u64,
+        len: u64,
+        answer: u64,
+        tag: u64,
+    }
+    static BRIDGE: std::sync::OnceLock<Option<Bridge>> = std::sync::OnceLock::new();
+    let bridge = (*BRIDGE.get_or_init(|| SHARED.get().copied().or_else(|| Bridge::load().ok())))?;
+    let mut args = Args { at: at as u64, len: len as u64, answer: 2, tag: 0 };
+    // SAFETY: `Args` matches `struct memory_writable_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::MemoryWritable, &mut args) };
+    match (status, args.answer) {
+        (0, 1) => Some(true),
+        (0, 0) => Some(false),
+        _ => None,
+    }
+}
+
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
 /// `MemoryWineUnixFuncs`).
 #[cfg(windows)]
@@ -823,5 +880,17 @@ impl Bridge {
     pub(crate) fn nop(&self) {
         // SAFETY: `Call::Nop` ignores its argument pointer.
         unsafe { (*self.funcs.add(Call::Nop as usize))(std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(test)]
+mod thread_priority_tests {
+    use super::promotes;
+
+    #[test]
+    fn the_switch_names_all_or_some_threads() {
+        assert!(promotes("1", "submit") && promotes(" 1 ", "upload"));
+        assert!(promotes("submit, Heap", "heap") && !promotes("submit,heap", "upload"));
+        assert!(!promotes("", "submit") && !promotes("0", "submit"));
     }
 }

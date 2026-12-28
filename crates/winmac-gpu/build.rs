@@ -42,6 +42,7 @@ fn main() {
         ("src/metal/root-view-test.hlsl", "metal-root-view.dxil"),
         ("src/metal/count-test.hlsl", "metal-count.dxil"),
         ("src/metal/indirect-producer-test.hlsl", "metal-indirect-producer.dxil"),
+        ("src/metal/atomic-test.hlsl", "metal-atomic.dxil"),
     ] {
         println!("cargo:rerun-if-changed={src}");
         compile("cs_6_6", "main", std::path::Path::new(src), dst);
@@ -74,6 +75,7 @@ fn main() {
         ("ms_6_6", "ms_main", "metal-draw-ms.dxil"),
         ("vs_6_6", "vs_rect", "metal-draw-rect.dxil"),
         ("ps_6_6", "ps_dual", "metal-draw-dual.dxil"),
+        ("ps_6_6", "ps_drop", "metal-draw-drop.dxil"),
         ("vs_6_6", "vs_input", "metal-draw-input.dxil"),
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);

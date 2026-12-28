@@ -12,6 +12,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 fsr_stale() {
     local input
     for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
+                 "$REPO/tools/macos/fsr4/simd_kernels.py" "$REPO/tools/metal/fsr4"/* \
                  "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
                  "$REPO/tools/metal/bridge/msc-worker.c" \
                  "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
@@ -54,7 +55,7 @@ case "${WINMAC_FSR4:-0}" in
             elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
                 BRIDGE_DIR="$fsr_dir"
             else
-                echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+                echo "repro-native: FSR 4 is not installed (WinMac.app: Setup, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
         fi
         # The runtime folder install.sh built the bridge against (an install from before it noted one used the
@@ -172,6 +173,16 @@ if { [ "${WINMAC_SET:-}" = m4max-seriesx ] || [ "${WINMAC_APPLE9_MAX:-0}" = 1 ];
     esac
 fi
 d WINMAC_METAL_TEX_MIP_DROP 0
+# A relative game path is made absolute before the cd; a Z:\ path names no file here and passes as it is.
+case "$exe" in /*) ;; *) [ -f "$exe" ] && exe="$PWD/$exe" ;; esac
+# WINMAC_PRO_LOOK=1 turns the title's own picture settings up further than a console does, on top of Series X.
+if [ "${WINMAC_PRO_LOOK:-0}" = 1 ]; then
+    d WINMAC_CONSOLE series-x
+    ram=$(sysctl -n hw.memsize 2>/dev/null) || ram=
+    if [ -n "$ram" ] && [ "$((ram >> 30))" -lt 24 ]; then
+        echo "WinMac: the PS5 Pro look (WINMAC_PRO_LOOK) is meant for Macs with 24 GB of memory or more" >&2
+    fi
+fi
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
 exec bash tools/macos/play-main-mac.sh "$exe" --console "${WINMAC_CONSOLE:-series-s}" "$@"

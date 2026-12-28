@@ -145,6 +145,9 @@ pub(crate) struct Mac {
     /// barriers where every thread that has not ended meets
     /// ([`super::lds_rounds`], `emit::Options::lds_rounds`).
     pub lds_rounds: bool,
+    /// The barriers of a group of one console wave stand at fewer places
+    /// ([`super::lds_waits`], `emit::Options::lds_waits`).
+    pub lds_waits: bool,
     /// With [`Mac::walk`]: a first-lane read under a narrowed EXEC is handed
     /// over across the halves (the console's EXEC as a ballot, then its
     /// first lane's value), also in a block the group runs together
@@ -172,6 +175,9 @@ pub(crate) struct Mac {
     pub uav_level0: bool,
     /// `emit::Options::min_gather_samples`.
     pub min_gather: bool,
+    /// Level-0 samples of the 2D array dimension read a cube array ([`super::cube_array`],
+    /// `emit::Options::cube_arrays`).
+    pub cube_arrays: bool,
     /// Typed accesses add the view's gap to their element index
     /// (`emit::Options::typed_gap`).
     pub typed_gap: bool,
@@ -210,6 +216,9 @@ pub(crate) struct Mac {
     /// Shorter exact f16 roundings ([`super::f16_lean`],
     /// `emit::Options::f16_lean`).
     pub f16_lean: bool,
+    /// Built-in fractional constants of 16-bit sources as 16-bit numbers in
+    /// every instruction ([`Lower::typed_operand`], `emit::Options::f16_const`).
+    pub f16_const: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`). Exact.
@@ -254,6 +263,14 @@ pub(crate) struct Mac {
     /// Outside halves, a first-lane read of a value the same in every lane is the lane's own
     /// (`emit::Options::uniform_first`).
     pub uniform_first: bool,
+    /// With `atomic_locks`, 64-bit image `umax` and `umin` with no old value asked for are the host's
+    /// (`emit::Options::atomic_native`).
+    pub atomic_native: bool,
+    /// A traced ray needs finite components and a direction that is not
+    /// zero (`emit::Options::ray_strict`).
+    pub ray_strict: bool,
+    /// NaN tests on the bits (`emit::Options::nan_bits`, [`Lower::is_nan`]).
+    pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV
     /// after a UAV store with no barrier between gets group barriers where
     /// every lane of the group runs together ([`super::uav_order`],
@@ -276,6 +293,9 @@ pub(crate) struct Mac {
     /// Apple's converter folds `waveActiveBallot` to all lanes
     /// ([`Lower::exec_half_ballot`], `emit::Options::halves_exec_ballot`).
     pub exec_half_ballot: bool,
+    /// Outside halves, a first-lane read under a narrowed EXEC reads EXEC's first lane, not the first lane
+    /// that runs the block ([`super::first_active`], `emit::Options::first_active`).
+    pub first_active: bool,
     /// The flush of a value that is no denormal is left out: a minimum,
     /// maximum or median, a value after the output modifier, a flushed
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
@@ -292,6 +312,10 @@ pub(crate) struct Mac {
     /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
     /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
     pub dxil_fast_math: bool,
+    /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+    /// exponent-interval tracking, and `f32` guarded writes
+    /// (`emit::Options::agx_fast_valu`, `WINMAC_AGX_FAST_VALU=1`).
+    pub agx_fast_valu: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
@@ -410,6 +434,75 @@ pub(crate) fn early_depth(db_shader_control: u32, input_addr: u32, outputs: &[Si
         && input_addr & COVERAGE_INPUT == 0
         // SV_Coverage, SV_Depth and its two bounded forms, SV_StencilRef.
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17..=20))
+}
+
+/// NaN tests ([`Mac::nan_bits`]).
+impl Lower<'_> {
+    /// Whether 32-bit float `x` is a NaN: with [`Mac::nan_bits`] on its bits
+    /// (magnitude above the infinity's), which a compiler assuming no NaNs
+    /// cannot fold; otherwise, and for a value of another type, `x`
+    /// unordered with itself.
+    pub(super) fn is_nan(&mut self, x: V) -> V {
+        let c = self.cur;
+        if !self.x.mac.nan_bits || self.s.m.type_of(x) != self.s.t.f32 {
+            return self.s.m.cmp(c, pred::UNO, x, x);
+        }
+        let bits = self.as_int(x);
+        let abs = self.s.m.i32(0x7fff_ffff);
+        let mag = self.s.m.bin(c, Bin::And, bits, abs);
+        let inf = self.s.m.i32(0x7f80_0000);
+        self.s.m.cmp(c, pred::IUGT, mag, inf)
+    }
+
+    /// Whether `a` or `b` is a NaN (`fcmp uno`), through [`Lower::is_nan`].
+    pub(super) fn unordered(&mut self, a: V, b: V) -> V {
+        if !self.x.mac.nan_bits {
+            return self.s.m.cmp(self.cur, pred::UNO, a, b);
+        }
+        let na = self.is_nan(a);
+        if a == b {
+            return na;
+        }
+        let nb = self.is_nan(b);
+        self.s.m.bin(self.cur, Bin::Or, na, nb)
+    }
+
+    /// `fcmp p a b`. With [`Mac::nan_bits`] the NaN part of an ordered or unordered test is on the bits
+    /// ([`Lower::is_nan`]): an unordered compare is "either is a NaN, or the ordered one" (6, ONE, made as
+    /// OLT | OGT as for `lg`).
+    pub(super) fn float_cmp(&mut self, p: u8, a: V, b: V) -> V {
+        let c = self.cur;
+        let ordered = match p {
+            pred::ULT => Some(pred::OLT),
+            pred::UEQ => Some(pred::OEQ),
+            pred::ULE => Some(pred::OLE),
+            pred::UGT => Some(pred::OGT),
+            pred::UNE => Some(6),
+            pred::UGE => Some(pred::OGE),
+            _ => None,
+        };
+        if !self.x.mac.nan_bits {
+            self.s.m.cmp(c, p, a, b)
+        } else if p == pred::UNO {
+            self.unordered(a, b)
+        } else if p == pred::ORD {
+            let u = self.unordered(a, b);
+            let yes = self.s.m.bool(true);
+            self.s.m.bin(c, Bin::Xor, u, yes)
+        } else if let Some(o) = ordered {
+            let u = self.unordered(a, b);
+            let r = if o == 6 {
+                let lt = self.s.m.cmp(c, pred::OLT, a, b);
+                let gt = self.s.m.cmp(c, pred::OGT, a, b);
+                self.s.m.bin(c, Bin::Or, lt, gt)
+            } else {
+                self.s.m.cmp(c, o, a, b)
+            };
+            self.s.m.bin(c, Bin::Or, u, r)
+        } else {
+            self.s.m.cmp(c, p, a, b)
+        }
+    }
 }
 
 impl Lower<'_> {
@@ -585,6 +678,17 @@ impl Lower<'_> {
 }
 
 impl Lower<'_> {
+    /// Source `op` of an instruction whose sources are 16-bit or 32-bit ones (`half`: this is a 16-bit one). A
+    /// built-in fractional constant has its source's type, so in a 16-bit source 1.0 is 0x3C00 ([`Mac::f16_const`]);
+    /// without the switch it is the 32-bit number here, whose low half is 0.
+    pub(super) fn typed_operand(&mut self, inst: &Inst, op: &Operand, half: bool) -> Result<V, Why> {
+        if half && self.x.mac.f16_const {
+            self.f16_operand(inst, op)
+        } else {
+            self.operand(inst, op)
+        }
+    }
+
     /// The minimum of the 2x2 texels a bilinear sample at `point` weighs, in
     /// channel `channel` (`Mac::min_gather`): one
     /// gather and three minimums. `args` holds the gather's view and sampler.
