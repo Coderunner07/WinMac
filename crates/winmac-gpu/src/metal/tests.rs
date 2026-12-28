@@ -30,7 +30,6 @@ fn bridge(test: &str) -> Option<&'static Metal> {
 
 /// Held by the tests that build structures: the table of structures, the counts and the test switches of
 /// `crate::metal::rt` are the process's.
-#[cfg(winmac_dxc_metal)]
 fn structures_alone() -> std::sync::MutexGuard<'static, ()> {
     static ALONE: Mutex<()> = Mutex::new(());
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
