@@ -430,6 +430,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And mesh programs that state their greatest counts (`WINMAC_MESH_EXACT=0`); on, as by default, nothing.
+    let key = if winmac_shader::emit::mesh_exact_enabled() {
+        key
+    } else {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"mesh counts as declared");
+        *h.finalize().as_bytes()
+    };
     // And the four-dword loads (`WINMAC_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();

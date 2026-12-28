@@ -192,7 +192,7 @@ note=$(PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=12.0 \
 printf '%s\n' "$note" | grep -q 'macOS SDK 12.0 (< 13.0)'
 note=$(PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=15.0 \
     zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" 2>&1)
-! printf '%s\n' "$note" | grep -q '< 13.0'
+! printf '%s\n' "$note" | grep -q '< 13.0' || exit 1
 
 # 10. winmac.sh allows an SDK 12.0 loader when ntdll.so toggles x18 but carries the legacy-loader handling.
 printf '%s\n' 'winmac-legacy-x18' >> "$arm64_prefix/lib/wine/aarch64-unix/ntdll.so"

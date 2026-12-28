@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use winmac_shader::emit::Options;
 
 /// By the first 16 hex digits of their container's BLAKE3 (as the shader cache names them).
-const PROGRAMS: [&str; 57] = [
+const PROGRAMS: [&str; 58] = [
     // Ray-traced reflections and light: their filters, and bloom and lens passes
     "488b12f581b37bfc",
     "df5831eb7400953d",
@@ -72,6 +72,7 @@ const PROGRAMS: [&str; 57] = [
     "34fb51b8a0312e82", // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
     "5cf00dc39042edaf", // CS_GenerateShadowMasks_Checkerboard_NoHair
     "c89f7bd38af4f529", // CS_SceneColorTemporalResolveDualOutputDOFAware
+    "a53a7977fe762268", // CS_IrradianceCache_Shade: NaNs in its light, seen as a green cast (#840, Apple family 10)
     // The last gathering of indirect light
     "2dc364df5d3278b8", // FinalGather_0_1_1_0
     "940c2635dc1312f4", // FinalGather_1_1_1_0

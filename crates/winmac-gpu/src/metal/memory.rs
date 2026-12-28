@@ -3401,11 +3401,32 @@ mod tests {
         }
     }
 
+    /// For the tests that look something up in the index of owned spans, which must not hold another's meanwhile.
     static TEST_OWNED_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `SPANS`, held while a test fills the index of owned spans with its own, as [`sync_owned_index_from_spans`] asks:
+    /// every test that wraps memory makes the index again. Given back, the index is `SPANS`'s once more.
+    struct OwnedIndexAlone(
+        std::sync::RwLockWriteGuard<'static, BTreeMap<(usize, usize), Wrap>>,
+        #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+    );
+
+    impl OwnedIndexAlone {
+        fn take() -> Self {
+            let alone = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self(SPANS.write().unwrap_or_else(|e| e.into_inner()), alone)
+        }
+    }
+
+    impl Drop for OwnedIndexAlone {
+        fn drop(&mut self) {
+            sync_owned_index_from_spans(&self.0);
+        }
+    }
 
     #[test]
     fn find_covering_owned_span_prefers_largest_owned_over_virtual() {
-        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = OwnedIndexAlone::take();
         const PAGE: usize = 64 << 10;
         let base = 0x4000_0000usize;
         let mk = |len, handle, gpu, owned, wrap_id| Wrap {
@@ -3439,7 +3460,7 @@ mod tests {
 
     #[test]
     fn owned_span_index_bitmap_bounds_and_lookup() {
-        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = OwnedIndexAlone::take();
         const MIB: usize = 1 << 20;
         let a = 0x8000_0000usize;
         let b = 0x8400_0000usize; // 64 MiB above `a`, leaving a 60 MiB gap between them
@@ -3479,7 +3500,7 @@ mod tests {
 
     #[test]
     fn coalesced_owned_bounds_merges_two_way_and_chained_overlaps() {
-        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = OwnedIndexAlone::take();
         const STEP: usize = 32 << 20;
         let base = 0xf_0000_0000usize;
         let step = |k: usize| base + k * STEP;
@@ -3541,7 +3562,7 @@ mod tests {
 
     #[test]
     fn has_extending_owned_overlap_detects_only_out_of_bounds_overlaps() {
-        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = OwnedIndexAlone::take();
         const STEP: usize = 32 << 20;
         let base = 0xe_0000_0000usize;
         let step = |k: usize| base + k * STEP;
@@ -3579,7 +3600,7 @@ mod tests {
 
     #[test]
     fn take_superseded_owned_spans_maintains_disjoint_owned_index() {
-        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = OwnedIndexAlone::take();
         const STEP: usize = 32 << 20;
         let base = 0xd_0000_0000usize;
         let step = |k: usize| base + k * STEP;
@@ -3629,7 +3650,7 @@ mod tests {
 
     #[test]
     fn record_subsumed_wraps_captures_superseded_owned_spans_before_removal() {
-        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _alone = OwnedIndexAlone::take();
         const STEP: usize = 32 << 20;
         let base = 0xc_0000_0000usize;
         let step = |k: usize| base + k * STEP;

@@ -672,7 +672,7 @@ static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
 static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
-static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
+static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
@@ -723,7 +723,7 @@ static NTSTATUS init(void *p)
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
-                fg_project_enabled = opt && !strcmp(opt, "1") && (gpu_family == 1007 || gpu_family == 1010);
+                fg_project_enabled = opt && !strcmp(opt, "1") && (gpu_family == 1007 || gpu_family >= 1009);
                 const char *scene_opt = getenv("WINMAC_METALFX_FG_SCENE");
                 fg_scene_enabled = fg_project_enabled && scene_opt && !strcmp(scene_opt, "1");
                 fg_ui_split_enabled = fg_ui_split_env(fg_project_enabled, getenv("WINMAC_METALFX_FG_UI_SPLIT"));
@@ -1163,6 +1163,7 @@ static void install_left_title(NSWindow *window)
 
 #include "hdr.h"
 #include "layer-hud.h"
+#include "present-edge.h"
 
 
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
@@ -1170,26 +1171,6 @@ static void install_left_title(NSWindow *window)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-// WINMAC_METAL_PRESENT_FILTER=nearest (default here; the launcher asks for metalfx or linear) | linear | metalfx: how the
-// title's output plane is scaled to the drawable.
-// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is bigger than the plane (it cannot
-// shrink, and at the same size nearest is exact); otherwise see present_linear. The plane is copied into the scaler's
-// own tracked texture first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
-// What the environment asks for; the settings menu changes `present_filter_mode` while the title runs (entry 18).
-static int present_filter_env(void)
-{
-    const char *e = getenv("WINMAC_METAL_PRESENT_FILTER");
-    return !e ? 0 : !strcmp(e, "linear") ? 1 : !strcmp(e, "metalfx") ? 2 : 0;
-}
-static int present_filter_mode = -1;
-static int present_filter(void)
-{
-    if (present_filter_mode < 0) {
-        present_filter_mode = present_filter_env();
-        if (present_filter_mode) fprintf(stderr, "winmac_metal: present filter %s\n", present_filter_mode == 1 ? "linear" : "metalfx");
-    }
-    return present_filter_mode;
-}
 static id<MTLFXSpatialScaler> fx_scaler;
 static id<MTLTexture> fx_in, fx_out;
 static NSUInteger fx_iw, fx_ih, fx_ow, fx_oh;
@@ -2469,6 +2450,7 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
+        if (filter == 3) filter = 2; // edge is made on the Metal 4 path only
         id<MTLTexture> present_src = src;
         // The optional overlay is composited independently on both drawables
         // after interpolation. Only the game's final composite belongs in src.
@@ -3444,24 +3426,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
 
 #include "msc-pool.h"
 
-static id<MTLLibrary> ir_load_file(NSString *path, uint32_t magic, NSString **out_entry, NSString **out_reflected)
-{
-    NSData *blob = [NSData dataWithContentsOfFile:path];
-    if (blob.length < 16) return nil;
-    const uint8_t *p = (const uint8_t *)blob.bytes;
-    uint32_t h[4];
-    memcpy(h, p, 16);
-    if (h[0] != magic || (size_t)16 + h[1] + h[2] + h[3] != blob.length || h[1] == 0 || h[3] == 0) return nil;
-    NSString *e_str = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
-    NSString *j_str = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
-    dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    NSError *lib_err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
-    if (!lib || !e_str) return nil;
-    *out_entry = e_str;
-    *out_reflected = j_str;
-    return lib;
-}
+#include "ir-library.h"
 
 // Converts one DXIL container (carrying its root signature) to a Metal
 // function; with `json`, the converter's reflection as text. The emulated
@@ -3658,6 +3623,15 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
             NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d.%llu", file_path, (int)getpid(), (u64)(uintptr_t)pthread_self()];
             if ([out_blob writeToFile:tmp atomically:NO]) {
                 rename(tmp.UTF8String, file_path.UTF8String);
+                // The library just made holds a copy of its data: the file takes its place.
+                NSString *e2 = nil, *r2 = nil;
+                id<MTLLibrary> lean = lean_libraries() ? ir_load_file(file_path, IR_MAGIC, &e2, &r2) : nil;
+                if (lean) {
+                    library = lean;
+                    os_unfair_lock_lock(&ir_cache_lock);
+                    ir_cache[key] = @[library, entry, reflected ?: @""];
+                    os_unfair_lock_unlock(&ir_cache_lock);
+                }
             } else {
                 unlink(tmp.UTF8String);
             }
@@ -4013,9 +3987,11 @@ static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
     only_cached = (a->kind & ONLY_CACHED) != 0;
-    not_cached = keep_bounds = 0;
+    not_cached = 0;
+    // WINMAC_METAL_BOUNDS_FOR names render programs too: every stage of this pipeline keeps its bounds checks.
+    keep_bounds = (a->kind & KEEP_BOUNDS) != 0;
     int wire = (a->kind & WIRE_OVERLAY) != 0;
-    a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY);
+    a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY | KEEP_BOUNDS);
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -4636,23 +4612,53 @@ static const char *CLEAR_UAV_SOURCE =
 // The upscales the FidelityFX stand-in records
 // (`WINMAC_FIDELITYFX_METALFX`): a bilinear compute upscale, and Apple's MetalFX temporal and spatial scalers with a
 // pass that copies, sharpens and packs their output into the title's target.
+// Extract the shared exponent directly from the largest positive float.
+// 111 is the bias difference (127 - 16), 151 is 127 + 24 for 2^(24-e).
+// Negative and non-finite inputs map to zero. A 9-bit mantissa that rounds
+// to 512 needs another bit of range in all three channels.
+#define MFX_PACK_RGB9E5 \
+    "#if WINMAC_FAST_RGB9E5\n" \
+    "static inline uint pack_rgb9e5(float3 v) {\n" \
+    "    uint3 bits = as_type<uint3>(v);\n" \
+    "    float3 c = as_type<float3>(select(uint3(0), min(bits, uint3(as_type<uint>(65408.0f))), bits < 0x7f800000u));\n" \
+    "    float peak = max(c.r, max(c.g, c.b));\n" \
+    "    uint e = max(as_type<uint>(peak) >> 23, 111u) - 111u;\n" \
+    "    float scale = as_type<float>((151u - e) << 23);\n" \
+    "    if (peak * scale >= 511.5f) { ++e; scale *= 0.5f; }\n" \
+    "    uint3 m = uint3(c * scale + 0.5f);\n" \
+    "    return m.x | (m.y << 9) | (m.z << 18) | (e << 27);\n" \
+    "}\n" \
+    "#else\n" \
+    "static inline uint pack_rgb9e5(float3 v) {\n" \
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n" \
+    "    float max_c = max(c.r, max(c.g, c.b));\n" \
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n" \
+    "    float denom = exp2(float(exp_shared - 24));\n" \
+    "    int max_m = int(floor(max_c / denom + 0.5f));\n" \
+    "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n" \
+    "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n" \
+    "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n" \
+    "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n" \
+    "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n" \
+    "}\n" \
+    "#endif\n"
+
+static MTLCompileOptions *mfx_pack_options(void)
+{
+    const char *fast = getenv("WINMAC_METAL_FAST_RGB9E5");
+    if (!fast || strcmp(fast, "1")) return nil;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{@"WINMAC_FAST_RGB9E5": @1};
+    return options;
+}
+
 static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
 {
     static id<MTLComputePipelineState> pipelines[2];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
-            "static inline uint pack_rgb9e5(float3 v) {"
-            "float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));"
-            "float max_c = max(c.r, max(c.g, c.b));"
-            "int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;"
-            "float denom = exp2(float(exp_shared - 24));"
-            "int max_m = int(floor(max_c / denom + 0.5f));"
-            "if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }"
-            "uint r = min(511u, uint(floor(c.r / denom + 0.5f)));"
-            "uint g = min(511u, uint(floor(c.g / denom + 0.5f)));"
-            "uint b = min(511u, uint(floor(c.b / denom + 0.5f)));"
-            "return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u); }\n"
+            MFX_PACK_RGB9E5
             "kernel void upscale(texture2d<float,access::sample> src [[texture(0)]],"
             "texture2d<float,access::write> dst [[texture(1)]],constant uint4 &size [[buffer(0)]],"
             "uint2 p [[thread_position_in_grid]]) {"
@@ -4668,7 +4674,7 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
             "float2 uv = clamp((float2(p)+0.5f)*float2(size.xy)/float2(size.zw), float2(0.5f), float2(size.xy)-0.5f);"
             "dst.write(uint4(pack_rgb9e5(src.sample(s, uv).rgb), 0u, 0u, 0u), p); }";
         NSError *error = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:mfx_pack_options() error:&error];
         NSString *names[2] = { @"upscale", @"upscale_rgb9e5" };
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
@@ -4735,18 +4741,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
     dispatch_once(&once, ^{
         NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
             "struct Args { uint w; uint h; float sharpness; float pad; };\n"
-            "static inline uint pack_rgb9e5(float3 v) {\n"
-            "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
-            "    float max_c = max(c.r, max(c.g, c.b));\n"
-            "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
-            "    float denom = exp2(float(exp_shared - 24));\n"
-            "    int max_m = int(floor(max_c / denom + 0.5f));\n"
-            "    if (max_m == 512) { denom *= 2.0f; exp_shared += 1; }\n"
-            "    uint r = min(511u, uint(floor(c.r / denom + 0.5f)));\n"
-            "    uint g = min(511u, uint(floor(c.g / denom + 0.5f)));\n"
-            "    uint b = min(511u, uint(floor(c.b / denom + 0.5f)));\n"
-            "    return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
-            "}\n"
+            MFX_PACK_RGB9E5
             "static inline float luma(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
             "static inline float3 to_perceptual(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma(c)); }\n"
             "static inline float3 from_perceptual(float3 v) { return v / max(1.0f - luma(v), 1e-4f); }\n"
@@ -4788,7 +4783,7 @@ static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
             "    dst.write(half4(half(clamp(e, 1e-4f, 65504.0f)), 0.0h, 0.0h, 1.0h), uint2(0u, 0u));\n"
             "}\n";
         NSError *error = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:mfx_pack_options() error:&error];
         NSString *names[3] = { @"mfx_finish", @"mfx_finish_rgb9e5", @"mfx_copy_exposure" };
         for (int i = 0; i < 3; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
@@ -5730,6 +5725,29 @@ static const char *const RT_POSITIONS_SOURCE =
     "        out[at + 3u * c + 2u] = as_type<uint>(p.z);\n"
     "    }\n"
     "}\n";
+// Append to RT_POSITIONS_SOURCE. Only a contiguous, fully readable,
+// untransformed Float3 stream can skip the per-component format decoder.
+// The generic kernel handles every other geometry, including unmapped spans.
+static int rt_packed_eligible(struct rt_positions_args a)
+{
+    return a.format == MTLAttributeFormatFloat3 && a.stride == 12 && a.vertices && !a.transform &&
+           !(a.vbias & 3) && (uint64_t)(a.vbias / 4) + (uint64_t)a.vertices * 3 <= a.vlimit &&
+           a.triangles && a.triangles <= UINT32_MAX / 3;
+}
+
+static const char *const RT_PACKED_SOURCE =
+    "kernel void rt_packed(const device uint *vb [[buffer(0)]], const device uint *ib [[buffer(1)]],\n"
+    "                      device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]],\n"
+    "                      uint t [[thread_position_in_grid]]) {\n"
+    "    if (t >= a.triangles) return;\n"
+    "    const device packed_uint3 *src = (const device packed_uint3 *)(vb + a.vbias / 4u);\n"
+    "    device packed_uint3 *dst = (device packed_uint3 *)(out + a.area / 4u);\n"
+    "    for (uint c=0u; c<3u; ++c) {\n"
+    "        uint i = min(index_of(ib, a, 3u*t+c), a.vertices-1u);\n"
+    "        dst[3u*(a.first+t)+c] = src[i];\n"
+    "    }\n"
+    "}\n";
+static id<MTLComputePipelineState> rt_positions_packed;
 static id<MTLComputePipelineState> rt_positions_pipeline(void)
 {
     static id<MTLComputePipelineState> made;
@@ -5738,7 +5756,18 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
         NSError *e = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
+        const char *packed = getenv("WINMAC_METAL_RT_PACKED");
+        id<MTLLibrary> l = nil;
+        if (packed && !strcmp(packed, "1")) {
+            NSString *src = [NSString stringWithFormat:@"%s%s", RT_POSITIONS_SOURCE, RT_PACKED_SOURCE];
+            l = [device newLibraryWithSource:src options:opts error:&e];
+            id<MTLFunction> fast = [l newFunctionWithName:@"rt_packed"];
+            if (fast) rt_positions_packed = [device newComputePipelineStateWithFunction:fast error:&e];
+            if (!rt_positions_packed)
+                fprintf(stderr, "winmac_metal: packed positions unavailable, using general decoder: %s\n",
+                        e.localizedDescription.UTF8String ?: "?");
+        }
+        if (!l) l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_POSITIONS_SOURCE] options:opts error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"rt_positions"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "winmac_metal: the triangles' positions pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -6158,6 +6187,7 @@ static NTSTATUS submit(void *p)
 #define GT_ACCEL 0xACCE10ull
 #define GT_DECODE 0xDEC0D0ull
 #define GT_POSITIONS 0xC0B1E0ull
+#define GT_PACKED 0xC0B1E1ull
 #define GT_VIEW 0x51E3E0ull
 // Name each ambient pass separately so its time is not charged to the preceding title program.
 #define GT_AMBIENT 0xA8B100ull
@@ -6661,7 +6691,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_SPATIAL_UPSCALE: {
-                if (len != 11) { ok = 0; break; }
+                if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
                 id<MTLTexture> dst_tex = OBJ(o[1]);
                 if (!src_tex || !dst_tex) { ok = 0; break; }
@@ -8206,10 +8236,22 @@ static NTSTATUS submit(void *p)
                 struct rt_positions_args pa = { (uint32_t)ptriangles, (uint32_t)o[3], (uint32_t)o[2], (uint32_t)g[3], (uint32_t)g[2], (uint32_t)o[4],
                     (uint32_t)(g[1] & 15), (uint32_t)(pvlimit > 0x3fffffffull ? 0x3fffffffull : pvlimit), g[6] == 0 ? 0u : (g[6] == 2 ? 4u : 2u),
                     (uint32_t)(g[5] & 15), (uint32_t)(pilimit > 0x3fffffffull ? 0x3fffffffull : pilimit), g[9] != 0 };
-                GT_OWN(GT_POSITIONS)
+                // Changing this kernel must break a run of disjoint writes too.
+                // The fast path shares the same header, clamps and index decoding.
+                u64 pass_id = GT_POSITIONS;
+                if (rt_positions_packed && rt_packed_eligible(pa)) {
+                    pp = rt_positions_packed;
+                    pass_id = GT_PACKED;
+                    static int reported;
+                    if (!reported) {
+                        reported = 1;
+                        fprintf(stderr, "winmac_metal: packed Float3 position copies active\n");
+                    }
+                }
+                GT_OWN(pass_id)
                 COMPUTE
-                GT_OWNED(GT_POSITIONS)
-                int independent = rt_overlap && rt_independent(&rt_run, GT_POSITIONS, o[0],
+                GT_OWNED(pass_id)
+                int independent = rt_overlap && rt_independent(&rt_run, pass_id, o[0],
                     o[1] + o[2] + 36 * o[3], o[1] + o[2] + 36 * (o[3] + ptriangles),
                     g[0] == o[0] || g[4] == o[0] || g[9] == o[0]);
                 if (!independent) {
@@ -9107,10 +9149,16 @@ static NTSTATUS structure(void *p)
         if (a->op == 0) {
             struct rt_desc *d = (struct rt_desc *)(uintptr_t)a->descs;
             for (u64 i = 0; i < a->count; i++) {
-                MTLAccelerationStructureDescriptor *desc = d[i].top
-                    ? (MTLAccelerationStructureDescriptor *)rt_top(0, 0, 0, 0, d[i].count, d[i].usage)
-                    : (MTLAccelerationStructureDescriptor *)rt_bottom((const u64 *)(uintptr_t)d[i].geometries, d[i].count, d[i].usage | 0x200, 0);
-                MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:desc];
+                MTLAccelerationStructureSizes sizes;
+#if WINMAC_HAVE_MTL4
+                if (!mtl4_rt_sizes_try(d[i].top, d[i].count, (const u64 *)(uintptr_t)d[i].geometries, d[i].usage, &sizes))
+#endif
+                {
+                    MTLAccelerationStructureDescriptor *desc = d[i].top
+                        ? (MTLAccelerationStructureDescriptor *)rt_top(0, 0, 0, 0, d[i].count, d[i].usage)
+                        : (MTLAccelerationStructureDescriptor *)rt_bottom((const u64 *)(uintptr_t)d[i].geometries, d[i].count, d[i].usage | 0x200, 0);
+                    sizes = [device accelerationStructureSizesWithDescriptor:desc];
+                }
                 d[i].size = sizes.accelerationStructureSize;
                 d[i].scratch = sizes.buildScratchBufferSize;
                 d[i].refit_scratch = sizes.refitScratchBufferSize;

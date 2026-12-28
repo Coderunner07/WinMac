@@ -611,6 +611,8 @@ pub fn shaders(profile: Option<&Profile>) -> Result<(winmac_gpu::title_defaults:
             halves_whole_wave_lds: s.halves_whole_wave_lds,
             no_depth_write: s.no_depth_write,
             texture_back: s.texture_back,
+            // Until profiles carry it, the built-in value.
+            bounds_for: winmac_gpu::title_defaults::built_in().bounds_for,
             exposure: s.exposure.map(|e| (e.program, e.step_byte)),
         }))
     });

@@ -39,7 +39,8 @@ let quick = [
     // thing saved, so another choice here puts everything back as it was.
     Option("CONSOLE", "Console profile", "series-x:Series X|ps5-pro:PS5 Pro look (Series X, more detail)", "Series X needs more memory and GPU power."),
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1728x1080:1728 × 1080 (16:10)|1920x1080:1920 × 1080|2304x1440:2304 × 1440 (16:10)|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080. The 16:10 sizes fill a MacBook screen with no black bars; At 2304 × 1440 on Series S, set Render quality to 44% to keep most of the frame rate. 2560 × 1440 and 3840 × 2160 need the Series X profile."),
-    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
+    Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)"),
+    Option("APP", "Game as its own app", "1:On|0:Off", "macOS turns Game Mode on for the game in full screen. Screen recording and agents can also select it by name. On native ARM64 Wine this needs a loader such as CrossOver Preview's.")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (44...66).reversed().filter { $0 != 58 }.map { "\($0)%" }.joined(separator: "|"),
@@ -57,6 +58,7 @@ let display = [
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
+    Option("METAL_QUIT_KEY", "Command-Q quits at once", "1:On|0:Off", "Ends the game immediately, like Force Quit. Unsaved progress is lost."),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
     Option("HDR", "HDR (HDR10)", "1:On|0:Off",
            "Highlights go brighter than white on a screen with HDR, such as a MacBook Pro's XDR display. Other screens stay in SDR. On M5 Macs generated frames show much less tearing with it. You can also turn it off and on in the game: F10, HDR page. If the picture freezes at the start, turn it off."),
@@ -93,12 +95,13 @@ let screenEffects = [
     Option("HEAT_HAZE", "Heat haze", "1:On|0:Off", "Off removes heat shimmer. The sky and haze stay.")
 ]
 let inputOptions = [
-    Option("KEYMAP", "Control layout", "pc:PC|xbox:Xbox (pre-PR #21)|legacy:Legacy",
-           "Xbox restores the original controls and icons. Change layouts before launching."),
+    Option("KEYMAP", "Control layout", "pc:PC|playstation:PlayStation|xbox:Xbox (pre-PR #21)|legacy:Legacy",
+           "PlayStation uses the PC keys with Cross, Circle, Square and Triangle prompts. Xbox restores the original controls and icons. Change layouts before launching."),
     Option("KEYS", "Press Enter on startup", ":Off", "By default, presses Enter after 20, 30 and 40 seconds."),
     Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
            "Native DualSense input follows the last device used by default. Xbox layout keeps Xbox icons. Custom icons require a supported game build."),
     Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
+    Option("NATIVE_ANY_PAD", "Other controllers natively", "1:On|0:Off", "With DualSense native input on, also reads a DualShock 4 or another controller that macOS pairs but the game does not see."),
     Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
     Option("MOUSE_PAD", "Mouse look"),
     Option("MOUSE_SENS", "Mouse speed", "0.5|0.75|1|1.25|1.5|1.75|2|2.5|3"),
@@ -275,6 +278,7 @@ extension Settings {
         let prefix = PadOptions.prefix
         func on(_ suffix: String) -> Bool { padValue(prefix + suffix, parent: parent) == "1" }
         if key == "WINMAC_PROMPTS" {
+            if playstationLayout { return "The PlayStation layout always shows PlayStation prompts. Choose PC to change them." }
             return xboxLayout ? "In Controls, set Control layout to PC or Legacy to change button prompts." : nil
         }
         if key == prefix { return nil }
@@ -333,6 +337,7 @@ extension Settings {
             case "WINMAC_PROMPTS":
                 let layout = padValue("WINMAC_KEYMAP", parent: parent)
                 if layout == "xbox" { return "xbox" }
+                if layout == "playstation" { return "playstation" }
                 if padValue(PadOptions.prefix, parent: parent) == "1",
                    padValue("WINMAC_HOST_PADS", parent: parent) != "0" { return "auto" }
                 return layout == "legacy" ? "xbox" : "keyboard"
@@ -384,6 +389,14 @@ struct Settings: Codable {
     mutating func migrateAspectRatio() {
         let key = "WINMAC_METAL_ASPECT_16_9"
         if let old = extra.removeValue(forKey: key), values[key] == nil, old == "0" {
+            values[key] = old
+        }
+    }
+
+    // So could this one, and a custom value would win over the option's menu.
+    mutating func migrateGameApp() {
+        let key = "WINMAC_APP"
+        if let old = extra.removeValue(forKey: key), values[key] == nil, ["0", "1"].contains(old) {
             values[key] = old
         }
     }
@@ -526,12 +539,16 @@ struct Settings: Codable {
         .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
 
     var xboxLayout: Bool { values["WINMAC_KEYMAP"] == "xbox" }
+    /// The PC keyboard layout with the title's prompts fixed to PlayStation symbols (the runtime's
+    /// WINMAC_PROMPTS=playstation hook). The runtime itself only knows pc, xbox and legacy.
+    var playstationLayout: Bool { values["WINMAC_KEYMAP"] == "playstation" }
 
     var active: [Option] {
         var options = commonOptions
         if xboxLayout {
             options.removeAll { ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains($0.id) }
         }
+        if playstationLayout { options.removeAll { $0.id == "WINMAC_PROMPTS" } }
         switch values["RAYS"] {
         case "compute": options += compute
         case "hybrid": options += hybrid
@@ -609,6 +626,10 @@ struct Settings: Codable {
         if xboxLayout {
             result["WINMAC_PROMPTS"] = "xbox"
             result["WINMAC_ONE_PAD"] = "0"
+        }
+        if playstationLayout {
+            result["WINMAC_KEYMAP"] = "pc"
+            result["WINMAC_PROMPTS"] = "playstation"
         }
         result["WINMAC_GPU"] = "metal"
         if hardwareRays {
@@ -944,6 +965,7 @@ struct LaunchProfile {
     func restore(_ data: Data?) -> Settings {
         var saved = data.flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? seed
         saved.migrateAspectRatio()
+        saved.migrateGameApp()
         saved.migratePad()
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         return saved

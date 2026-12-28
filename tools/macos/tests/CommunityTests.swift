@@ -120,6 +120,13 @@ struct CommunityTests {
         let reloaded = SavedConfigs(defaults: defaults)
         precondition(reloaded.items.map(\.name) == ["Imported", "Before B", "Mine"], "\(reloaded.items.map(\.name))")
         precondition(reloaded.items[2].apply(to: mine).values == applied.values)
+        // A config saved while WINMAC_APP was a custom value sets the option, so that its menu can turn it off.
+        var byHand = Settings()
+        byHand.extra = ["WINMAC_APP": "1"]
+        var back = SavedConfig(name: "By hand", from: byHand).apply(to: Settings())
+        precondition(back.extra["WINMAC_APP"] == nil && back.environment["WINMAC_APP"] == "1")
+        back.values["WINMAC_APP"] = "0"
+        precondition(back.environment["WINMAC_APP"] == "0")
         precondition(reloaded.items[0].switches["WINMAC_SET"] == "16gb")
         reloaded.remove(reloaded.items[1].id)
         precondition(SavedConfigs(defaults: defaults).items.count == 2)

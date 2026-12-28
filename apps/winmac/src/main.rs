@@ -12,6 +12,8 @@ mod character_graph;
 mod code_sites;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cull_area;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod far_shadows;
 mod gi_ultra;
 #[cfg(windows)]
 mod first_person_fov;
@@ -27,6 +29,10 @@ mod mods;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mixer_filter;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod path_table;
 mod effects_at_source;
 #[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
@@ -46,13 +52,15 @@ mod pager;
 mod subrender;
 // Where each patch of the title's code takes its table from: the profile, else built in.
 mod tables;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod title_code;
 #[cfg(any(windows, target_os = "macos"))]
 mod translate;
 #[cfg(windows)]
 mod weather;
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -397,7 +405,32 @@ fn show_config() -> Result<()> {
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    check_policy(&cfg)
+    let policy = check_policy(&cfg);
+    check_game_dir(&cfg)?;
+    policy
+}
+
+fn check_game_dir(cfg: &winmac_core::Config) -> Result<()> {
+    let Some(dir) = &cfg.game_dir else {
+        return Ok(());
+    };
+    let reason = match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => "is not a directory".to_owned(),
+        Err(_) if dir == Path::new(r"D:\winmac-data\game") => {
+            "is the example path from winmac.example.toml".to_owned()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "does not exist".to_owned(),
+        Err(e) => format!("cannot be accessed ({e})"),
+    };
+    anyhow::bail!(
+        "game_dir '{}' {reason}. Set [paths].game_dir in {} or WINMAC_GAME_DIR to your game folder",
+        dir.display(),
+        cfg.source
+            .as_deref()
+            .unwrap_or(Path::new("winmac.toml"))
+            .display()
+    )
 }
 
 /// Reports each configured path the asset policy refuses, and fails if

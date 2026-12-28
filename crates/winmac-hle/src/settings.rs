@@ -397,7 +397,7 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) if text.contains('\0') => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "settings.ini contains NUL bytes (expected UTF-8)",
+            "the file contains NUL bytes (expected UTF-8)",
         )),
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -407,7 +407,7 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending `.ini.new` file.
-fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+pub(crate) fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -418,7 +418,7 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
         file.sync_all()?;
         drop(file);
         if read_settings(path)?.as_deref() != previous {
-            return Err(std::io::Error::other("settings.ini changed while saving"));
+            return Err(std::io::Error::other("the file changed while saving"));
         }
         std::fs::rename(&new, path)
     })();
