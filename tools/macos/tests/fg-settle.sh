@@ -917,6 +917,22 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
         }
     }
+    // Three pictures a call: at the quarters.
+    {
+        id<MTLTexture> three[3] = { out[0], out[1], picture(ui.pixelFormat, OW, OH) };
+        HUD(pic[2]);
+        fg_project_third = three[2];
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[2], pic[1], bare, depth[2], motion[2], NO, NO }, three[0], three[1]);
+        assert(!fg_project_third);
+        for (int i = 0; i < 3; i++) {
+            READ(three[i], px);
+            const int left = was + (i + 1) * STEP / 4;
+            const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / 4);
+            printf("fg-settle: %d/4: off by %.4f in the box, %.4f if it were the next quarter\n", i + 1, here, other);
+            assert(here < 0.01 && other > 0.04);
+            for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
+        }
+    }
     // Backward: what was at one third is at two thirds.
     id<MTLTexture> back = picture(MTLPixelFormatRG32Float, W, H);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {

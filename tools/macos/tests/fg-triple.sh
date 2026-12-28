@@ -67,6 +67,13 @@ int main(void) {
     c = (FG3Clock){0}; fg3_plan(&c, 1, 9, 3, due); assert(due[2] < 1.2);
     c = (FG3Clock){0}; fg3_plan(&c, 1, NAN, 3, due); assert(isfinite(due[2]) && due[2] < 1.1);
     assert(!fg3_stale(1.0, 1.0, dt, 3) && !fg3_stale(1.010, 1.0, dt, 3) && fg3_stale(1.012, 1.0, dt, 3));
+    // Three made pictures: four steps in order. WINMAC_METALFX_FG_FACTOR=4 makes no more than the display can show.
+    double four[4];
+    c = (FG3Clock){0}; fg3_plan(&c, 700, 1 / 15.0, 4, four);
+    for (int i = 1; i < 4; i++) assert(NEAR(four[i] - four[i - 1], 1 / 60.0));
+    assert(fg3_wanted(1 / 15.0, 60) == 3 && fg3_wanted(1 / 20.0, 60) == 2 && fg3_wanted(1 / 30.0, 60) == 1);
+    assert(fg3_wanted(1 / 30.0, 120) == 3 && fg3_wanted(1 / 40.0, 120) == 2 && fg3_wanted(1 / 60.0, 120) == 1);
+    assert(fg3_wanted(1, 60) == 3 && fg3_wanted(0, 60) == 1 && fg3_wanted(NAN, 60) == 1);
     puts("clock passed");
 }
 C
