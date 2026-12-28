@@ -284,6 +284,8 @@ struct CatalogueTests {
                             precondition(env["WINMAC_FSR4_MODE"] == String(value.dropFirst(5)) && env[upscaler.id] == "temporal")
                         case "WINMAC_CONSOLE" where value == "ps5-pro":
                             precondition(env[option.id] == "series-x" && env["WINMAC_PRO_LOOK"] == (Settings.proLook ? "1" : nil))
+                        case "WINMAC_KEYMAP" where value == "playstation":
+                            precondition(env[option.id] == "pc" && env["WINMAC_PROMPTS"] == "playstation")
                         case wineRuntime.id:
                             precondition(env["WINMAC_ARM64_TRANSLATOR"] == String(value.dropFirst(6)) && env["WINMAC_WINE_ARM64"] == "1")
                         case _ where Settings.onWhenSet.contains(option.id) && value == "0":
