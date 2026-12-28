@@ -2710,9 +2710,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 id<MTLTexture> cov_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> wire_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> dst_tex = o[2] ? OBJ(o[2]) : nil;
-                id<MTLComputePipelineState> wp_pipe = dst_tex ? wire_resolve_pipeline(dst_tex.pixelFormat == MTLPixelFormatR32Uint) : nil;
-                if (!cov_tex || !wire_tex || !wp_pipe) break;
+                if (!cov_tex || !wire_tex || !dst_tex) break;
                 struct wire_resolve_params wp = wire_resolve_args(o);
+                int packed = dst_tex.pixelFormat == MTLPixelFormatR32Uint;
+                int steady = wire_resolve_steady_enabled() && wp.shift[0] == 0.0f && wp.shift[1] == 0.0f;
+                id<MTLComputePipelineState> wp_pipe = steady ? wire_resolve_steady_pipeline(packed) : nil;
+                if (!wp_pipe) {
+                    steady = 0;
+                    wp_pipe = wire_resolve_pipeline(packed);
+                }
+                if (!wp_pipe) break;
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
@@ -2725,8 +2732,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
                 [at_c setTexture:wire_tex.gpuResourceID atIndex:2];
                 [at_c setAddress:M4_TLAB(&wp, sizeof(wp)) atIndex:0];
-                [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
-                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                if (steady) {
+                    NSUInteger qw = (wp.size[0] + 1) / 2, qh = (wp.size[1] + 1) / 2;
+                    NSUInteger side = wp_pipe.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8;
+                    [ce4 dispatchThreadgroups:MTLSizeMake((qw + side - 1) / side, (qh + side - 1) / side, 1)
+                        threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
+                } else {
+                    [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
+                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                }
                 [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
                 ce4_stages_dirty |= MTLStageDispatch;
