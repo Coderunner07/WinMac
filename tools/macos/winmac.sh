@@ -16,6 +16,15 @@ case "${WINE:-}" in
     ''|/*) ;;
     *) WINE="$PWD/$WINE" ;;
 esac
+# Likewise a relative game path. A Z:\ path names no file here and passes as it is.
+for arg in "$@"; do
+    case "$arg" in
+        /*|-*) ;;
+        *.[eE][xX][eE]|*/*) [ -e "$arg" ] && arg="$PWD/$arg" ;;
+    esac
+    set -- "$@" "$arg"
+    shift
+done
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # The window title names the commit. It is passed at run time: built into the binary, every commit (or branch
@@ -52,8 +61,15 @@ if [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ "$WINE_IS_ARM64" = 0 ]; then
     echo "Unset WINE (and run tools/macos/setup-arm64.sh) or unset WINMAC_WINE_ARM64 to run with Rosetta 2." >&2
     exit 1
 fi
+# The ready-built engine (tools/macos/install-engine.sh) takes the place of what Cargo builds: nothing is compiled here
+# then, and no developer tools are needed. WINMAC_PREBUILT=0 builds from the sources although it is there.
+PREBUILT=0
+if [ "${WINMAC_PREBUILT:-1}" != 0 ] && [ -f "$ROOT/target/engine/engine.json" ]; then
+    PREBUILT=1
+    [ "${WINMAC_DIAGNOSTICS:-0}" != 1 ] || echo "winmac.sh: the ready-built engine has no diagnostics build; starting the normal one" >&2
+fi
 SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"
-if [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
+if [ $PREBUILT = 0 ] && [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
     && [ -f "$SDK_DIR/crt/lib/arm64ec/msvcrt.lib" ] \
     && [ -d "$(rustc --print sysroot 2>/dev/null)/lib/rustlib/arm64ec-pc-windows-msvc" ]; then
     WINMAC_ARM64EC=1
@@ -75,22 +91,30 @@ if [ "${WINMAC_GPU:-}" != metal ]; then
         exit 1
     }
 fi
+# Apple's /usr/bin/python3 (benchmark.py) hands these three on, a start from the app or a shell does not. The build starts
+# over when they change, so going from a benchmark to playing built winmac.exe again. Values of your own stay.
+[ "${CPATH:-}" != /usr/local/include ] || unset CPATH
+[ "${LIBRARY_PATH:-}" != /usr/local/lib ] || unset LIBRARY_PATH
+if [ -n "${SDKROOT:-}" ] && [ "$SDKROOT" = "$(env -u SDKROOT xcrun --show-sdk-path 2> /dev/null)" ]; then
+    unset SDKROOT
+fi
 # The 64-thread argument clamp is compiled at build time with a native DXC on PATH
 # or with the DXC that D3DMetal ships: CrossOver's own compiler refuses it, and
 # without it the one-thread form runs instead. A WINMAC_HELPER_DXC already set wins.
-if [ -z "${WINMAC_HELPER_DXC:-}" ]; then
+if [ $PREBUILT = 0 ] && [ -z "${WINMAC_HELPER_DXC:-}" ]; then
     native_dxc=$(command -v dxc 2>/dev/null || true)
     if [ -n "$native_dxc" ] && [ -x "$native_dxc" ]; then
         export WINMAC_HELPER_DXC="$native_dxc"
     fi
 fi
-if [ -z "${WINMAC_HELPER_DXC:-}" ]; then
+if [ $PREBUILT = 0 ] && [ -z "${WINMAC_HELPER_DXC:-}" ]; then
     if [ -z "${DXC_LIB:-}" ]; then
         for cand in \
             "$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib" \
             "$ROOT/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib" \
             "$HOME/Library/Caches/winmac-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib"; do
-            [ -f "$cand" ] && { DXC_LIB="$cand"; break; }
+            # Written one way whichever Wine runs: the build starts over when the text of the path changes.
+            [ -f "$cand" ] && { DXC_LIB="$(cd "$(dirname "$cand")" && pwd -P)/${cand##*/}"; break; }
         done
     fi
     if [ -n "${DXC_LIB:-}" ] && [ -f "$DXC_LIB" ]; then
@@ -128,6 +152,11 @@ else
         echo "native ARM64 Wine loader at $arm64_app is not validly signed: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
         exit 1
     fi
+    # A Wine from before 20 Dec 2026 lacks coreaudio-z-timer-and-level.patch: after a busy moment its sound stutters until
+    # the title is closed. The app says so too (Launch.swift, arm64WineOutdated).
+    if [ -f "$arm64_unix/winecoreaudio.so" ] && ! grep -a -q 'WINMAC_AUDIO_LEVEL' "$arm64_unix/winecoreaudio.so"; then
+        echo "winmac.sh: this native ARM64 Wine is out of date, and its sound can start to stutter while you play. To update it, run tools/macos/setup-arm64.sh (in WinMac.app: Setup, Native ARM64 Wine, Update)." >&2
+    fi
     if [ -f "$arm64_unix/ntdll.so" ] && ! grep -a -q 'winmac-legacy-x18' "$arm64_unix/ntdll.so" &&
         nm -u "$arm64_unix/ntdll.so" 2> /dev/null | grep -q '_os_set_custom_x18_abi_enabled'; then
         for loader in "$WINE" "$arm64_app/Contents/MacOS/wine"; do
@@ -151,8 +180,14 @@ else
     fi
 fi
 # Ask Cargo where it builds executables, including any configured target directory.
-metadata=$(cargo metadata --format-version 1 --no-deps)
-target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+if [ $PREBUILT = 1 ]; then
+    target_dir="$ROOT/target/engine"
+    _WINMAC_WIN_BUILT=1
+    _WINMAC_NATIVE_BUILT=1
+else
+    metadata=$(cargo metadata --format-version 1 --no-deps)
+    target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+fi
 
 mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
 mem_gb=$((mem_bytes / 1073741824))
@@ -164,9 +199,9 @@ fi
 ensure_windows_build() {
     [ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0
     if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
+        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET" || return 1
     else
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --target "$TARGET"
+        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --target "$TARGET" || return 1
     fi
     _WINMAC_WIN_BUILT=1
 }
@@ -189,6 +224,8 @@ ensure_native_prebuilder() {
         _dylib="$ROOT/target/metal/arm64-unix/winmac_metal.dylib"
     fi
     [ -f "$_dylib" ] || return 1
+    # A library older than its bridge refuses every pipeline: made again here, or Wine prepares.
+    sh "$ROOT/tools/macos/native-bridge.sh" "$_dylib" || return 1
     if [ -z "${WINMAC_MSC_LIB:-}" ]; then
         _msc="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"
@@ -266,11 +303,18 @@ fi
 # Wine see the same saves (tools/macos/saves-folder.sh; it brings in each prefix's saves once and never deletes any).
 # WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep the data where they say.
 _config="${WINMAC_CONFIG:-$ROOT/winmac.toml}"
+_pointer="${WINMAC_SUPPORT_DIR:-$HOME/Library/Application Support/WinMac}/saves-folder"
 if [ -z "${WINMAC_DATA_DIR:-}" ] && [ "${WINMAC_SAVES_FOLDER:-1}" != 0 ] &&
    ! grep -q -E '^[[:space:]]*data_dir[[:space:]]*=' "$_config" 2>/dev/null; then
     if _saves=$("$ROOT/tools/macos/saves-folder.sh" prepare); then
         export WINMAC_DATA_DIR="Z:$(printf '%s' "$_saves" | tr '/' '\\')"
         export WINMAC_CONTROLS_FILE="${WINMAC_CONTROLS_FILE:-$WINMAC_DATA_DIR\\controls.ini}"
+    elif [ "${1:-}" = run ] && [ -s "$_pointer" ]; then
+        # A chosen folder (on a drive not plugged in, say): progress saved in the prefix would never be brought back.
+        echo "Could not use your saves folder, $("$ROOT/tools/macos/saves-folder.sh" path). If its drive is not plugged in, plug it in and start again. WINMAC_SAVES_FOLDER=0 starts without it, but what you save then is not copied into the folder later." >&2
+        # saves-folder.sh reset copies from the folder first, so it cannot help here.
+        echo "If the folder is gone for good, go back to the default one, which has your saves from before you chose another: rm \"$_pointer\"" >&2
+        exit 1
     else
         echo "Could not prepare the saves folder; this start uses the saves inside the Wine prefix." >&2
     fi
@@ -380,7 +424,7 @@ run_pack_pipelines_step() {
     if [ -n "${NATIVE_WINMAC:-}" ]; then
         run_logged_step "$_log" env WINMAC_PREBUILD=1 WINMAC_PREWARM="$_mode" "$NATIVE_WINMAC" translate --cache --pipelines --jobs "$_jobs" "$native_pack"
     else
-        ensure_windows_build
+        ensure_windows_build || return 1
         run_logged_step "$_log" env WINMAC_PREBUILD=1 WINMAC_PREWARM="$_mode" "$WINE" "$target_dir/$TARGET/release/winmac.exe" translate --cache --pipelines --jobs "$_jobs" "$pack"
     fi
 }

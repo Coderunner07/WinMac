@@ -276,11 +276,11 @@ pub fn population(base: usize) {
     );
 }
 
-/// `WINMAC_DRAW_SCALE`: holds the title's world detail distance scale at the title's own value times the
-/// switch (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
+/// `WINMAC_DRAW_SCALE` and F10's "Object detail distance": holds the title's world detail distance scale at the
+/// title's own value times the one asked for (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
 /// it, and only where that code is what the table names; no title code is changed. Call before the title runs.
 pub fn draw_scale(base: usize) {
-    let Some(scale) = winmac_hle::population::draw_scale() else { return };
+    let scale = winmac_hle::population::draw_scale().unwrap_or(1.0);
     let Some(store) = winmac_game::hooks::hooks().detail_scale.as_ref() else {
         tracing::warn!("hook: none in the table (the world detail scale): WINMAC_DRAW_SCALE does nothing");
         return;
@@ -293,7 +293,7 @@ pub fn draw_scale(base: usize) {
     };
     // SAFETY: the f32 global the title's own start-up code stores, in the image mapped for the process's life.
     unsafe { winmac_hle::population::hold_detail(base + at, scale) };
-    println!("draw distance  the world detail scale is held at {scale} of the title's own (WINMAC_DRAW_SCALE)");
+    println!("draw distance  the world detail scale starts at {scale} of the title's own (WINMAC_DRAW_SCALE; F10 changes it)");
 }
 
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -746,12 +746,11 @@ static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
-    // SAFETY: the title's settings block, writable on the applying thread.
-    unsafe { winmac_hle::settings::applying(settings as *mut u8) };
     // SAFETY: original function with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    // SAFETY: the title's manager and settings block, writable on the applying thread.
+    unsafe { winmac_hle::settings::applied(manager, settings as *mut u8, || original(manager, settings, flag)) }
 }
 
 extern "system" fn settings_asked(manager: usize) -> u64 {
@@ -761,6 +760,18 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
+}
+
+static HDR_SUPPORTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title's screen takes HDR: no while the player has HDR off in the settings menu.
+extern "system" fn hdr_supported() -> u8 {
+    if winmac_hle::settings::hdr_held_off() {
+        return 0;
+    }
+    // SAFETY: the original function, which takes nothing.
+    let original: extern "system" fn() -> u8 = unsafe { std::mem::transmute(HDR_SUPPORTED.load(Ordering::Acquire)) };
+    original()
 }
 
 /// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
@@ -776,6 +787,11 @@ pub fn title_settings(base: usize) {
     ];
     if group_matches(base, &group) && place_group(base, &group) {
         winmac_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        winmac_hle::settings::hook_hdr_sliders(base + m.hdr_listener, base + m.hdr_paper_white);
+        let hdr = [("the screen's HDR", &m.hdr_supported, hdr_supported as *const () as usize, &HDR_SUPPORTED)];
+        if group_matches(base, &hdr) && place_group(base, &hdr) {
+            winmac_gpu::hdr::title_switches();
+        }
         tracing::debug!("hook: title frame settings manager detoured (motion blur)");
     }
 }

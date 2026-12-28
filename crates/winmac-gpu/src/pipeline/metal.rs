@@ -148,6 +148,16 @@ fn conservative_grid_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("WINMAC_CONSERVATIVE_GRID"))
 }
 
+/// The layers a grid is drawn in (`WINMAC_CONSERVATIVE_GRID_LAYERS`, a power of two up to 64; 8 unless set, 1: one as the
+/// title has it). A grid is as large as a tile or two of the chip's, so in one layer one or two cores do all of it.
+pub(crate) fn grid_layers() -> u32 {
+    static LAYERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LAYERS.get_or_init(|| {
+        let asked = std::env::var("WINMAC_CONSERVATIVE_GRID_LAYERS").ok().and_then(|v| v.trim().parse::<u32>().ok());
+        if conservative_grid_on() { asked.filter(|n| n.is_power_of_two() && *n <= 64).unwrap_or(8) } else { 1 }
+    })
+}
+
 /// Whether a pipeline with rasterizer state `r` and targets `t` draws volumes into a grid: conservative
 /// triangles of a vertex program without an input layout, and no target.
 fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize) -> bool {
@@ -166,9 +176,20 @@ fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool,
     volume_draw(r, t, vertex, inputs) && pixel.is_some_and(winmac_shader::emit::only_flat_inputs)
 }
 
-/// The parts of a render pipeline that is made again for other target formats.
+/// Each stage's program as the converter takes it: the translation's container with the root signature `layout`
+/// gives that stage. A pipeline is made from these; a variant of it made later takes the same bytes from here again,
+/// since a pipeline keeps its stages and its layout and neither changes (keeping the containers too was a second
+/// copy of every drawn program for the whole run).
+fn stage_containers(stages: &[(Arc<Shader>, Visibility)], layout: &Layout) -> Option<Vec<Vec<u8>>> {
+    stages
+        .iter()
+        .map(|(s, v)| with_root_signature(&s.translated()?.host.dxil, &layout.root.for_stage(*v).serialize()).ok())
+        .collect()
+}
+
+/// The parts of a render pipeline that is made again for other target formats, beside its programs
+/// ([`stage_containers`]).
 struct VariantSource {
-    containers: Vec<Vec<u8>>,
     /// The pixel program `WINMAC_GLASS_LIMIT` swapped in, tried first, as when the title's pipeline was made.
     glass: Option<Vec<u8>>,
     geometry: Option<Vec<u8>>,
@@ -494,13 +515,14 @@ impl MetalPipeline {
     #[cfg(windows)]
     pub(crate) fn drops(&self) -> Option<Handle> {
         *self.drops.get_or_init(|| {
-            let src = self.variant_src.as_ref().filter(|s| s.geometry.is_none() && !s.mesh && s.inputs.is_empty() && s.containers.len() > 1)?;
+            let src = self.variant_src.as_ref().filter(|s| s.geometry.is_none() && !s.mesh && s.inputs.is_empty() && self.stages.len() > 1)?;
             let started = std::time::Instant::now();
             let Some(targets) = crate::metal::rain_layer::targets(&src.targets) else {
                 tracing::warn!(blend = format_args!("{:#x}", src.targets.blend[0]), "WINMAC_RAIN_LAYER: drops that blend another way stay in the scene");
                 return None;
             };
-            match crate::metal::metal()?.render_pipeline(Program::Vertex(&src.containers[0]), Some(&src.containers[1]), &targets, &[]) {
+            let containers = stage_containers(&self.stages, &self.layout)?;
+            match crate::metal::metal()?.render_pipeline(Program::Vertex(&containers[0]), Some(&containers[1]), &targets, &[]) {
                 Ok(p) => {
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer made");
                     Some(p.handle)
@@ -541,12 +563,13 @@ impl MetalPipeline {
             return h;
         }
         let Some(m) = crate::metal::metal() else { return self.handle };
+        let Some(containers) = stage_containers(&self.stages, &self.layout) else { return self.handle };
         let first = match &src.geometry {
-            Some(gs) => Program::Geometry { vertex: &src.containers[0], geometry: gs },
-            None if src.mesh => Program::Mesh(&src.containers[0]),
-            None => Program::Vertex(&src.containers[0]),
+            Some(gs) => Program::Geometry { vertex: &containers[0], geometry: gs },
+            None if src.mesh => Program::Mesh(&containers[0]),
+            None => Program::Vertex(&containers[0]),
         };
-        let fragment = (src.containers.len() > 1).then(|| src.containers[1].as_slice());
+        let fragment = containers.get(1).map(Vec::as_slice);
         let targets = RenderTargets { colors: want, ..src.targets };
         let made_again = match src.glass.as_deref() {
             Some(bytes) => m
@@ -612,7 +635,7 @@ impl MetalPipeline {
         let l = layout(&[(&translated.host, vis)], vis == Visibility::All, true);
         let container = with_root_signature(&translated.host.dxil, &l.root.for_stage(vis).serialize())
             .map_err(|e| format!("root signature: {e}"))?;
-        m.warm_shader_ir(&container)
+        m.warm_shader_ir(&container, vis == Visibility::All && keeps_bounds(&stage_shader.hash))
     }
 
     fn build(
@@ -620,6 +643,7 @@ impl MetalPipeline {
         g: Option<&GraphicsState>,
         prebuild: bool,
     ) -> Option<MetalPipeline> {
+        let _wait = crate::stall::scope(crate::stall::Wait::PipelineBuild);
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -694,10 +718,17 @@ impl MetalPipeline {
             };
             let compute_samplers = vec![stage_samplers(Visibility::All)];
             dump_compute(&shaders[0].hash, &c, host[0].0);
-            return match m.compute_pipeline(&c) {
+            let made = m.compute_pipeline_with(&c, keeps_bounds(&shaders[0].hash)).or_else(|error| {
+                if !keeps_bounds(&shaders[0].hash) || !error.starts_with("pipeline kind") {
+                    return Err(error);
+                }
+                tracing::warn!(?shaders, "WINMAC_METAL_BOUNDS_FOR: the Metal bridge is older (build it again); this program goes on without bounds checks");
+                m.compute_pipeline(&c)
+            });
+            return match made {
                 Ok(p) => {
-                    // With the bridge's GPU times: which program a pipeline it names is.
-                    if names_handles() {
+                    // Compute fault notes also name handles, even without GPU timing.
+                    if names_handles() || encoder_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
@@ -781,14 +812,13 @@ impl MetalPipeline {
                 2 => winmac_shader::emit::Culled::Back,
                 _ => winmac_shader::emit::Culled::None,
             };
-            winmac_shader::emit::conservative_gs(&host[0].0.dxil, culled, raster.winding == 1)
+            winmac_shader::emit::conservative_gs(&host[0].0.dxil, culled, raster.winding == 1, grid_layers())
                 .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "WINMAC_CONSERVATIVE_GRID: no geometry shader; drawn as before"))
                 .ok()
         } else {
             geometry
         };
-        let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
-        let Some(containers) = containers else {
+        let Some(containers) = stage_containers(&stages, &layout) else {
             return refuse(2, "container", shaders);
         };
         let is_mesh = stages[0].1 == Visibility::Mesh;
@@ -902,12 +932,11 @@ impl MetalPipeline {
             rect_inputs,
             static_samplers,
             variant_src: Some(VariantSource {
-                containers: containers.clone(),
-                glass: glass.clone(),
+                glass,
                 geometry: geometry_bytes,
                 mesh: is_mesh,
                 targets,
-                inputs: inputs.clone(),
+                inputs,
             }),
             variants: Default::default(),
             barrier_after: false,
@@ -956,6 +985,34 @@ fn barrier_after_pipes() -> &'static std::collections::HashSet<String> {
     })
 }
 
+/// Compute programs that read past the end of a view and count on the zeros D3D12 and the console give there. Both
+/// spread the light of the irradiance cache and read a probe's record at the index that stands for no probe, behind
+/// the last one: `CS_IrradianceCache_SpatialFilter_Separable`, `CS_IrradianceCache_ShadeCopy`.
+const READ_PAST_THE_END: [&str; 2] = ["24da8a76ee9d2bda", "655606bde02cfb00"];
+
+/// `WINMAC_METAL_BOUNDS_FOR`: the compute programs converted with bounds checks where `WINMAC_METAL_BOUNDS` leaves
+/// them out. `1` is [`READ_PAST_THE_END`], else a comma-separated list of hashes; unset, empty or `0` is none.
+fn parse_bounds_for(raw: &str) -> std::collections::HashSet<String> {
+    match raw.trim() {
+        "0" => Default::default(),
+        "1" => READ_PAST_THE_END.map(str::to_owned).into(),
+        list => parse_barrier_after_pipes(list),
+    }
+}
+
+/// Whether the compute program `hash` keeps its bounds checks ([`parse_bounds_for`]).
+fn keeps_bounds(hash: &str) -> bool {
+    static PROGRAMS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let programs = PROGRAMS.get_or_init(|| {
+        let set = parse_bounds_for(&std::env::var("WINMAC_METAL_BOUNDS_FOR").unwrap_or_default());
+        if !set.is_empty() {
+            tracing::info!(count = set.len(), "WINMAC_METAL_BOUNDS_FOR: bounds checks kept in these compute programs");
+        }
+        set
+    });
+    !programs.is_empty() && programs.contains(&hash.to_ascii_lowercase())
+}
+
 /// Whether pipelines are logged with the handle the bridge names them by: with
 /// `WINMAC_METAL_GPU_TIMES` (its per-pipeline times) or `WINMAC_METAL_FRAME_LEVELS=2`
 /// (its per-frame pipeline counts).
@@ -964,6 +1021,14 @@ fn names_handles() -> bool {
     *ON.get_or_init(|| {
         std::env::var_os("WINMAC_METAL_GPU_TIMES").is_some()
             || std::env::var("WINMAC_METAL_FRAME_LEVELS").as_deref() == Ok("2")
+    })
+}
+
+// Match error_encoders() in the bridge, including an explicit opt-out.
+fn encoder_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("WINMAC_METAL_ERROR_ENCODERS").is_some_and(|v| !v.is_empty() && v != "0")
     })
 }
 
@@ -987,6 +1052,62 @@ mod tests {
         assert_eq!(parse_glass_limit("0.25"), Some(0.25));
         for value in ["", "0", "-1", "NaN", "inf", "65"] {
             assert_eq!(parse_glass_limit(value), None);
+        }
+    }
+
+    /// A variant's programs are the ones its pipeline was made from: each stage's container comes out the same every
+    /// time, with that stage's own bindings, and holds the whole translation, so nothing is lost by not keeping it.
+    #[cfg(windows)]
+    #[test]
+    fn a_pipelines_programs_are_made_again_byte_for_byte() {
+        use winmac_shader::native::{HwStage, RootType};
+        let stage = |name, stage, v, fill: u8, root_cbvs, dwords: u32| {
+            // A container of one part.
+            let part: Vec<u8> = [b"DXIL".as_slice(), &4096u32.to_le_bytes(), &[fill; 4096]].concat();
+            let mut dxil = vec![0; 36];
+            dxil[..4].copy_from_slice(b"DXBC");
+            dxil[24..28].copy_from_slice(&(36 + part.len() as u32).to_le_bytes());
+            dxil[28..32].copy_from_slice(&1u32.to_le_bytes());
+            dxil[32..36].copy_from_slice(&36u32.to_le_bytes());
+            dxil.extend(part);
+            let host = winmac_shader::emit::HostShader {
+                stage,
+                dxil,
+                user_data: (0..dwords)
+                    .map(|dword| winmac_shader::emit::UserData { index: dword, slot: 0, root: RootType::Constants, dword })
+                    .collect(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs,
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_srv_bytes: Vec::new(),
+                memory: false,
+                memory_writes: false,
+                view_addresses: false,
+                heap: false,
+                heap_writes: false,
+                view_marks: false,
+                host_reads: Default::default(),
+            };
+            (Shader::for_test(name, crate::pipeline::Translated { host, used: Vec::new(), format: false }), v)
+        };
+        let stages = vec![
+            stage("vertex", HwStage::Vs, Visibility::Vertex, 0x5a, vec![2], 3),
+            stage("pixel", HwStage::Ps, Visibility::Pixel, 0xc3, vec![7, 9], 1),
+        ];
+        let host: Vec<_> = stages.iter().map(|(s, v)| (&s.translated().unwrap().host, *v)).collect();
+        let layout = layout(&host, false, true);
+        let first = stage_containers(&stages, &layout).expect("containers");
+        assert_eq!(first.len(), 2);
+        for ((shader, v), made) in host.iter().zip(&first) {
+            let signature = layout.root.for_stage(*v).serialize();
+            assert_eq!(*made, with_root_signature(&shader.dxil, &signature).unwrap());
+            assert!(made.len() >= shader.dxil.len() + signature.len(), "the translation and its root signature");
+        }
+        assert_ne!(first[0], first[1]);
+        for _ in 0..3 {
+            assert_eq!(stage_containers(&stages, &layout).as_ref(), Some(&first));
         }
     }
 
@@ -1062,6 +1183,17 @@ mod tests {
             change(&mut other);
             assert!(!volume_draw(&r, &other, true, 0));
         }
+    }
+
+    #[test]
+    fn bounds_for_takes_the_known_programs_or_a_list() {
+        for none in ["", " ", "0", ","] {
+            assert!(parse_bounds_for(none).is_empty(), "{none:?}");
+        }
+        let known = parse_bounds_for(" 1 ");
+        assert!(known.len() == 2 && READ_PAST_THE_END.iter().all(|h| known.contains(*h)));
+        let list = parse_bounds_for("24DA8A76EE9D2BDA, 0123456789abcdef");
+        assert!(list.len() == 2 && list.contains("24da8a76ee9d2bda") && !list.contains("655606bde02cfb00"));
     }
 
     #[test]

@@ -23,6 +23,10 @@ static _Atomic int mtl4_post_fault_bar = 0;
 static __strong id mtl4_queue;
 static id<MTLSharedEvent> mtl4_xev;
 static _Atomic u64 mtl4_xval = 0;
+// Counts the presents that are done. An event of its own: the main queue signals `mtl4_xev` too, and a present handed over
+// late (present_when_done, mtl4-fx.h) would signal a lower value there after a higher one.
+static id<MTLSharedEvent> mtl4_disp_ev;
+static _Atomic u64 mtl4_disp_val = 0;
 static _Atomic u64 mtl4_last_serial_pub = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
@@ -80,6 +84,20 @@ static int mtl4_tbdr_pipe_on(void)
     return on;
 }
 
+// WINMAC_MTL4_EARLY_COMMIT=<ms> (off unless set): a submission that has been encoded for <ms> is committed in parts
+// (mtl4-cmd-submit.h). For Macs where the GPU waits for the submit thread; one the GPU holds back gains nothing.
+static _Atomic u64 mtl4_early_parts;
+static u64 mtl4_early_commit_ns(void)
+{
+    static long long ns = -1;
+    if (ns < 0) {
+        const char *e = getenv("WINMAC_MTL4_EARLY_COMMIT");
+        double ms = e ? atof(e) : 0;
+        ns = ms > 0 && ms < 1000 ? (long long)(ms * 1e6) : 0;
+        if (ns) fprintf(stderr, "winmac_metal: submissions are committed in parts every %.2f ms of encoding (WINMAC_MTL4_EARLY_COMMIT)\n", ms);
+    }
+    return (u64)ns;
+}
 static int mtl4_blit_coalesce_mode(void)
 {
     static int mode = -1;
@@ -215,6 +233,8 @@ static void mtl4_wake_all_waiters(void)
     u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
     if (event && serial > event.signaledValue) event.signaledValue = serial;
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    u64 shown = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
+    if (mtl4_disp_ev && shown > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = shown;
     if (completion_word && serial > 0) {
         u64 seen = atomic_load(completion_word);
         while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -260,7 +280,7 @@ static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26
     mtl4_rfence_armed = 0;
 }
 
-#include "mtl4-queue-recovery.h"
+#include "mtl4-lifeline.h"
 
 // Keep the first diagnostic for each replacement even if the old queue exhausted
 // the shared limit. A late callback must never roll the generation back.
@@ -281,8 +301,8 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     if (!err) return 0;
     int is_disp = where && (!strcmp(where, "present_fg_disp") || !strcmp(where, "present_real"));
     uint32_t cur_gen = is_disp
-        ? atomic_load_explicit(&mtl4_disp_gen, memory_order_acquire)
-        : atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+        ? m4q_epoch(M4Q_SCREEN)
+        : m4q_epoch(M4Q_MAIN);
     if (qgen != 0 && qgen < cur_gen) return 0;
     uint32_t arm_gen = qgen ? qgen : cur_gen;
     long code = (long)err.code;
@@ -291,13 +311,14 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     if (iogpu == 5) return 0;
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
-    int first = cur_gen > 1 && mtl4_gpu_trail_on() && mtl4_first_replacement_fault(is_disp, cur_gen);
+    int first = cur_gen > 1 && m4q_notes_on() && mtl4_first_replacement_fault(is_disp, cur_gen);
     if (logged < 16 || first) {
         say_memory("a Metal 4 GPU error");
         fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,
                 err.localizedDescription.UTF8String ?: "?");
-        if (mtl4_gpu_trail_on()) mtl4_log_trail(where, serial);
+        // Presents count frames and the cuts within a submission pass 0: only "submit" names a submission.
+        m4q_note_print(where, where && !strcmp(where, "submit") ? serial : 0);
     }
 
     if (!mtl4_halt_on_fault()) {
@@ -326,17 +347,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     }
 
     if (halt_now) {
-        if (mtl4_queue_recovery_on()) {
-            if (is_disp && atomic_load_explicit(&mtl4_disp_replaces, memory_order_acquire) < MTL4_MAX_QUEUE_REPLACES) {
-                mtl4_arm_recover(&mtl4_disp_recover_pending, arm_gen, fatal ? 2u : 1u);
-                atomic_store(&mtl4_post_fault_bar, 1);
-                return 0;
-            }
-            if (!is_disp && atomic_load_explicit(&mtl4_queue_replaces, memory_order_acquire) < MTL4_MAX_QUEUE_REPLACES) {
-                mtl4_arm_recover(&mtl4_recover_pending, arm_gen, fatal ? 2u : 1u);
-                atomic_store(&mtl4_post_fault_bar, 1);
-                return 0;
-            }
+        if (m4q_lost(is_disp ? M4Q_SCREEN : M4Q_MAIN, arm_gen, fatal)) {
+            atomic_store(&mtl4_post_fault_bar, 1);
+            return 0;
         }
         if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
             fprintf(stderr, "winmac_metal: mtl4 halting further submissions after %s (code=%ld iogpu=%ld)\n",
@@ -407,6 +420,8 @@ static uint64_t mtl4_tlab_push(
 // once on stderr with where its time went: before the GPU started it (queued or waiting for an event) or on the GPU.
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge)
 {
+    // Only the Metal 3 queue's buffers bring kernel times, and commit_timed counts those.
+    if (ct_on() && ks <= 0 && gs > 0 && ge > gs) gap_note((double)commit_ns / 1e9, gs, ge);
     static int lim = -1;
     if (lim < 0) { const char *e = getenv("WINMAC_MTL4_SLOW_MS"); lim = (e && e[0]) ? atoi(e) : 500; }
     if (lim <= 0) return;
@@ -917,7 +932,7 @@ static void mtl4_cmd_init(void)
             }
         }
 
-        mtl4_at_c = mtl4_make_arg_table(8, 8, 4, NO);
+        mtl4_at_c = mtl4_make_arg_table(8, 9, 4, NO); // nine: the search of mfx-calm.h
         mtl4_at_r[0] = mtl4_make_arg_table(31, 0, 0, YES);
         mtl4_at_r[1] = mtl4_make_arg_table(8, 0, 0, NO);
         mtl4_at_r[2] = mtl4_make_arg_table(31, 0, 0, NO);
@@ -944,12 +959,12 @@ static void mtl4_cmd_init(void)
         mtl4_fence = f4;
         mtl4_rfence = rf4;
         mtl4_bootstrap_fence(q4, f4);
-        mtl4_recovery_init();
+        m4q_start();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
         fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, recovery=%d, trail=%d)\n",
                 MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled(),
-                mtl4_queue_recovery_on(), mtl4_gpu_trail_on());
+                m4q_revive_on(), m4q_notes_on());
     } else {
         fprintf(stderr, "winmac_metal: WINMAC_METAL4_CMD=1 requires macOS 26+; using Metal 3\n");
     }
