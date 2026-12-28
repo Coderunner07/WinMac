@@ -101,6 +101,8 @@ d WINMAC_INPUT_LATCH 1;           d WINMAC_INPUT_REFOCUS 1
 # PC keyboard and mouse controls: click the window to capture the mouse for the camera, left / right click are the
 # triggers, F6 or Option+Esc gives the cursor back. The settings menu's Controls page (F10) sets the mouse speed.
 # WINMAC_KEYMAP=xbox restores the pre-PR #21 layout, including F8 and separate controller slots.
+# WINMAC_KEYMAP=playstation is the launcher's PlayStation layout: the PC keys with PlayStation prompts.
+if [ "${WINMAC_KEYMAP:-}" = playstation ]; then export WINMAC_KEYMAP=pc; d WINMAC_PROMPTS playstation; fi
 d WINMAC_KEYMAP pc
 # Keep keyboard and mouse available when a controller connects.
 if [ "$WINMAC_KEYMAP" = xbox ]; then d WINMAC_ONE_PAD 0; else d WINMAC_ONE_PAD 1; fi
@@ -313,6 +315,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # they gave dark dots that crawl along the wires in motion, most at small sizes (#797, 1728x1080 on an M4 Pro). SPREAD
   # draws a wire at nine heights of a pixel, so a nearly level one does not change its weight in steps. 0 turns each off.
   d WINMAC_WIRE_OVERLAY_ONCE 1;     d WINMAC_WIRE_OVERLAY_SPREAD 1
+  # The wires glide from one row of pixels to the next instead of in steps (32 soft draws a wire), are no darker against an
+  # HDR sky than their width gives, and reach leaves and trunks without a gap: they stay whole in motion. Played on Apple
+  # family 9 (M3 Max) and family 10 (M5 Pro); not on families 7 and 8, and the GPU time is not measured.
+  # SMOOTH=0, KNEE=1 and EDGE=0 bring the old ones back.
+  d WINMAC_WIRE_OVERLAY_SMOOTH 1;   d WINMAC_WIRE_OVERLAY_KNEE 4;   d WINMAC_WIRE_OVERLAY_EDGE 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
@@ -385,6 +392,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_DXIL_FAST_MATH 1
   d WINMAC_HALVES_FAST_FIRST 1
   d WINMAC_HALVES_GROUP_SKIP 1
+  # Lamps don't lose their light in black squares. Applies to: Apple family 9 (M3, M4), played on an M3 Max only; 0 turns it off.
+  if [ "$fg_family" = 1009 ]; then d WINMAC_CONSERVATIVE_GRID 1; fi
   d WINMAC_SHADER_CLEAN 1
   # On Apple family 7 (M1 and M1 Max) add only the two measured passes, 64 and 128.
   # Families 9 and 10 keep following the shader defaults.
@@ -393,6 +402,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     1009|1010) ;;
     *) d WINMAC_SHADER_CLEAN_PASSES 31 ;;
   esac
+  # Lighter shaders (docs/tuning.md). Applies to: Apple family 9 (M3, M4), measured on an M3 Max only. 0 turns each off.
+  if [ "$fg_family" = 1009 ]; then
+    d WINMAC_OWN_LIGHTS 2;  d WINMAC_SHADER_BITS 1; d WINMAC_CUBE_DIRECT 1
+    d WINMAC_TYPED_ONE 1;   d WINMAC_SLOT_NULLS 1
+  fi
   # With hardware rays the top-level structures are updated where they stand, 12 times in a row at most, in place of
   # being built each frame. Measured on Apple family 10 (M5 Pro) only.
   if [ "$fg_family" = 1010 ] && [ "${WINMAC_METAL_RT:-}" = only ]; then d WINMAC_METAL_RT_TOP_REFIT 12; fi
@@ -455,12 +469,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Generated frames made by one step that checks each motion against both rendered frames, in place of MetalFX and the
   # guards: far less tearing under the car, at poles and overhead wires, for 1.6 ms of GPU a frame against 3.3 of MetalFX
   # on M5 Pro, and 0.93 to 0.95 ms against 1.71 ms (p99 interval 71.8 to 79.8 ms against 299.8 ms) on M1 Max at 720p.
-  # Measured on Apple family 7 (M1 Max) and family 10 (M5 Pro), and it acts there only (it needs FG_PROJECT). Lane lines
-  # close behind the car can still break in daylight. 0 turns it off; swap changes over every 8 s, with a green dot while
-  # it is on.
+  # Measured on Apple family 7 (M1 Max) and family 10 (M5 Pro), played on an M3 Max for family 9 (it needs FG_PROJECT).
+  # Lane lines close behind the car can still break in daylight. 0 turns it off; swap changes over every 8 s, with a
+  # green dot while it is on.
   d WINMAC_METALFX_FG_SETTLE 1
   # With HDR10 output that step takes the scene as it is before the HUD goes over it. Without this every generated frame
-  # moves the HUD with the scene, and the HUD flickers. Apple family 10 (M5), played on an M5 Pro only; 0 turns it off.
+  # moves the HUD with the scene, and the HUD flickers. Apple families 9 and 10, played on an M5 Pro and an M3 Max only; 0 turns it off.
   [ "${WINMAC_HDR:-0}" = 0 ] || d WINMAC_METALFX_FG_SCENE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
   # calls into Wine (guard-lock waits 43.4 -> 10.7 ms a frame, 20.6 -> 22.0 fps). It changes every path that protects

@@ -20,4 +20,14 @@ try | grep -q "no Windows compiler" || { echo "FAIL: no word about the missing c
 mkdir -p "$root/target/metal/x86_64-windows"
 echo x > "$root/target/metal/x86_64-windows/winmac_metal.dll"
 try | grep -q "must be an absolute path" || { echo "FAIL: a ready-built engine still needs a compiler"; exit 1; }
+# Where the release goes: an empty folder is as good as none, one that holds something else is refused before the download.
+into() { env -i HOME="$tmp/home" PATH="$tmp/bin:/usr/bin:/bin:/usr/sbin:/sbin" WINMAC_FSR4_ROOT="$tmp/$1" \
+    sh "$root/tools/macos/fsr4/install.sh" >"$tmp/said" 2>&1 || true; }
+printf '#!/bin/sh\necho asked >>"%s/asked"\nexit 22\n' "$tmp" > "$tmp/bin/curl"; chmod +x "$tmp/bin/curl"
+mkdir "$tmp/empty" "$tmp/full"; echo mine > "$tmp/full/file"
+into full
+[ ! -e "$tmp/asked" ] && grep -q 'is not the port' "$tmp/said" && [ "$(cat "$tmp/full/file")" = mine ] ||
+    { cat "$tmp/said"; echo "FAIL: a folder that holds something else was taken"; exit 1; }
+into empty
+[ -e "$tmp/asked" ] && [ -d "$tmp/empty" ] || { cat "$tmp/said"; echo "FAIL: an empty folder was not taken, or a failed download removed it"; exit 1; }
 echo "PASS fsr4-install-tools"

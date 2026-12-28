@@ -758,6 +758,14 @@ fn run_as(m: &Module, seed: u64, own: bool) -> (Vec<Event>, bool) {
                         ("dx.op.unary.f16", &[6, x]) => x & 0x7FFF,
                         ("dx.op.unary.f32", &[7, x]) => u64::from(f32::from_bits(x as u32).max(0.0).min(1.0).to_bits()),
                         ("dx.op.unary.f16", &[7, x]) => u64::from(rne16(ext16(x).max(0.0).min(1.0))),
+                        // What `bits` knows of: a thread's place in its group, minima, bit counts.
+                        ("dx.op.threadIdInGroup.i32", &[95, axis]) if m.lds_shape.is_some() => {
+                            let size = m.lds_shape.map_or(1, |(t, _)| t[axis as usize % 3].max(1));
+                            hash(seed, &w) % u64::from(size)
+                        }
+                        ("dx.op.binary.i32", &[39, x, y]) => x.max(y),
+                        ("dx.op.binary.i32", &[40, x, y]) => x.min(y),
+                        ("dx.op.unaryBits.i32", &[31, x]) => u64::from(x.count_ones()),
                         _ => hash(seed, &w),
                     };
                     let read = matches!(effects[*f as usize], Effect::Reads | Effect::Lanes);

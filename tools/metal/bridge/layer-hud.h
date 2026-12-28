@@ -5,6 +5,28 @@
 
 #include <notify.h>
 
+// `WINMAC_METAL_QUIT_KEY=1` makes Command-Q end the game at once (`_exit`; the launcher's wrappers see the process end
+// and tidy up), where Wine's own Quit asks the title, which may not answer. Unsaved progress is lost, as with a force
+// quit. Main thread only.
+static void install_quit_key_main(void)
+{
+    static int installed;
+    if (installed) return;
+    installed = 1;
+    const char *quit = getenv("WINMAC_METAL_QUIT_KEY");
+    if (!quit || strcmp(quit, "1") != 0) return;
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if ((mods & NSEventModifierFlagCommand) && !(mods & (NSEventModifierFlagControl | NSEventModifierFlagOption))
+            && [event.charactersIgnoringModifiers caseInsensitiveCompare:@"q"] == NSOrderedSame) {
+            fprintf(stderr, "winmac_metal: Command-Q: the game ends now\n");
+            fflush(stderr);
+            _exit(0);
+        }
+        return event;
+    }];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -62,6 +84,7 @@ static NTSTATUS make_layer(void *p)
 #if defined(__aarch64__)
                 sync_arm64_metal_view(metal_view);
 #endif
+                install_quit_key_main();
                 install_mouse_monitor_main();
             });
         }
@@ -106,6 +129,9 @@ static NSString *const PRESENT_SOURCE = @
     "using namespace metal;\n"
     "#ifndef WINMAC_OUT_COLOUR\n"
     "#define out_colour(c) (c)\n"
+    "#endif\n"
+    "#ifndef MADE\n" // the made picture at a pixel; the edge filter's own scaling with present-edge.h's EDGE_GUARDS
+    "#define MADE(t, uv) (linear ? t.sample(bilinear, uv).rgb : t.sample(point, uv).rgb)\n"
     "#endif\n"
     "struct V { float4 position [[position]]; float2 uv; };\n"
     "vertex V present_vertex(uint id [[vertex_id]]) {\n"
@@ -192,7 +218,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constant uint &linear [[buffer(0)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 m = MADE(mid, v.uv);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    return float4(guard_color(m, a, b), 1);\n"
@@ -202,7 +228,7 @@ static NSString *const PRESENT_SOURCE = @
     "    texture2d<float> ui [[texture(3)]], constant uint &linear [[buffer(0)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 m = MADE(mid, v.uv);\n"
     "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
     "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
@@ -215,7 +241,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 m = MADE(mid, v.uv);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    return float4(edge_guard_color(guard_color(m, a, b), b, v.uv, prev, curr, motion, depth, params), 1);\n"
@@ -226,7 +252,7 @@ static NSString *const PRESENT_SOURCE = @
     "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 m = MADE(mid, v.uv);\n"
     "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
     "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
@@ -278,7 +304,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 m = MADE(mid, v.uv);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
     "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
     "    float3 c = moved_guard_color(m, a, b, v.uv, prev, curr, motion, params);\n"
@@ -290,7 +316,7 @@ static NSString *const PRESENT_SOURCE = @
     "    texture2d<float> ui [[texture(5)]], constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
     "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
     "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 m = MADE(mid, v.uv);\n"
     "    bool expand = linear != 0 || mid.get_width() != curr.get_width() || mid.get_height() != curr.get_height();\n"
     "    if (is_ui_pixel(ui, curr, v.uv, expand)) return float4(m, 1);\n"
     "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"

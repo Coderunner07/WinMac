@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
+pub(crate) use super::buffer_range;
 use super::{VIEW_TAG, View, view_at};
 
 mod batches;
@@ -732,6 +733,33 @@ unsafe impl Send for MetalHeap {}
 // SAFETY: as above.
 unsafe impl Sync for MetalHeap {}
 
+/// `len` per-slot words, all zero, from memory the system hands out zeroed:
+/// a page takes memory once something touches it. Collected, every word is
+/// written, and a view heap's millions of slots are mostly never used.
+fn zeroed_slots(len: usize) -> Box<[AtomicU64]> {
+    let words = Box::into_raw(vec![0u64; len].into_boxed_slice());
+    const { assert!(align_of::<AtomicU64>() == align_of::<u64>()) };
+    // SAFETY: ours alone, and an `AtomicU64` has the size, bit validity and
+    // (checked above) alignment of a `u64`.
+    unsafe { Box::from_raw(words as *mut [AtomicU64]) }
+}
+
+fn zeroed_bytes(len: usize) -> Box<[std::sync::atomic::AtomicU8]> {
+    let bytes = Box::into_raw(vec![0u8; len].into_boxed_slice());
+    const { assert!(align_of::<std::sync::atomic::AtomicU8>() == align_of::<u8>()) };
+    // SAFETY: ours alone, and an `AtomicU8` has the size, bit validity and
+    // (checked above) alignment of a `u8`.
+    unsafe { Box::from_raw(bytes as *mut [std::sync::atomic::AtomicU8]) }
+}
+
+fn zeroed_usizes(len: usize) -> Box<[std::sync::atomic::AtomicUsize]> {
+    let words = Box::into_raw(vec![0usize; len].into_boxed_slice());
+    const { assert!(align_of::<std::sync::atomic::AtomicUsize>() == align_of::<usize>()) };
+    // SAFETY: ours alone, and an `AtomicUsize` has the size, bit validity and
+    // (checked above) alignment of a `usize`.
+    unsafe { Box::from_raw(words as *mut [std::sync::atomic::AtomicUsize]) }
+}
+
 impl MetalHeap {
     /// A twin of `count` slots, all null. Returned in `Arc` so its address is
     /// fixed in memory before any slot registers itself in [`USES`].
@@ -799,10 +827,10 @@ impl MetalHeap {
 
     /// The twin over `(entries, how many, their bytes)`, which are its own, with the buffer `handle` over them.
     fn over(sampler: bool, count: u32, (entries, entries_count, bytes): (*mut Entry, usize, usize), handle: Handle) -> Arc<MetalHeap> {
-        let keys = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_wraps = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_nulls = (0..count).map(|_| AtomicU64::new(0)).collect();
-        let slot_levels = (0..count).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        let keys = zeroed_slots(count as usize);
+        let slot_wraps = zeroed_slots(count as usize);
+        let slot_nulls = zeroed_slots(count as usize);
+        let slot_levels = zeroed_bytes(count as usize);
         let chunks = (count as usize).div_ceil(1 << WRAP_CHUNK_SHIFT);
         let chunk_seen = (0..chunks).map(|_| [const { AtomicU64::new(0) }; 8]).collect();
         // Every entry a null one to begin with: the title's unwritten slots
@@ -845,9 +873,9 @@ impl MetalHeap {
             structure_epoch: AtomicU64::new(0),
             null_structure_gpu: AtomicU64::new(0),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-            slot_mip_idents: if sampler { Box::default() } else { (0..count).map(|_| AtomicU64::new(0)).collect() },
+            slot_mip_idents: if sampler { Box::default() } else { zeroed_slots(count as usize) },
             slot_shadows: if !sampler && (cfg!(test) || shadow_uses_on()) {
-                (0..count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect()
+                zeroed_usizes(count as usize)
             } else {
                 Box::default()
             },
@@ -2245,6 +2273,13 @@ fn forget_uses_batch(wrap_ids: &[u64], mode: ForgetMode) -> (bool, DeferredSlots
                     added.push(slot as u32);
                 }
             }
+            // A wrap may live on (one taken into a span, `drain_subsumed_wraps`): a slot made from it later in this
+            // chunk is noted in [`USES`] again, or it would keep naming the wrap once that goes.
+            for seen in &h.chunk_seen[chunk as usize] {
+                if used_ids.contains(&seen.load(Ordering::Relaxed)) {
+                    seen.store(0, Ordering::Relaxed);
+                }
+            }
         }
         if !added.is_empty() {
             total_forgotten += added.len() as u64;
@@ -2737,33 +2772,6 @@ impl Drop for MetalHeap {
     }
 }
 
-/// A buffer view's range from its description words: (offset, size) in
-/// bytes, given the buffer's size. SRV and UAV descriptions differ in where
-/// the buffer fields are.
-pub(crate) fn buffer_range(desc: &[u32; 10], unordered: bool, len: u64) -> (u64, u64) {
-    let (format, dimension) = (desc[0], desc[1]);
-    const BUFFER: u32 = 1;
-    const RAW: u32 = 1;
-    if dimension != BUFFER {
-        return (0, len);
-    }
-    // SRV: union at word 4; UAV: at word 2 (no component mapping).
-    let at = if unordered { 2 } else { 4 };
-    let first = u64::from(desc[at]) | u64::from(desc[at + 1]) << 32;
-    let (elements, stride) = (u64::from(desc[at + 2]), u64::from(desc[at + 3]));
-    // The flags are word 8 in both.
-    let flags = desc[8];
-    let size = if flags & RAW != 0 {
-        4
-    } else if stride != 0 {
-        stride
-    } else {
-        crate::resource::element(format).map_or(4, |(bytes, _)| bytes)
-    };
-    let offset = (first * size).min(len);
-    (offset, (elements * size).min(len - offset))
-}
-
 fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
     match view {
         View::Constant(address, size) => {
@@ -2865,11 +2873,11 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Sampler(words) if sampler => {
             meta.cache_sampler = true;
-            sampler_entry(*words)
+            sampler_entry(crate::mip_bias::adjust_words(*words))
         }
         View::ConsoleSampler(words) if sampler => {
             meta.cache_sampler = true;
-            let d = crate::sampler::console(words, true);
+            let d = crate::mip_bias::adjust_console(words, true);
             let b = d.BorderColor;
             sampler_entry([
                 d.Filter.0 as u32,
@@ -4972,6 +4980,32 @@ mod tests {
 
     use super::*;
 
+    /// Committed memory of our own, named as a title buffer: what is made from it leaves no window over memory another
+    /// test takes after it (`pages::name_holding`). Its wraps and its name go before it does, in a test that fails too.
+    struct TitleMemory {
+        at: u64,
+        len: usize,
+    }
+
+    impl TitleMemory {
+        fn new(len: usize) -> Self {
+            // SAFETY: a fresh allocation of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+            assert_ne!(at, 0);
+            pages::name_buffer(at, len as u64);
+            Self { at, len }
+        }
+    }
+
+    impl Drop for TitleMemory {
+        fn drop(&mut self) {
+            crate::metal::memory::unwrap(self.at as usize, self.len);
+            pages::buffer_released(self.at, self.len as u64);
+            // SAFETY: our allocation, no longer wrapped.
+            unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn aligned_buffer_records_spread_across_initial_buckets() {
         use std::hash::BuildHasher;
@@ -5004,15 +5038,47 @@ mod tests {
         assert_eq!(v.capacity(), 0);
     }
 
+    /// A wrap may live on when its slots are forgotten (one taken into a span): a slot made from it later in the same
+    /// chunk is noted again, and forgotten in its turn.
+    #[test]
+    fn a_wrap_forgotten_while_it_lives_is_noted_again() {
+        let Some(h) = MetalHeap::new(false, 64) else {
+            println!("SKIPPED a_wrap_forgotten_while_it_lives_is_noted_again: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        // A title buffer: naming it leaves no window over memory other tests take after (`pages::name_holding`).
+        pages::name_buffer(at, 1 << 16);
+        let [i, generation] = super::super::inline::words(&View::Constant(at, 256), false).unwrap();
+        let mut record = [0u32; 8];
+        record[..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+        for round in 0..3 {
+            h.sync_indices(&mut [(5, record.as_ptr() as u64)]);
+            let wrap = h.slot_wraps[5].load(Ordering::Relaxed);
+            assert_ne!(wrap, 0, "round {round}: the slot is made from the wrap");
+            let _building = crate::metal::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+            let (any, _) = forget_uses_batch(&[wrap], ForgetMode::KeepLive);
+            assert!(any, "round {round}: the wrap's slot is found");
+            assert_eq!(h.slot_wraps[5].load(Ordering::Relaxed), 0);
+        }
+        crate::metal::memory::unwrap(at as usize, 0);
+        pages::buffer_released(at, 1 << 16);
+        // SAFETY: ours, no longer wrapped or used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn scratch_handles_multiple_stripes_and_alternating_batch_sizes() {
         let Some(h) = MetalHeap::new(false, 260) else {
             println!("SKIPPED scratch_handles_multiple_stripes_and_alternating_batch_sizes: no Metal bridge");
             return;
         };
-        // SAFETY: allocate a fresh range to back the constant views.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        assert_ne!(at, 0);
+        // To back the constant views.
+        let memory = TitleMemory::new(1 << 16);
+        let at = memory.at;
         crate::metal::memory::wrap(at as usize, 1 << 16);
         let mut records = [[0u32; 8]; 260];
         let step = size_of::<[u32; 8]>() as u64;
@@ -5046,9 +5112,7 @@ mod tests {
             }
         }
         crate::ab::force(None, false);
-        crate::metal::memory::unwrap(at as usize, 0);
-        // SAFETY: our allocation, no longer wrapped or referenced by the heap.
-        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        drop(memory);
     }
 
     /// Fixed work for eight recorders, independent of camera, GPU load and frame pacing.
@@ -5202,19 +5266,15 @@ mod tests {
     /// wrapped, and its slot waits on the rest, else it stays cut when the
     /// rest arrives.
     fn partly_wrapped_view_waits(name: &str, make: fn(u64, &mut SlotMeta) -> Entry) {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         if crate::metal::metal().is_none() {
             println!("SKIPPED {name}: no Metal bridge");
             return;
         }
-        // SAFETY: a fresh allocation of ours.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let memory = TitleMemory::new(2 << 16);
+        let at = memory.at;
         crate::metal::memory::wrap(at as usize, 1 << 16);
         let mut meta = SlotMeta::default();
         let e = make(at, &mut meta);
-        crate::metal::memory::unwrap(at as usize, 0);
-        // SAFETY: ours, no longer used.
-        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         assert_ne!(e.gpu, 0, "the wrapped page is read now");
         assert_eq!(e.metadata, 1 << 16, "cut at the end of the wrapped page");
         assert_eq!(meta.missed_va, at + (1 << 16), "the slot waits on the page that is missing");
@@ -5238,9 +5298,8 @@ mod tests {
             println!("SKIPPED a_wrap_after_the_miss_check_still_refreshes_the_slot: no Metal bridge");
             return;
         };
-        // SAFETY: a fresh page of ours.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        assert_ne!(at, 0);
+        let memory = TitleMemory::new(1 << 16);
+        let at = memory.at;
         let [i, generation] = super::super::inline::words(&View::Constant(at, 256), false).unwrap();
         let record = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
         let key = (u64::from(generation) << 32) | u64::from(i);
@@ -5255,9 +5314,6 @@ mod tests {
         // SAFETY: the only slot of the heap, after both threads have finished writing.
         let gpu = unsafe { h.entries.read().gpu };
         let restored = h.keys[0].load(Ordering::Acquire);
-        crate::metal::memory::unwrap(at as usize, 0);
-        // SAFETY: the page is ours and is no longer wrapped.
-        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         assert_eq!(invalidated, FORGOTTEN_KEY, "the writer overwrote the wake");
         assert_eq!(restored, key);
         assert_ne!(gpu, 0, "sync kept the stand-in");
@@ -5638,8 +5694,8 @@ mod tests {
             println!("SKIPPED a_placed_buffer_view_is_the_range_of_its_memory: no Metal bridge");
             return;
         }
-        // SAFETY: a fresh allocation of ours.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let memory = TitleMemory::new(1 << 16);
+        let at = memory.at;
         crate::metal::memory::wrap(at as usize, 1 << 16);
         // A buffer of 64 KiB; a raw SRV of 0x20 elements from element 0x10.
         let mut resource = [0u32; 14];
@@ -5656,9 +5712,6 @@ mod tests {
         let e = entry(&View::Placed(false, resource, desc), false, &mut SlotMeta::default());
         let base = crate::metal::memory::translate(at, 1).expect("wrapped").gpu;
         assert_eq!((e.gpu, e.metadata), (base + 0x40, 0x80));
-        crate::metal::memory::unwrap(at as usize, 0);
-        // SAFETY: ours, no longer used.
-        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[cfg(winmac_dxc_metal)]
@@ -5668,6 +5721,9 @@ mod tests {
     /// count on it; through Metal, where the entry's length is all that
     /// bounds a raw view, such accesses must not fault the GPU either:
     /// bounds-test.hlsl, reading and writing 16 MiB past 256-byte views.
+    ///
+    /// Raw accesses are bounded by the converter's checks, which Apple 10 leaves out unless `WINMAC_METAL_BOUNDS=1`:
+    /// they then go to what lies there. Here that is the buffers' own; it was whatever another test had there.
     #[cfg(winmac_dxc_metal)]
     #[test]
     fn accesses_past_a_views_end_read_zero_and_do_not_fault() {
@@ -5691,50 +5747,50 @@ mod tests {
             }
             Err(e) => panic!("pipeline: {e}"),
         };
-        // SAFETY: fresh allocations of ours.
-        let alloc = || unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        let (data, out, heap) = (alloc(), alloc(), alloc());
-        for at in [data, out] {
-            crate::metal::memory::wrap(at as usize, 1 << 16);
-            // As title buffers (see the typed test).
-            pages::name_buffer(at, 1 << 16);
+        let past = 16usize << 20;
+        let [data, out] = std::array::from_fn(|_| TitleMemory::new(past + (1 << 16)));
+        for memory in [&data, &out] {
+            crate::metal::memory::wrap(memory.at as usize, memory.len);
+            let gpu = |at| crate::metal::memory::translate(at, 64).expect("wrapped").gpu;
+            assert_eq!(gpu(memory.at + past as u64), gpu(memory.at) + past as u64, "one buffer");
         }
-        // SAFETY: inside `data`.
-        unsafe { std::slice::from_raw_parts_mut(data as *mut u32, 1 << 14) }.fill(0x1234_5678);
+        // SAFETY: `data`.
+        unsafe { std::slice::from_raw_parts_mut(data.at as *mut u32, data.len / 4) }.fill(0x1234_5678);
+        // SAFETY: a fresh allocation of ours.
+        let heap = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         // An R32_UINT typed SRV of 64 elements.
         let mut typed = [0u32; 10];
         (typed[0], typed[1], typed[6]) = (42, 1, 64);
         let entries = [
             Entry::default(),
-            buffer(data, 256, &mut SlotMeta::default()),
-            buffer_view(data, 256, Some(&typed), false, &mut SlotMeta::default()),
-            buffer(out, 256, &mut SlotMeta::default()),
+            buffer(data.at, 256, &mut SlotMeta::default()),
+            buffer_view(data.at, 256, Some(&typed), false, &mut SlotMeta::default()),
+            buffer(out.at, 256, &mut SlotMeta::default()),
         ];
         assert!(entries[2].view != 0, "a texture buffer: {entries:?}");
         // SAFETY: the heap's first four entries.
         unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), heap as *mut Entry, 4) };
         let heap_wrap = m.wrap(heap as *const u8, 1 << 16).expect("wrap the heap");
-        let past = 16u32 << 20;
-        let arguments: Vec<u8> = [1u32, 2, 3, past].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let arguments: Vec<u8> = [1u32, 2, 3, past as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut s = crate::metal::Stream::default();
         s.dispatch(pipeline.handle, pipeline.threads, (heap_wrap.handle, 0), &arguments, [1, 1, 1]);
         let serial = m.submit(&mut s).expect("submit");
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
         let errors = m.errors();
-        // SAFETY: the output's first words; the GPU is done.
-        let got = unsafe { std::slice::from_raw_parts(out as *const u32, 32) }.to_vec();
-        for at in [data, out] {
-            pages::buffer_released(at, 1 << 16);
-            crate::metal::memory::unwrap(at as usize, 0);
-        }
+        // SAFETY: inside `out`; the GPU is done.
+        let [got, wrote] = [0, past].map(|at| unsafe { std::slice::from_raw_parts((out.at as usize + at) as *const u32, 32) }.to_vec());
         m.release(heap_wrap.handle);
         m.release(pipeline.handle);
-        for at in [data, out, heap] {
-            // SAFETY: ours, no longer used.
-            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
-        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(heap as *mut _, 0, MEM_RELEASE) };
         assert_eq!(errors, 0, "an access past a view's end faulted the GPU");
-        assert!(got.iter().all(|&w| w == 0), "reads past the end give 0: {got:x?}");
+        let (raw, typed): (Vec<u32>, Vec<u32>) = got.as_chunks::<2>().0.iter().map(|&[raw, typed]| (raw, typed)).unzip();
+        assert_eq!(typed, [0; 16], "typed reads past the end give 0");
+        let bounded = raw == [0; 16] && wrote[..16] == [0; 16];
+        let unbounded = raw == [0x1234_5678; 16] && wrote[..16] == [0xdead_beef; 16];
+        // (The layer is told no GPU family: Apple 10 has the samplers' bias in them by default as well.)
+        let may = std::env::var("WINMAC_METAL_BOUNDS").map_or(m.native_lod_bias(), |v| v == "0");
+        assert!(bounded || may && unbounded, "raw accesses past the end read {raw:x?} and wrote {wrote:x?}");
     }
 
     #[test]
@@ -6085,6 +6141,8 @@ mod tests {
             // SAFETY: inside the entries.
             let (v, s) = unsafe { (views.entries.add(i).read(), samplers.entries.add(i.min(1000)).read()) };
             assert_ne!(v.view, 0, "view slot {i}: a null texture");
+            // `winmac_shader::emit::clean::SLOT_NULLS` counts on it.
+            assert_eq!(v.gpu, 0, "view slot {i}: the null buffer view's address");
             assert_ne!(s.gpu, 0, "sampler slot {i}: a sampler");
         }
     }
@@ -6111,19 +6169,6 @@ mod tests {
         }
         let samplers = MetalHeap::new(true, 4).expect("a sampler heap twin");
         assert!(samplers.bytes >= HEAP_SAMPLERS as usize * size_of::<Entry>());
-    }
-
-    #[test]
-    fn buffer_views_take_their_ranges_from_their_descriptions() {
-        // A raw SRV: R32_TYPELESS, buffer, mapping, pad, first 16, 64 elements, stride 0, flags RAW.
-        let raw = [39, 1, 0x1688, 0, 16, 0, 64, 0, 1, 0];
-        assert_eq!(buffer_range(&raw, false, 4096), (64, 256));
-        // A structured UAV: unknown format, buffer, first 2, 10 elements of 48 bytes.
-        let structured = [0, 1, 2, 0, 10, 48, 0, 0, 0, 0];
-        assert_eq!(buffer_range(&structured, true, 4096), (96, 480));
-        // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
-        let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
-        assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
     }
 
     #[test]
@@ -6156,7 +6201,12 @@ mod tests {
         assert_ne!(plain.gpu, 0);
         words[4] = (-0.75f32).to_bits();
         let biased = sampler_entry(words);
-        assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
+        if crate::metal::metal().is_some_and(|m| m.native_lod_bias()) {
+            // Metal's sampler has the bias itself: another sampler, and none for the shader to add.
+            assert!(biased.gpu != plain.gpu && biased.gpu != 0 && biased.metadata == 0, "{plain:?} {biased:?}");
+        } else {
+            assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
+        }
         assert_eq!(std::thread::spawn(move || sampler_entry(words)).join().unwrap(), biased);
         assert_eq!(plain.metadata, 0);
     }
@@ -6480,7 +6530,8 @@ mod tests {
         let words = [0x100u32, 0, 0, 0];
         let stride = 16u32;
 
-        // Simulate an RTAS refresh queuing a late GPU K_COPY for `slot`.
+        // Simulate an RTAS refresh queuing a late GPU K_COPY for `slot` (ours: no other test's submission takes it).
+        let taking = crate::metal::queue::taking_patches();
         heap.set_structure_slot(slot, Some((0x1_0000_0000, rtas_entry.gpu)));
         heap.set_slot(slot, rtas_entry, None, true, None);
         assert_ne!(heap.late_bits[0].load(Ordering::Acquire) & (1u64 << slot), 0);
@@ -6498,6 +6549,36 @@ mod tests {
             assert_eq!(m.errors(), errs0, "Metal error on late RTAS overwrite test");
             drop(st);
         }
+        drop(taking);
         assert_eq!(unsafe { heap.entries.add(slot as usize).read() }, tex_entry);
+    }
+
+    fn process_working_set() -> usize {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        assert_ne!(unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) }, 0);
+        c.WorkingSetSize
+    }
+
+    #[test]
+    fn per_slot_tables_take_memory_only_where_written() {
+        const LEN: usize = 32 << 20;
+        let bytes = LEN * size_of::<AtomicU64>();
+        let before = process_working_set();
+        let table = zeroed_slots(LEN);
+        let made = process_working_set().saturating_sub(before);
+        assert_eq!(table.len(), LEN);
+        assert!(made < bytes / 4, "an unwritten table of {bytes} bytes took {made}");
+        for slot in [0, LEN / 2, LEN - 1] {
+            assert_eq!(table[slot].load(Ordering::Relaxed), 0);
+            table[slot].store(slot as u64 + 1, Ordering::Relaxed);
+            assert_eq!(table[slot].load(Ordering::Relaxed), slot as u64 + 1);
+        }
+        assert_eq!(table[1].load(Ordering::Relaxed), 0);
+        assert!(zeroed_slots(0).is_empty());
+        assert!(zeroed_bytes(0).is_empty());
+        assert!(zeroed_usizes(0).is_empty());
     }
 }

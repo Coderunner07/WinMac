@@ -129,7 +129,33 @@ struct hdr_picture {
     float split;      // 1: the left half as it is
     float hud;        // the white of a HUD plane of its own, in place of WINMAC_HDR_PAPER_WHITE; 0: that
     float shadows;    // light far under 2 % of SDR white is shown at up to 1 + this many times
+    // Precomputed PQ constants for the shader (0 when unset, e.g. hand-filled test structs).
+    float cap_pq;     // PQ(cap) when cap > 0
+    float tone_whole; // PQ(tone) when tone > peak > 0
+    float tone_top;   // PQ(peak) / tone_whole
+    float tone_knee;  // 1.5 * tone_top - 0.5
+    float black_pq;   // PQ(black) when black > 0
 };
+
+static float hdr_pq_code_cpu(double y)
+{
+    if (y <= 0.0) return 0.0f;
+    double p = pow(y, 0.1593017578125);
+    return (float)pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+
+static void hdr_picture_precompute(struct hdr_picture *h)
+{
+    if (h->cap > 0.0f) h->cap_pq = hdr_pq_code_cpu(h->cap);
+    if (h->tone > h->peak && h->peak > 0.0f) {
+        double whole = hdr_pq_code_cpu(h->tone);
+        double top = hdr_pq_code_cpu(h->peak) / whole;
+        h->tone_whole = (float)whole;
+        h->tone_top = (float)top;
+        h->tone_knee = (float)(1.5 * top - 0.5);
+    }
+    if (h->black > 0.0f) h->black_pq = hdr_pq_code_cpu(h->black);
+}
 
 // `headroom`: what the screen shows now over SDR white, 0 while it is not known. `white`: the nits SDR white counts as.
 // `title_peak`: the nits the title was told. Returns whether anything is asked.
@@ -142,6 +168,7 @@ static int hdr_picture_now(struct hdr_picture *h, float headroom, float white, f
         h->tone = fmaxf(title_peak, 1000.0f) * h->gain / 10000.0f;
         h->cap = h->peak = white / 10000.0f;
         h->saturation = 1;
+        hdr_picture_precompute(h);
         return 1;
     }
     float peak = headroom >= 1 ? headroom * white : 0;
@@ -158,6 +185,7 @@ static int hdr_picture_now(struct hdr_picture *h, float headroom, float white, f
     h->saturation = hdr_option(HDR_SATURATION) / 100.0f;
     h->hud = hdr_option(HDR_HUD) / 10000.0f;
     h->split = hdr_option(HDR_SPLIT);
+    hdr_picture_precompute(h);
     return hdr_option(HDR_CAP) != 0 || hdr_option(HDR_TONE) != 0 || set > 0 || h->gain != 1 || h->black > 0 || h->saturation != 1 || h->shadows > 0
         || (h->split > 0 && h->hud > 0);
 }

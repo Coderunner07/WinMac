@@ -405,11 +405,210 @@ OBJC
     sed -n '/^static NSString \*const PRESENT_SOURCE/,/^    "}\\n";/p' "$BRIDGE/layer-hud.h"
     cat <<'OBJC'
 #include "hdr-picture.h"
+static double pq_inv_ref(double c) {
+    if (c <= 0.0) return 0.0;
+    double p = pow(c, 1.0 / 78.84375), num = p - 0.8359375;
+    return num > 0.0 ? pow(num / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125) : 0.0;
+}
+static double pq_fwd_ref(double y) {
+    if (y <= 0.0) return 0.0;
+    double p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+static double ref_roll(double y, double from, double to) {
+    if (from <= to) return y;
+    double whole = pq_fwd_ref(from), top = pq_fwd_ref(to) / whole, knee = 1.5 * top - 0.5;
+    double e = fmin(pq_fwd_ref(y) / whole, 1.0);
+    if (e <= knee) return y;
+    double t = (e - knee) / (1.0 - knee), t2 = t * t, t3 = t2 * t;
+    e = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (3.0 * t2 - 2.0 * t3) * top;
+    return fmin(pq_inv_ref(e * whole), to);
+}
+static int ref_code10(double c, const struct hdr_picture *h) {
+    double y = pq_inv_ref(c) * h->gain;
+    if (h->shadows > 0.0f) y *= 1.0 + (double)h->shadows * exp(-50.0 * 10000.0 / 203.0 * y);
+    if (h->black > 0.0f) {
+        double e = pq_fwd_ref(y), room = 1.0 - e;
+        double lit = pq_inv_ref(e + pq_fwd_ref(h->black) * room * room * room * room);
+        y = y * (fmax(lit - h->black, 0.0) / fmax(y, 1e-9)) + h->black;
+    }
+    double to = y;
+    if (h->tone > 0.0f) to = ref_roll(to, h->tone, h->peak);
+    if (h->cap > 0.0f) to = fmin(to, h->cap);
+    if (to < y) y = to;
+    return (int)lrint(pq_fwd_ref(y * (HDR_LAYER_WHITE / HDR_REFERENCE_WHITE)) * 1023.0);
+}
+static id<MTLRenderPipelineState> make_pipe(id<MTLLibrary> lib, NSString *frag, BOOL blend) {
+    NSError *err = nil;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"present_vertex"];
+    d.fragmentFunction = [lib newFunctionWithName:frag];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGR10A2Unorm;
+    if (blend) {
+        d.colorAttachments[0].blendingEnabled = YES;
+        d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }
+    id<MTLRenderPipelineState> p = [device newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!p) { fprintf(stderr, "pipeline %s failed: %s\n", frag.UTF8String, err.localizedDescription.UTF8String); exit(1); }
+    return p;
+}
 int main(void) { @autoreleasepool {
     device = MTLCreateSystemDefaultDevice();
+    if (!device) { puts("hdr picture: no Metal device, GPU check skipped"); return 0; }
     if (!hdr_picture_ready()) return 1;
     NSError *e = nil; // and with the conversion of SDR pictures
     if (!hdr_library(PRESENT_SOURCE, 1, &e)) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
+
+    // Render all 1024 10-bit grey codes through hdr_present_fragment (LUT + bypass + precomputed constants)
+    // and hdr_overlay_fragment (alpha=0 discard + LUT) in BGR10A2Unorm (works on headless/SDR Macs too)
+    // and check <= 1 LSB error vs double-precision reference.
+    NSString *full_src = [[[PRESENT_SOURCE stringByAppendingString:hdr_picture_lut_source()]
+                           stringByAppendingString:HDR_PICTURE_MATHS]
+                          stringByAppendingString:HDR_PICTURE_SOURCE];
+    id<MTLLibrary> lib10 = hdr_library(full_src, 0, &e);
+    if (!lib10) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 1; }
+    id<MTLRenderPipelineState> pres10 = make_pipe(lib10, @"hdr_present_fragment", NO);
+    id<MTLRenderPipelineState> pres_lin10 = make_pipe(lib10, @"hdr_present_linear_fragment", NO);
+    id<MTLRenderPipelineState> over10 = make_pipe(lib10, @"hdr_overlay_fragment", YES);
+
+    id<MTLCommandQueue> q = [device newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:1024 height:1 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> src = [device newTextureWithDescriptor:td], dst = [device newTextureWithDescriptor:td];
+    uint32_t in_px[1024], out_px[1024];
+    for (uint32_t i = 0; i < 1024; i++) in_px[i] = (3u << 30) | (i << 20) | (i << 10) | i;
+    [src replaceRegion:MTLRegionMake2D(0, 0, 1024, 1) mipmapLevel:0 withBytes:in_px bytesPerRow:sizeof(in_px)];
+
+    struct hdr_picture cases[5] = {
+        { .cap = 0.0541f, .gain = 1.0f, .saturation = 1.0f, .hud = 0.02f },                                                       // XDR cap only
+        { .cap = 0.0541f, .gain = 1.0f, .saturation = 1.0f, .hud = 0.02f, .shadows = 1.5f },                                      // XDR + shadows=1.5
+        { .cap = 0.08f, .tone = 0.1f, .peak = 0.08f, .gain = 1.0f, .saturation = 1.0f, .hud = 0.02f },                            // OLED tone map
+        { .cap = 0.04f, .tone = 0.1f, .peak = 0.04f, .gain = 1.0f, .black = 0.00001f, .saturation = 1.2f, .hud = 0.02f, .shadows = 1.5f }, // HDR400 all
+        { .cap = 0.16f, .tone = 5.0f, .peak = 0.16f, .gain = 5.0f, .saturation = 1.0f, .hud = 0.02f },                            // high-gain y > 1.0 before tone map
+    };
+    const char *names[5] = { "xdr", "xdr+shadows", "oled", "hdr400+all", "high-gain" };
+    for (int k = 0; k < 5; k++) {
+        hdr_picture_precompute(&cases[k]);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = dst;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:pres10];
+        [en setFragmentTexture:src atIndex:0];
+        [en setFragmentBytes:&cases[k] length:sizeof(cases[k]) atIndex:3];
+        [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [en endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "hdr picture %s GPU command buffer failed: %s\n", names[k], cb.error.localizedDescription.UTF8String ?: "?");
+            return 1;
+        }
+        [dst getBytes:out_px bytesPerRow:sizeof(out_px) fromRegion:MTLRegionMake2D(0, 0, 1024, 1) mipmapLevel:0];
+        int max_diff = 0;
+        for (int i = 0; i < 1024; i++) {
+            int got = (int)(out_px[i] & 1023u);
+            int want = ref_code10(i / 1023.0, &cases[k]);
+            int d = abs(got - want);
+            if (d > max_diff) max_diff = d;
+        }
+        if (max_diff > 1) { fprintf(stderr, "hdr picture LUT %s: max_diff=%d (>1 LSB)\n", names[k], max_diff); return 1; }
+        printf("hdr picture Metal LUT %s: max_diff=%d/1023 LSB ok\n", names[k], max_diff);
+    }
+
+    // Verify bilinear-sampled near-black values inside (0, 1/512) with max shadows=4.0 via hdr_present_linear_fragment.
+    MTLTextureDescriptor *nsd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:2 height:1 mipmapped:NO];
+    nsd.storageMode = MTLStorageModeShared; nsd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> nsrc = [device newTextureWithDescriptor:nsd];
+    uint32_t pair[2] = { (3u << 30), (3u << 30) | (2u << 20) | (2u << 10) | 2u }; // 0/1023 and 2/1023
+    [nsrc replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:pair bytesPerRow:sizeof(pair)];
+    MTLTextureDescriptor *ndd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:64 height:1 mipmapped:NO];
+    ndd.storageMode = MTLStorageModeShared; ndd.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> ndst = [device newTextureWithDescriptor:ndd];
+    struct hdr_picture shad4 = { .gain = 1.0f, .saturation = 1.0f, .shadows = 4.0f };
+    hdr_picture_precompute(&shad4);
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = ndst;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:pres_lin10];
+        [en setFragmentTexture:nsrc atIndex:0];
+        [en setFragmentBytes:&shad4 length:sizeof(shad4) atIndex:3];
+        [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [en endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "hdr picture linear near-black GPU command buffer failed: %s\n", cb.error.localizedDescription.UTF8String ?: "?");
+            return 1;
+        }
+        uint32_t lin_out[64];
+        [ndst getBytes:lin_out bytesPerRow:sizeof(lin_out) fromRegion:MTLRegionMake2D(0, 0, 64, 1) mipmapLevel:0];
+        int max_ldiff = 0;
+        for (int i = 0; i < 64; i++) {
+            double u = (i + 0.5) / 64.0;
+            double t = fmin(fmax(u * 2.0 - 0.5, 0.0), 1.0); // clamp-to-edge linear weight between texel 0 and texel 1
+            double c = t * (2.0 / 1023.0);
+            int got = (int)(lin_out[i] & 1023u);
+            int want = ref_code10(c, &shad4);
+            int d = abs(got - want);
+            if (d > max_ldiff) max_ldiff = d;
+        }
+        if (max_ldiff > 1) { fprintf(stderr, "hdr picture linear near-black shadows=4: max_diff=%d (>1 LSB)\n", max_ldiff); return 1; }
+        printf("hdr picture Metal linear near-black shadows=4: max_diff=%d/1023 LSB ok\n", max_ldiff);
+    }
+
+    // Verify hdr_overlay_fragment discards alpha=0 pixels (preserving dst) and matches exact PQ on opaque pixels.
+    MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:256 height:1 mipmapped:NO];
+    hd.storageMode = MTLStorageModeShared; hd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> hud = [device newTextureWithDescriptor:hd];
+    uint32_t hpx[256], bg[256], hout[256];
+    for (uint32_t i = 0; i < 256; i++) {
+        hpx[i] = (i & 1) ? ((0xFFu << 24) | (i << 16) | (i << 8) | i) : ((0u << 24) | (i << 16) | (i << 8) | i);
+        bg[i] = (3u << 30) | (512u << 20) | (256u << 10) | 128u;
+    }
+    [hud replaceRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0 withBytes:hpx bytesPerRow:sizeof(hpx)];
+    MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:256 height:1 mipmapped:NO];
+    od.storageMode = MTLStorageModeShared; od.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> odst = [device newTextureWithDescriptor:od];
+    [odst replaceRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0 withBytes:bg bytesPerRow:sizeof(bg)];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = odst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+    [en setRenderPipelineState:over10];
+    [en setFragmentTexture:hud atIndex:0];
+    [en setFragmentBytes:&cases[0] length:sizeof(cases[0]) atIndex:3];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "hdr overlay GPU command buffer failed: %s\n", cb.error.localizedDescription.UTF8String ?: "?");
+        return 1;
+    }
+    [odst getBytes:hout bytesPerRow:sizeof(hout) fromRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0];
+    int max_hdiff = 0;
+    for (int i = 0; i < 256; i++) {
+        if ((i & 1) == 0) {
+            if (hout[i] != bg[i]) { fprintf(stderr, "hdr overlay discard failed at %d: got 0x%x want 0x%x\n", i, hout[i], bg[i]); return 1; }
+        } else {
+            int got = (int)(hout[i] & 1023u);
+            int want = (int)lrint(pq_fwd_ref(pow(i / 255.0, 2.2) * 0.02 * (HDR_LAYER_WHITE / HDR_REFERENCE_WHITE)) * 1023.0);
+            int d = abs(got - want);
+            if (d > max_hdiff) max_hdiff = d;
+        }
+    }
+    if (max_hdiff > 1) { fprintf(stderr, "hdr overlay LUT max_diff=%d (>1 LSB)\n", max_hdiff); return 1; }
+    printf("hdr overlay Metal discard+LUT: max_diff=%d/1023 LSB ok\n", max_hdiff);
     puts("hdr picture: Metal takes the shaders");
 } }
 OBJC

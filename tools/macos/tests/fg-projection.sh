@@ -122,7 +122,7 @@ int main(void)
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
         if (@available(macOS 26.0, *)) {
-            if ([device supportsFamily:(MTLGPUFamily)1010] &&
+            if ([device supportsFamily:(MTLGPUFamily)1009] &&
                 [MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
                 setenv("WINMAC_METALFX_FG", "0", 1);
                 fg_project_enabled = YES;

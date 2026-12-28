@@ -283,6 +283,9 @@ pub(crate) struct Stream {
     /// other data: the GPU wrote into it and the title crashed, and
     /// released ones faulted the GPU).
     fixups: Vec<Fixup>,
+    /// `WINMAC_WIRE_OVERLAY`: the wire draws' viewports (their first word, how many, and the output pixels they were
+    /// moved by), whose place is settled at submission ([`Stream::move_wires`]).
+    wires: Vec<(usize, usize, [f32; 2])>,
     /// The first operand word of the last command recorded.
     last_op: usize,
     /// The argument unit the last command kept.
@@ -788,6 +791,29 @@ impl Stream {
         self.push(Kind::Viewports, &o);
     }
 
+    /// [`Stream::viewports`] of a wire draw, which are moved by `-moved` already.
+    pub(crate) fn wire_viewports(&mut self, viewports: &[[f32; 6]], moved: [f32; 2]) {
+        self.viewports(viewports);
+        self.wires.push((self.last_op + 1, viewports.len(), moved));
+    }
+
+    /// Whether a wire draw was moved by other than `moved`.
+    pub(crate) fn wires_elsewhere(&self, moved: [f32; 2]) -> bool {
+        self.wires.iter().any(|w| w.2 != moved)
+    }
+
+    /// Moves the wire draws in `words` (this stream's, or its copy with the addresses of now) by `-moved` instead of
+    /// by what they were recorded with.
+    pub(crate) fn move_wires(&self, words: &mut [u64], moved: [f32; 2]) {
+        for &(at, n, was) in &self.wires {
+            for v in 0..n {
+                let word = &mut words[at + 3 * v];
+                let (x, y) = (f32::from_bits(*word as u32), f32::from_bits((*word >> 32) as u32));
+                *word = pair(x + was[0] - moved[0], y + was[1] - moved[1]);
+            }
+        }
+    }
+
     /// Scissor rectangles: x, y, width, height each.
     pub(crate) fn scissors(&mut self, rects: &[[u32; 4]]) {
         let mut o = vec![rects.len() as u64];
@@ -910,6 +936,7 @@ impl Stream {
             },
             ..*f
         }));
+        self.wires.extend(other.wires.iter().map(|&(at, n, moved)| (at + w, n, moved)));
         self.commands += other.commands;
         self.last_op = other.last_op + w;
         self.last_kept = other.last_kept + u;
@@ -1403,6 +1430,33 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+
+    #[test]
+    fn wire_draws_are_moved_again_at_submission_and_no_others() {
+        let port = |x: f32, y: f32| [x, y, 2304.0, 1440.0, 0.0, 1.0];
+        let build = |moved: [f32; 2]| {
+            let mut draw = Stream::default();
+            draw.copy((10, 20), (30, 40), 16);
+            let mut s = Stream::default();
+            s.viewports(&[port(5.0, 6.0)]);
+            for at in [-0.25f32, 0.25] {
+                s.wire_viewports(&[port(at - moved[0], at - moved[1]), port(1.0 - moved[0], 2.0 - moved[1])], moved);
+                s.append(&draw);
+            }
+            // Joined to what a list recorded before.
+            let mut whole = Stream::default();
+            whole.barrier();
+            whole.append(&s);
+            whole
+        };
+        let (was, now) = ([0.5, -0.25], [-0.125, 0.75]);
+        let s = build(was);
+        assert!(!s.wires_elsewhere(was) && s.wires_elsewhere(now));
+        let mut words = s.words().to_vec();
+        s.move_wires(&mut words, now);
+        assert_eq!(words, build(now).words());
+        assert_ne!(words, s.words());
     }
 
     #[test]

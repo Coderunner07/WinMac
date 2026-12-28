@@ -1805,7 +1805,19 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     let [plane] = &t.planes[..] else {
         return None;
     };
+    let mut layout = plane.layout.clone();
     let size = usize::try_from(t.size).ok()?;
+    // The ocean's height map (R32_FLOAT, 256x256, SW_64KB_R_X) at a 64 KiB
+    // boundary is addressed with the console's pipes and packers.
+    // So is the river and pool water's R8_UNORM target.
+    const R32_FLOAT: u32 = 41;
+    const R8_UNORM: u32 = 61;
+    if crate::texback::water_xor() && matches!(r.desc.format, R32_FLOAT | R8_UNORM) && (r.data() as usize).is_multiple_of(65536) {
+        layout.configure_render_xor(match crate::console::current() {
+            crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
+        });
+    }
     let room = match r.backing {
         Backing::Committed(ref memory) => Some(memory.layout.size()),
         // SAFETY: a placed resource holds its heap.
@@ -1819,7 +1831,7 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     if plane.layout.size > t.size || room.is_some_and(|room| size > room) {
         return None;
     }
-    Some((plane.layout.clone(), r.data() as usize, size))
+    Some((layout, r.data() as usize, size))
 }
 
 /// mac (`WINMAC_DEPTH_TOUCH_LOG`, `crate::depth_touch`): dimension, width,
@@ -4525,7 +4537,7 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
-        crate::texback::force(true);
+        let forced = crate::texback::forced();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         const UNORDERED_ACCESS: u32 = 0x8;
@@ -4603,7 +4615,7 @@ mod tests {
         // The title lets the second texture go before it submits the list.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
-        crate::texback::force(false);
+        drop(forced);
         // SAFETY: the textures' title memory, inside our heap; the
         // submission has run.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
@@ -4637,7 +4649,7 @@ mod tests {
             eprintln!("SKIPPED a_metal_texture_shaders_wrote_lands_tiled_in_title_memory: no Metal bridge");
             return;
         };
-        crate::texback::force(true);
+        let forced = crate::texback::forced();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         let desc = ResourceDesc { flags: UNORDERED, ..texture(64, 64, 16, 3) };
@@ -4694,7 +4706,7 @@ mod tests {
         // Release the second texture before landing: its ticket must prevent any write.
         assert_eq!(slot::<Release>(freed, 0x10)(freed), 0);
         crate::texback::land_all_metal(&backs);
-        crate::texback::force(false);
+        drop(forced);
         // SAFETY: the textures' title memory, inside our heap.
         let memory = |p: usize| unsafe { std::slice::from_raw_parts(p as *const u8, size) }.to_vec();
         let landed = memory(at);
@@ -4720,7 +4732,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires the Metal bridge; set WINMAC_WATER_XOR=1 to test landing"]
+    #[ignore = "requires the Metal bridge"]
     fn metal_water_xor_lands_in_title_memory() {
         let m = crate::metal::metal().expect("Metal bridge");
         let desc = ResourceDesc { flags: RENDER_TARGET, ..texture(256, 256, 41, 1) };
@@ -4732,7 +4744,7 @@ mod tests {
         assert_eq!(at % 65536, 0);
         assert_eq!(size, 256 * 1024);
         let target = crate::texback::MetalTarget::new(image);
-        if !crate::switch::on("WINMAC_WATER_XOR") {
+        if !crate::texback::water_xor() {
             assert!(target.is_none());
             assert_eq!(slot::<Release>(image, 0x10)(image), 0);
             return;

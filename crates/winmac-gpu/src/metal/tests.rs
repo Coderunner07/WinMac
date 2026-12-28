@@ -28,6 +28,13 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// Held by the tests that build structures: the table of structures, the counts and the test switches of
+/// `crate::metal::rt` are the process's.
+fn structures_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
@@ -55,6 +62,9 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // As when the title frees memory: a test that failed leaves wraps, and the next one given this address would
+        // read through them.
+        memory::unwrap(self.at as usize, self.len);
         // SAFETY: our allocation, no longer used.
         unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
     }
@@ -241,12 +251,13 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         m.wrap(data.at, data.len).unwrap(),
     );
     let at = |offset: u64| wd.gpu + offset;
+    const SAMPLER_SLOT: usize = 3;
     // SAFETY: both heaps hold well over 8 entries of 24 bytes.
     unsafe {
         let views = heap.at.cast::<Entry>();
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
         views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
-        samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+        samplers.at.cast::<Entry>().add(SAMPLER_SLOT).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
     words[0x5000 / 4] = 10;
@@ -258,12 +269,18 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     // The top-level argument buffer, as the converter's reflection lays it
     // out: 16 user-data dwords, then each root view's GPU address.
     let mut arguments = [0u8; 128];
-    for (i, v) in [5u32, 3, 7].iter().enumerate() {
+    for (i, v) in [5u32, SAMPLER_SLOT as u32, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
+    let views = [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000];
+    for (i, offset) in views.iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    // The converter appends a table pointer after the root views. The one
+    // static sampler can share the linear sampler used by the heap lookup.
+    let table = ws.gpu + (SAMPLER_SLOT * size_of::<Entry>()) as u64;
+    let start = 64 + size_of_val(&views);
+    arguments[start..start + 8].copy_from_slice(&table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
@@ -1059,6 +1076,29 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     m.release(consumer.handle);
 }
 
+// The shared event may wake wait() before Metal's completion handler adds
+// the GPU duration. Drain that sample before taking the next baseline.
+fn gpu_sample_ns(before: u64, mut read: impl FnMut() -> u64) -> u64 {
+    let start = Instant::now();
+    loop {
+        let total = read();
+        if total > before {
+            return total - before;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "no GPU timing after completion");
+        std::thread::sleep(Duration::from_micros(30));
+    }
+}
+
+#[test]
+fn delayed_gpu_times_stay_with_their_submission() {
+    let mut totals = [17, 17, 25, 25, 30].into_iter();
+    let mut read = || totals.next().unwrap();
+    assert_eq!(gpu_sample_ns(17, &mut read), 8);
+    assert_eq!(gpu_sample_ns(25, &mut read), 5);
+    assert_eq!(gpu_sample_ns(30, || 34), 4);
+}
+
 /// Compare WINMAC_METAL_DIRECT_INDIRECT_COMPUTE modes in separate processes.
 /// Each producer writes three valid records. Independent consumers alternate
 /// pipelines on those same arguments without an intervening barrier.
@@ -1098,7 +1138,7 @@ fn indirect_pipeline_switch_cost() {
         let serial = m.submit(&mut list).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
         let elapsed = start.elapsed();
-        let gpu = GPU_NS.load(Ordering::Relaxed) - before;
+        let gpu = gpu_sample_ns(before, || GPU_NS.load(Ordering::Relaxed));
         assert_eq!(m.errors(), errors);
         for batch in 0..32 {
             assert_eq!(memory.words()[batch * 256 + 128], 36, "batch {batch}, iteration {iteration}");
@@ -1969,6 +2009,18 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
     m.release(held.handle);
 }
 
+fn expected_heap_mib(setting: Option<&str>) -> u64 {
+    setting.and_then(|s| s.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(256).clamp(32, 256)
+}
+
+#[test]
+fn buffer_heap_sizes_allow_intermediate_values() {
+    assert_eq!(expected_heap_mib(None), 256);
+    for (value, expected) in [("0", 256), ("1", 32), ("48", 48), ("64", 64), ("257", 256)] {
+        assert_eq!(expected_heap_mib(Some(value)), expected);
+    }
+}
+
 /// Shared buffer heaps (`WINMAC_METAL_BUF_HEAP_MB`, default 256 MiB, clamped
 /// 32..256 MiB): a 64 KiB-aligned buffer suballocates from `buf_heaps`, and
 /// once released an empty heap is returned when the governor target is below
@@ -1976,18 +2028,22 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
 #[test]
 fn buffer_heaps_suballocate_and_reclaim_when_empty() {
     let Some(m) = bridge("buffer_heaps_suballocate_and_reclaim_when_empty") else { return };
+    let setting = std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok();
+    let bytes = expected_heap_mib(setting.as_deref()) << 20;
+    let before = m.memory(0, true);
     let buf = m.new_buffer(64 << 10).expect("a 64 KiB shared buffer");
     let detail = m.memory(0, true);
-    assert!(detail.buf >= 32 << 20 && detail.buf % (32 << 20) == 0, "buf heap granule: {detail:?}");
+    assert!(detail.buf >= bytes && detail.buf % bytes == 0, "buf heap granule: {detail:?}");
     assert!(detail.buf_used >= 64 << 10, "held buffer in buf_heaps: {detail:?}");
-    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") {
-        assert_eq!(detail.buf % (64 << 20), 0, "64 MiB buf heap granule: {detail:?}");
+    if before.buf == 0 {
+        // In isolation a single small allocation should create exactly one heap.
+        assert_eq!(detail.buf, bytes, "first buffer heap: {detail:?}");
     }
     m.release(buf.handle);
     let pressed = m.memory(1, true);
     assert!(pressed.pruned >= detail.pruned, "pruned monotonic: {pressed:?}");
-    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") && pressed.buf_used == 0 {
-        assert_eq!(pressed.buf, 0, "empty 64 MiB buf heap reclaimed: {pressed:?}");
+    if pressed.buf_used == 0 {
+        assert_eq!(pressed.buf, 0, "empty buffer heap reclaimed: {pressed:?}");
     }
     m.memory(0, false);
 }
@@ -2121,6 +2177,7 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
     use crate::rt::{C_IN_PLACE, C_NULL, C_UNBUILT, Described, Geometry, Job};
     let name = "metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
@@ -2316,7 +2373,8 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
             kept.extend(rt::record_jobs(m, &mut s, tops(), false));
             kept
         });
-        assert_eq!(kept.len(), 4, "a call's transforms, two bottom levels and a top level");
+        let decoded = usize::from(rt::decodes(&bottoms()));
+        assert_eq!(kept.len(), 4 + decoded, "a call's transforms, its decoded inputs if any, two bottom levels and a top level");
         let built = rt::structure(top).expect("the top level is in the table");
         assert!(built.top && built.header().is_some_and(|gpu| gpu != 0));
         assert_eq!(built.members, placed.len() as u64);
@@ -2708,6 +2766,7 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
     use crate::rt::{C_DECODED, C_POSITION_VERTICES, C_POSITIONS, C_REFUSED, Job, Refusal};
     let name = "a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     let memory = Memory::new(2 << 20);
     memory::wrap(memory.at as usize, memory.len);
     let base = memory.at as u64;
@@ -2886,7 +2945,9 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
         kept.extend(rt::record_jobs(m, &mut s, vec![top(top_copy, copy)], false));
         kept
     });
-    assert_eq!(kept.len(), 2, "no decoded buffer for plain inputs");
+    // Plain inputs have one too where the GPU bounds their indices or positions (both on by default).
+    let bounded = usize::from(rt::decodes(&[bottom(copy, 3)]));
+    assert_eq!(kept.len(), 2 + bounded, "no decoded buffer for plain inputs");
     let gpu_plain = trace(&mut s, top_copy);
     println!(
         "{name}: the GPU's rays hit {} times through the decoded inputs (IDs' sum {:#x}), {} through the plain ones, the CPU's {hits} ({ids:#x})",
@@ -2916,6 +2977,7 @@ fn a_build_whose_title_memory_is_gone_at_submission_is_built_empty() {
     use crate::rt::{Described, Geometry, Job};
     let name = "a_build_whose_title_memory_is_gone_at_submission_is_built_empty";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     let Some((scratch, scratch_gpu)) = pages::scratch() else {
         println!("SKIPPED {name}: no scratch buffer");
         return;
@@ -3167,6 +3229,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     use crate::rt::{Described, Geometry, Job};
     let name = "a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_is_safe";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     rt::switches_for_test(7);
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
@@ -3332,6 +3395,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
 fn a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them() {
     let name = "a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     // With the arrays in each build's own buffer, and in buffers that stay with the object (`WINMAC_METAL_RT_ORDERED`).
     for bits in [16, 16 | 32] {
         refits_against_builds(m, bits);
@@ -3472,6 +3536,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     use winmac_shader::emit::root::{Visibility, with_root_signature};
     let name = "a_replacements_query_traces_the_top_level_its_structure_view_names";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     assert!(rt::positions_for_test(64), "the positions' pool");
     let translation = translation_for_replacement(vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }]);
     let host = crate::shader_replace::replaced_with_views_for_test(&translation, REPLACE_RT, Some(5), "0 0 8 positions\n").expect("the loader takes it");
