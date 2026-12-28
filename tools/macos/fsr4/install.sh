@@ -70,7 +70,8 @@ if [ -d "$root/src" ]; then
     fi
 else
     # An empty folder may stand there; in another one the release would land beside what it holds, where nothing looks.
-    if [ -n "$(ls -A "$root" 2>/dev/null)" ]; then
+    # A link to an empty one stays when `rmdir` runs, and the release would land inside it.
+    if [ -L "$root" ] || [ -n "$(ls -A "$root" 2>/dev/null)" ]; then
         echo "fsr4: $root is there and is not the port: name an empty or a new folder in WINMAC_FSR4_ROOT" >&2
         exit 1
     fi
