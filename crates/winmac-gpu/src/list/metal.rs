@@ -1059,8 +1059,10 @@ impl Recording {
         if self.current.heap_structures_epoch == Some(epoch) {
             return;
         }
-        twin.refresh_structures(&mut self.current.structures);
-        self.current.heap_structures_epoch = Some(epoch);
+        // (Not done: the next one tries again.)
+        if twin.refresh_structures(&mut self.current.structures) {
+            self.current.heap_structures_epoch = Some(epoch);
+        }
     }
 
     /// The view and sampler heaps' Metal twins; with no view heap bound,
