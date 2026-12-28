@@ -101,8 +101,17 @@ pub(crate) struct MetalPipeline {
     drops: std::sync::OnceLock<Option<Handle>>,
     /// Compute shader reads the resource heap and uses inline ray queries.
     pub(crate) heap_ray_queries: bool,
+    /// Any slot of the resource heap may be read, a ray-tracing structure's too: those are brought up to date, and what
+    /// they name kept, before it runs. With `heap_ray_queries`, or [`may_read_structure_slots`].
+    pub(crate) heap_structures: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
     pub(crate) heap_only_rtas: bool,
+}
+
+/// `WINMAC_SLOT_NULLS`: a program that reads buffers at heap indices it computes (`heap`) does not ask what a slot holds,
+/// so a wrong index can take a ray-tracing structure's address.
+fn may_read_structure_slots(heap: bool) -> bool {
+    heap && crate::mac_switches::shader_clean() & winmac_shader::emit::clean::SLOT_NULLS != 0
 }
 
 /// A wire pipeline's first program (a container with its root signature), made again with the bridge's
@@ -733,6 +742,7 @@ impl MetalPipeline {
                     }
                     let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
                     let heap_ray_queries = host[0].0.heap && host[0].0.uses_ray_queries();
+                    let heap_structures = heap_ray_queries || may_read_structure_slots(host[0].0.heap);
                     let structure_slots = winmac_shader::emit::queries::SLOT_STRUCTURE
                         ..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
                     let heap_only_rtas =
@@ -759,6 +769,7 @@ impl MetalPipeline {
                     overlay: Default::default(),
                     drops: Default::default(),
                     heap_ray_queries,
+                    heap_structures,
                     heap_only_rtas,
                 }))
                 }
@@ -915,6 +926,7 @@ impl MetalPipeline {
             s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
         });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
+        let heap_structures = may_read_structure_slots(stages.iter().any(|(s, _)| s.translated().is_some_and(|t| t.host.heap)));
         let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
             .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
         let made = count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
@@ -945,6 +957,7 @@ impl MetalPipeline {
             overlay: Default::default(),
             drops: Default::default(),
             heap_ray_queries: false,
+            heap_structures,
             heap_only_rtas: false,
         });
         // `WINMAC_RAIN_LAYER`: the drops' pipeline into the layer with the title's own, not at the first rain.
