@@ -200,7 +200,7 @@ extension Settings {
 
 // MARK: - HDR with frame generation
 
-/// Frame generation is on by default. Where WinMac makes the frames itself (M5 and later) they show much less tearing in HDR, as
+/// Frame generation is on by default. Where WinMac makes the frames itself (M3 and later) they show much less tearing in HDR, as
 /// the HUD is kept out of them (WINMAC_METALFX_FG_SCENE), so a player who has not chosen about HDR is asked once.
 enum HDRAdvice {
     static let title = "Turn on HDR?"

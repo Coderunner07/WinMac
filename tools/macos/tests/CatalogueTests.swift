@@ -153,8 +153,8 @@ struct CatalogueTests {
         let macOS26 = Settings.frameGeneration
         defer { Settings.frameGeneration = macOS26 }
         Settings.frameGeneration = true
-        precondition(asked(), "frame generation is on by default")
-        precondition(!asked(screen: false) && !asked(family: 9) && !asked(family: nil), "no HDR screen, or another way to make frames")
+        precondition(asked() && asked(family: 9), "frame generation is on by default")
+        precondition(!asked(screen: false) && !asked(family: 8) && !asked(family: nil), "no HDR screen, or another way to make frames")
         for value in ["0", "1"] { precondition(!asked({ $0.choose("WINMAC_HDR", value) }), "chosen in Settings") }
         for value in ["off", "on"] { precondition(!asked(f10: ["hdr": value]), "chosen in the game") }
         precondition(!asked({ $0.choose("WINMAC_METALFX_FG", "0") }) && !asked(f10: ["frame_generation": "off"]), "no generated frames")
