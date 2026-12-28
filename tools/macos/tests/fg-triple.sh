@@ -67,6 +67,14 @@ int main(void) {
     c = (FG3Clock){0}; fg3_plan(&c, 1, 9, 3, due); assert(due[2] < 1.2);
     c = (FG3Clock){0}; fg3_plan(&c, 1, NAN, 3, due); assert(isfinite(due[2]) && due[2] < 1.1);
     assert(!fg3_stale(1.0, 1.0, dt, 3) && !fg3_stale(1.010, 1.0, dt, 3) && fg3_stale(1.012, 1.0, dt, 3));
+    // No picture made (a menu, an intro at 60 a second): each real one is due as soon as it is ready, whatever came before.
+    c = (FG3Clock){0};
+    for (int i = 0; i < 9; i++) fg3_plan(&c, 800 + i / 18.0, 1 / 18.0, 3, due);
+    for (int i = 0; i < 120; i++) {
+        double ready = 800 + 8 / 18.0 + (i + 1) / 60.0;
+        fg3_plan(&c, ready, 0, 1, due);
+        assert(i < 3 || due[0] - ready < FG3_LEAD + FG3_SLACK + 1e-6); // (the first still follow the three before them)
+    }
     // Three made pictures: four steps in order. WINMAC_METALFX_FG_FACTOR=4 makes no more than the display can show.
     double four[4];
     c = (FG3Clock){0}; fg3_plan(&c, 700, 1 / 15.0, 4, four);

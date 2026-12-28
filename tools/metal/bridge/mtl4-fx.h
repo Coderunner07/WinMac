@@ -1825,7 +1825,7 @@ static BOOL present_mtl4_body_impl(
         show(dq4);
     }
     if (set3 >= 0) {
-        fg3_submit(set3, made_shown, mtl4_disp_ev, disp_done, mtl4_wait_secs(), fg_ema_dt, frame_id, disp_reset_fg);
+        fg3_submit(set3, made_shown, mtl4_disp_ev, disp_done, mtl4_wait_secs(), made_shown ? fg_ema_dt : 0, frame_id, disp_reset_fg);
         fg3_sent = YES;
     }
 

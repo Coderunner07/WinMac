@@ -35,7 +35,6 @@ static void fg3_plan(FG3Clock *c, double ready, double dt, int count, double *du
     c->step = step;
 }
 
-// A made picture whose time has gone by a whole step only delays those after it.
 // How many pictures to make for an interval of `dt` with WINMAC_METALFX_FG_FACTOR=4: as many as a display of `hz` can show
 // beside the real one, 1 to 3. More would be drawn and never shown (20 rendered at 60 Hz: 2, 15 rendered: 3).
 static int fg3_wanted(double dt, double hz)
@@ -43,4 +42,5 @@ static int fg3_wanted(double dt, double hz)
     double fit = dt * hz + 0.25; // (a quarter of a step short still counts: frame times are uneven)
     return !(fit >= 3) ? 1 : fit >= 4 ? 3 : 2;
 }
+// A made picture whose time has gone by a whole step only delays those after it.
 static int fg3_stale(double now, double due, double dt, int count) { return now > due + dt / count; }
