@@ -162,6 +162,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
   - `wine-msync.patch`: CrossOver's LGPL 2.1+ Mach-semaphore `inproc_sync` backend for `WINEMSYNC=1`.
   - `wine-ntdll-macos-arm64-tso-cpuregs.patch`: enables per-thread Apple Silicon Hardware TSO via `thread_set_x86_64_compat(1)` and populates dynamic ARM64 CPU ID registers + synthesized `CTR_EL0` so FEX detects LSE/LSE2/AFP/RPRES.
   - `wine-ntdll-macos-map-jit.patch`: backs `MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT` with `MAP_JIT`, eliminating software W^X `mprotect` TLB shootdowns on FEX JIT buffers.
+  - `wine-ntdll-macos-longjmp-keeps-masks.patch`: leaves a fault inside a system call with `_longjmp`. `longjmp` restores the signal mask with `sigprocmask`, which on macOS sets it for every thread of the process, so another thread could be suspended in the middle of a server call and never come back.
   - `wine-ntdll-arm64ec-reset-insimulation.patch`: clears stale `InSimulation` after `ResetToConsistentState` for `libcrossarchitecture.dll` exceptions without affecting FEX.
   - `wine-ntdll-arm64ec-crossarch-protect-lock.patch`: avoids holding `libcrossarchitecture.dll`'s global `NotifyMemoryProtect` spinlock across `PAGE_READONLY`/`PAGE_READWRITE` `NtProtectVirtualMemory` syscalls.
 - **FEX build & patches (`tools/macos/build-fex-arm64.sh`, `tools/macos/patches-fex/`):**
