@@ -3873,6 +3873,19 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
+/// Of the changed pages `(page, start, end, hash)`, in order: whether they
+/// cover all of `[a, b)`, and whether one lies wholly inside it.
+fn changed_pages_hold(pages: &[(usize, usize, usize, u64)], a: usize, b: usize) -> (bool, bool) {
+    let (mut at, mut inside) = (a, false);
+    for &(_, lo, hi, _) in pages {
+        if lo <= at && at < hi {
+            at = hi;
+        }
+        inside |= lo < hi && a <= lo && hi <= b;
+    }
+    (at >= b, inside)
+}
+
 /// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
 /// copy of them (the title may unmap the memory meanwhile; the copy fails
 /// instead of faulting; reading word by word through the kernel cost tens
@@ -4795,7 +4808,9 @@ impl MetalTexture {
                     Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
                     None => span(sub),
                 };
-                if a < b && !read_spans.contains(&(a, b)) {
+                // The compare above left the changed pages' bytes in `tiled`.
+                let read = changed_pages_hold(&changed_pages, a, b).0;
+                if a < b && !read && !read_spans.contains(&(a, b)) {
                     read_span(tiled, memory, a, b, &st.unmapped);
                     read_spans.push((a, b));
                 }
@@ -4857,7 +4872,9 @@ impl MetalTexture {
                     }
                 }
                 let (a, b) = span(sub);
-                let hash = hash_bytes(&tiled[a..b]);
+                // A changed page wholly inside it: it differs, no hash needed to
+                // know (sentinel 2, as after partial rows).
+                let hash = if changed_pages_hold(&changed_pages, a, b).1 { 2 } else { hash_bytes(&tiled[a..b]) };
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
@@ -5041,6 +5058,21 @@ pub(crate) mod tests {
     /// a value with bit 2 set, so never 0, 1 or 2), gives equal bytes one
     /// hash, and changes with one byte changed in any lane of a block, in
     /// the 8-byte words after the last block or in the bytes after those.
+    #[test]
+    fn changed_pages_say_what_needs_no_second_read_or_hash() {
+        let page = |i: usize| (i, i * 100, (i + 1) * 100, 9);
+        let all = [page(0), page(1), page(2)];
+        assert_eq!(changed_pages_hold(&all, 0, 300), (true, true));
+        assert_eq!(changed_pages_hold(&all, 50, 250), (true, true));
+        // Inside one page that a neighbour may have changed: read, still hashed.
+        assert_eq!(changed_pages_hold(&all, 120, 180), (true, false));
+        // A gap, a missing start, a missing end: read again.
+        assert_eq!(changed_pages_hold(&[page(0), page(2)], 0, 300), (false, true));
+        assert_eq!(changed_pages_hold(&all[1..], 0, 300), (false, true));
+        assert_eq!(changed_pages_hold(&all, 0, 301), (false, true));
+        assert_eq!(changed_pages_hold(&[], 0, 100), (false, false));
+    }
+
     #[test]
     fn page_hash_keeps_its_markers_and_sees_a_byte_change_anywhere() {
         for n in [1, 7, 8, 63, 64, 65, 71, 72, 127, 128, 4096, crate::watch::PAGE] {
