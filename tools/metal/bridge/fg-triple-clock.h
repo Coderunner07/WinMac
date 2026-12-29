@@ -51,7 +51,8 @@ static double fg3_own(double dt, double waited, double gpu)
 static int fg3_wanted(double own, double hz, int now)
 {
     double steps = own * hz;
-    if (!(steps > 2.15)) return 1;
+    // (Just over two steps, no lower: held on to two there, a title at half the display's rate would stay at a third.)
+    if (!(steps > (now > 1 ? 2.05 : 2.15))) return 1;
     int made = steps > 3.15 ? 3 : 2;
     return made < now && steps > made + 0.9 ? made + 1 : made;
 }

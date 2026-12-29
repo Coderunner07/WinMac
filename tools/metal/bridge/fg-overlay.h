@@ -37,19 +37,20 @@ static BOOL fg_overlay_init(NSUInteger w, NSUInteger h, int count)
     });
     if (!fg_hud_tiles || !fg_hud_icons || !fg_hud_motion || !fg_hud_mid) return NO;
     NSUInteger tiles = ((w + 15) / 16) * ((h + 15) / 16);
-    if (fg_overlay_prev.width == w && fg_overlay_prev.height == h && fg_overlay_field.length == FG_HUD_HEADER + tiles * FG_HUD_CELL
-        && fg_overlay_mid[count - 1]) return YES;
-    fg_overlay_release();
+    const BOOL same = fg_overlay_prev.width == w && fg_overlay_prev.height == h
+        && fg_overlay_field.length == FG_HUD_HEADER + tiles * FG_HUD_CELL;
+    if (same && fg_overlay_mid[count - 1]) return YES;
+    if (!same) fg_overlay_release();
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                                                                              width:w height:h mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> prev = [device newTextureWithDescriptor:d];
+    id<MTLTexture> prev = same ? fg_overlay_prev : [device newTextureWithDescriptor:d]; // (one more picture: the history stays)
     d.usage |= MTLTextureUsageShaderWrite;
     id<MTLTexture> made[3] = {nil};
     BOOL all = YES;
-    for (int i = 0; i < count; i++) all = (made[i] = [device newTextureWithDescriptor:d]) != nil && all;
-    id<MTLBuffer> field = [device newBufferWithLength:FG_HUD_HEADER + tiles * FG_HUD_CELL options:MTLResourceStorageModePrivate];
+    for (int i = 0; i < count; i++) all = (made[i] = fg_overlay_mid[i] ?: [device newTextureWithDescriptor:d]) != nil && all;
+    id<MTLBuffer> field = same ? fg_overlay_field : [device newBufferWithLength:FG_HUD_HEADER + tiles * FG_HUD_CELL options:MTLResourceStorageModePrivate];
     if (!prev || !all || !field) return NO;
     fg_overlay_prev = prev;
     for (int i = 0; i < count; i++) fg_overlay_mid[i] = made[i];

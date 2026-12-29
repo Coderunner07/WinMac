@@ -81,6 +81,7 @@ int main(void) {
     for (int i = 1; i < 4; i++) assert(NEAR(four[i] - four[i - 1], 1 / 60.0));
     assert(fg3_wanted(1 / 15.0, 60, 1) == 3 && fg3_wanted(1 / 20.0, 60, 1) == 2 && fg3_wanted(1 / 30.0, 60, 1) == 1);
     assert(fg3_wanted(1 / 30.0, 120, 1) == 3 && fg3_wanted(1 / 40.0, 120, 1) == 2 && fg3_wanted(1 / 60.0, 120, 1) == 1);
+    assert(fg3_wanted(0.035, 60, 1) == 1 && fg3_wanted(0.035, 60, 2) == 2 && fg3_wanted(1 / 30.0, 60, 2) == 1);
     assert(fg3_wanted(1, 60, 1) == 3 && fg3_wanted(0, 60, 3) == 1 && fg3_wanted(NAN, 60, 3) == 1);
     // Between two steps the frame waits for the next one; near a step the count stays what it was.
     assert(fg3_wanted(0.040, 60, 1) == 2 && fg3_wanted(0.056, 60, 1) == 3 && fg3_wanted(0.025, 60, 1) == 1);

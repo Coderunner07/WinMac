@@ -105,7 +105,7 @@ static double fg3_own_dt(double dt)
 {
     static double gpu;
     os_unfair_lock_lock(&fg3_gpu_lock);
-    gpu = 0.85 * gpu + 0.15 * fg3_gpu_busy;
+    gpu = 0.85 * gpu + 0.15 * fmin(fg3_gpu_busy, dt); // (all of a pause's work is there after one)
     fg3_gpu_busy = 0;
     os_unfair_lock_unlock(&fg3_gpu_lock);
     return fg3_own(dt, fg3_waited, gpu);
