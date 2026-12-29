@@ -4873,8 +4873,11 @@ impl MetalTexture {
                 }
                 let (a, b) = span(sub);
                 // A changed page wholly inside it: it differs, no hash needed to
-                // know (sentinel 2, as after partial rows).
-                let hash = if changed_pages_hold(&changed_pages, a, b).1 { 2 } else { hash_bytes(&tiled[a..b]) };
+                // know (sentinel 2, as after partial rows). A level that shares a
+                // page with its neighbour keeps its hash: that says next time that
+                // only the neighbour changed.
+                let shares = [a, b].iter().any(|&at| at > 0 && at < len && !(memory + at).is_multiple_of(page));
+                let hash = if !shares && changed_pages_hold(&changed_pages, a, b).1 { 2 } else { hash_bytes(&tiled[a..b]) };
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
