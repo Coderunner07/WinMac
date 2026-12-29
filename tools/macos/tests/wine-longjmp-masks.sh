@@ -18,13 +18,14 @@ cat > "$tmp/masks.c" <<'C'
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
 static jmp_buf buf;
-static volatile int blocked, done;
+static atomic_int blocked, done;
 static int kept;
 
 static int is_blocked(int sig)
@@ -41,8 +42,8 @@ static void *caller(void *arg)
     sigemptyset(&s);
     sigaddset(&s, SIGUSR1);
     pthread_sigmask(SIG_BLOCK, &s, NULL);
-    blocked = 1;
-    while (!done) usleep(1000);
+    atomic_store_explicit(&blocked, 1, memory_order_release);
+    while (!atomic_load_explicit(&done, memory_order_acquire)) usleep(1000);
     kept = is_blocked(SIGUSR1);
     return arg;
 }
@@ -61,6 +62,7 @@ int main(void)
 {
     struct sigaction sa = { .sa_sigaction = fault, .sa_flags = SA_SIGINFO };
     pthread_t thread;
+    sigset_t open;
     int returned;
 
     // Wine's own handlers block these while they run.
@@ -68,18 +70,26 @@ int main(void)
     sigaddset(&sa.sa_mask, SIGUSR1);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+    // Open at the start, whatever the shell that runs this had blocked.
+    sigemptyset(&open);
+    sigaddset(&open, SIGUSR1);
+    sigaddset(&open, SIGSEGV);
+    sigaddset(&open, SIGBUS);
+    pthread_sigmask(SIG_UNBLOCK, &open, NULL);
     pthread_create(&thread, NULL, caller, NULL);
-    while (!blocked) usleep(1000);
+    while (!atomic_load_explicit(&blocked, memory_order_acquire)) usleep(1000);
     if (!(returned = setjmp(buf))) *(volatile int *)16 = 0;
-    done = 1;
+    atomic_store_explicit(&done, 1, memory_order_release);
     pthread_join(thread, NULL);
     printf("returned %d, own signals open %d, other thread still blocked %d\n",
            returned, !is_blocked(SIGUSR1) && !is_blocked(SIGSEGV), kept);
     return !(returned == 1 && !is_blocked(SIGUSR1) && !is_blocked(SIGSEGV) && kept);
 }
 C
-run() { xcrun clang -Wall -Wno-deprecated-declarations -O1 -DLEAVE="$1" -o "$tmp/$1" "$tmp/masks.c" && "$tmp/$1"; }
-run "$leave" || { echo "a fault left with $leave does not come back right, or opens another thread's signals"; exit 1; }
+build() { xcrun clang -Wall -Wno-deprecated-declarations -O1 -DLEAVE="$1" -o "$tmp/$1" "$tmp/masks.c"; }
+build "$leave"
+build longjmp
+"$tmp/$leave" || { echo "a fault left with $leave does not come back right, or opens another thread's signals"; exit 1; }
 # The test sees the fault it is for.
-if run longjmp > /dev/null; then echo "longjmp keeps the other thread's signals on this macOS: the patch may no longer be needed"; fi
+if "$tmp/longjmp" > /dev/null; then echo "longjmp keeps the other thread's signals on this macOS: the patch may no longer be needed"; fi
 echo "wine longjmp masks ok"
