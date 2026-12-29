@@ -3874,10 +3874,12 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 }
 
 /// Of the changed pages `(page, start, end, hash)`, in order: whether they
-/// cover all of `[a, b)`, and whether one lies wholly inside it.
+/// cover all of `[a, b)`, and whether one lies wholly inside it. Only the
+/// pages that reach into `[a, b)` are looked at.
 fn changed_pages_hold(pages: &[(usize, usize, usize, u64)], a: usize, b: usize) -> (bool, bool) {
     let (mut at, mut inside) = (a, false);
-    for &(_, lo, hi, _) in pages {
+    let first = pages.partition_point(|&(_, _, hi, _)| hi <= a);
+    for &(_, lo, hi, _) in pages[first..].iter().take_while(|p| p.1 < b) {
         if lo <= at && at < hi {
             at = hi;
         }
