@@ -76,7 +76,10 @@ int main(void)
     sigaddset(&open, SIGSEGV);
     sigaddset(&open, SIGBUS);
     pthread_sigmask(SIG_UNBLOCK, &open, NULL);
-    pthread_create(&thread, NULL, caller, NULL);
+    if (pthread_create(&thread, NULL, caller, NULL)) {
+        fprintf(stderr, "no second thread\n");
+        return 1;
+    }
     while (!atomic_load_explicit(&blocked, memory_order_acquire)) usleep(1000);
     if (!(returned = setjmp(buf))) *(volatile int *)16 = 0;
     atomic_store_explicit(&done, 1, memory_order_release);
