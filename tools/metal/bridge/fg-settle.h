@@ -142,7 +142,7 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
 // for a hard cut have nothing to do with the flow, so each runs in one of the flow's steps instead of after them: the same
 // work with four waits fewer. A step sets all it needs and may leave the argument table as it likes.
 static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous,
-                           id<MTLTexture> motion, u64 scale, BOOL layered, void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
+                           id<MTLTexture> motion, u64 scale, u64 back, BOOL layered, void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
 {
 #define FLOW_SIZE(t) MTLSizeMake((t).width, (t).height, 1)
 #define FLOW_THEN(a, b) [ce barrierAfterEncoderStages:(a) beforeEncoderStages:(b) visibilityOptions:MTL4VisibilityOptionDevice]
@@ -226,10 +226,26 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setTexture:fg_flow_pic[0].gpuResourceID atIndex:1];
     [at setTexture:fg_flow_pic[1].gpuResourceID atIndex:2];
     [at setAddress:fg_flow_field.gpuAddress atIndex:0];
+    [at setAddress:back atIndex:1];
     [ce dispatchThreads:FLOW_SIZE(fg_flow_vec[0][0]) threadsPerThreadgroup:eight];
     FLOW_THEN(MTLStageDispatch, MTLStageDispatch);
 #undef FLOW_SIZE
 #undef FLOW_THEN
+}
+
+// The same flow's field at another time between the two pictures. The caller has the field's readers done.
+static void fg_flow_field_at(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, u64 back) API_AVAILABLE(macos(26.0))
+{
+    [ce fillBuffer:fg_flow_field range:NSMakeRange(0, fg_flow_field.length) value:0];
+    [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce setComputePipelineState:fg_flow_half];
+    [at setTexture:fg_flow_vec[0][0].gpuResourceID atIndex:0];
+    [at setTexture:fg_flow_pic[0].gpuResourceID atIndex:1];
+    [at setTexture:fg_flow_pic[1].gpuResourceID atIndex:2];
+    [at setAddress:fg_flow_field.gpuAddress atIndex:0];
+    [at setAddress:back atIndex:1];
+    [ce dispatchThreads:MTLSizeMake(fg_flow_vec[0][0].width, fg_flow_vec[0][0].height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
 }
 
 // Whether the next made picture is this step's.

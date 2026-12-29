@@ -251,7 +251,7 @@ int main(int argc, char **argv)
     setbuf(stdout, NULL);
     @autoreleasepool {
         device = MTLCreateSystemDefaultDevice();
-        if (!device || ![device supportsFamily:(MTLGPUFamily)1010]) { puts("fg-settle-same: not Apple family 10, nothing compared"); return 0; }
+        if (!device || ![device supportsFamily:(MTLGPUFamily)1009]) { puts("fg-settle-same: not Apple family 9 or 10, nothing compared"); return 0; }
         for (int i = 1; i + 1 < argc; i += 2, ways++) { // name library
             if (!strcmp(argv[i], "quarter")) setenv("WINMAC_METALFX_FG_FLOW_DIV", "4", 1); else unsetenv("WINMAC_METALFX_FG_FLOW_DIV");
             void *l = dlopen(argv[i + 1], RTLD_NOW | RTLD_LOCAL);

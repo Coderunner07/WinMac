@@ -1436,6 +1436,12 @@ fn decoded_bytes(g: &Geometry) -> u64 {
     indices + positions
 }
 
+/// Tests: whether [`record_jobs`] keeps a buffer of decoded inputs for `jobs`.
+#[cfg(test)]
+pub(crate) fn decodes(jobs: &[Job]) -> bool {
+    jobs.iter().flat_map(|j| &j.geometries).any(|g| decoded_bytes(g) > 0)
+}
+
 /// The bytes the positions' pass writes for `vertices` vertices, on 256 bytes: 12 a vertex
 /// (the step of the decode buffer).
 fn decoded_positions(vertices: u32) -> u64 {

@@ -39,13 +39,35 @@ fi
 work=$(mktemp -d "$root/target/engine-new.XXXXXX")
 outer=$(mktemp -d)
 inner=$(mktemp -d)
+pid=
+undo=
+parts="wine-cx engine metal metal-speaker-trial prewarm-window"
+# The engine that was here goes back. A stop can come between any two moves, in here as well: a part still in $new was
+# not put in place, and one in failed was taken out already.
+put_back() {
+    mkdir -p "$work/failed"
+    for p in $parts; do
+        if [ -e "$work/had/$p" ] && [ ! -e "$new/$p" ] && [ ! -e "$work/failed/$p" ]; then mv "target/$p" "$work/failed/$p"; fi
+        if [ -e "$old/$p" ]; then mv "$old/$p" "target/$p"; fi
+    done
+    undo=
+}
 cleanup() {
+    trap '' INT TERM HUP
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    [ -z "$undo" ] || put_back
     hdiutil detach -quiet "$inner" 2>/dev/null || true
     hdiutil detach -quiet "$outer" 2>/dev/null || true
     rmdir "$inner" "$outer" 2>/dev/null || true
     rm -rf "${work:?}"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 step 2 "Downloading the engine"
 if [ -z "$archive" ]; then
@@ -59,16 +81,22 @@ if [ -z "$archive" ]; then
     [ ${#want} = 64 ] || fail "The checksum of the engine could not be read."
     have() { [ -f "$archive" ] && [ "$(shasum -a 256 "$archive" | cut -c1-64)" = "$want" ]; }
     if ! have; then
-        size=$(curl -fsSLI "$base/$name" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}')
+        size=$(curl -fsSLI "$base/$name" | tr -d '\r' | awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}') || size=0
         # Goes on where a stopped download was. The percentage is read from the file as it grows.
         curl -fsSL --retry 3 -C - -o "$archive.part" "$base/$name" &
         pid=$!
+        shown=
         while kill -0 $pid 2>/dev/null; do
             sleep 1
             now=$(stat -f %z "$archive.part" 2>/dev/null || echo 0)
-            [ "$size" -le 0 ] || echo "PROGRESS $((now * 100 / size))"
+            [ "$size" -gt 0 ] || continue
+            # Only a new number: the app reads the end of the log, and the STEP line has to stay in it.
+            percent=$((now * 100 / size))
+            [ "$percent" = "$shown" ] || echo "PROGRESS $percent"
+            shown=$percent
         done
         wait $pid || fail "The download stopped. Start again, it goes on where it was."
+        pid=
         mv -f "$archive.part" "$archive"
         have || { rm -f "${archive:?}"; fail "The download does not match its checksum. Start again."; }
     fi
@@ -86,7 +114,7 @@ got=$(plutil -extract version raw -o - "$new/engine/engine.json")
 
 step 4 "Adding Apple's graphics files"
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$outer" "$dmg" || fail "$(basename "$dmg") could not be opened. It may be an incomplete download."
-image=$(ls "$outer"/Evaluation*.dmg 2>/dev/null | head -1)
+image=$(ls "$outer"/Evaluation*.dmg 2>/dev/null | head -1 || true)
 [ -n "$image" ] || fail "$(basename "$dmg") is not Apple's Game Porting Toolkit."
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$inner" "$image" || fail "The image inside $(basename "$dmg") could not be opened."
 [ -d "$inner/redist/lib/external/D3DMetal.framework" ] || fail "This Game Porting Toolkit is laid out differently. Download the newest one."
@@ -99,24 +127,22 @@ find "$new" -path '*/arm64-unix/*' -type f -exec touch -h {} +
 built=no
 if [ -e target/wine-cx ] && [ ! -f target/engine/engine.json ]; then built=yes; fi
 old=$work/old
-mkdir "$old"
-parts="wine-cx engine metal metal-speaker-trial prewarm-window"
-swapped=
+mkdir "$old" "$work/had"
+for p in $parts; do [ ! -e "$new/$p" ] || touch "$work/had/$p"; done
+undo=yes
 for p in $parts; do
     [ -e "$new/$p" ] || continue
     [ ! -e "target/$p" ] || mv "target/$p" "$old/$p"
     mv "$new/$p" "target/$p"
-    swapped="$swapped $p"
 done
 [ -f winmac.toml ] || cp winmac.example.toml winmac.toml
 if ! tools/macos/winmac.sh --version; then
-    mkdir "$work/failed"
-    for p in $swapped; do
-        mv "target/$p" "$work/failed/$p"
-        [ ! -e "$old/$p" ] || mv "$old/$p" "target/$p"
-    done
+    put_back
     fail "The engine did not start on this Mac. Nothing was changed. The lines above say more."
 fi
+# From here to the end no stop: until it is moved, the old engine exists only in $work.
+trap '' INT TERM HUP
+undo=
 if [ $built = yes ]; then
     kept=target/built-from-source
     [ ! -e $kept ] || kept=$kept-$(date +%Y%m%d-%H%M%S)

@@ -308,6 +308,8 @@ pub(crate) struct Module {
     pub lane_reads: Vec<(V, V)>,
     /// Whether the thread group is one console wave, so that what a wave's lanes hold alike all its threads do.
     pub one_wave: bool,
+    /// The thread group's size and the group-shared dwords the program has, for [`opt::BITS`].
+    pub lds_shape: Option<([u32; 3], u32)>,
 }
 
 impl Module {

@@ -59,8 +59,38 @@ run --archive "$tmp/two.tar.xz" && [ "$(mark)" = two ] || fail "an update of a r
 rm "$root/target/engine/engine.json"; echo mine > "$root/target/wine-cx/mark"
 ! run --archive "$tmp/one.tar.xz" || fail "an engine built here was replaced without being asked"
 [ "$(mark)" = mine ] || fail "the engine built here was touched"
+# Stopped at the first start, after the parts were swapped, and stopped between the two moves of one part.
+cp "$root/tools/macos/winmac.sh" "$tmp/winmac.sh"
+for signal in TERM HUP; do
+    printf '#!/bin/sh\nkill -%s $PPID\nsleep 1\n' $signal > "$root/tools/macos/winmac.sh"
+    ! run --archive "$tmp/one.tar.xz" --replace || fail "$signal was taken for success"
+    [ "$(mark)" = mine ] && [ "$(cat "$root/target/metal/bridge")" = two ] || fail "$signal lost the engine built here"
+    [ ! -e "$root/target/engine/engine.json" ] || fail "$signal left a part of the new engine"
+    clean
+done
+cp "$tmp/winmac.sh" "$root/tools/macos/winmac.sh"
+printf '#!/bin/sh\n/bin/mv "$@" || exit\ncase "$2" in */old/wine-cx) kill -TERM $PPID; sleep 1 ;; esac\n' > "$tmp/bin/mv"
+chmod +x "$tmp/bin/mv"
+! run --archive "$tmp/one.tar.xz" --replace || fail "a stop between two moves was taken for success"
+rm "$tmp/bin/mv"
+[ "$(mark)" = mine ] || fail "a stop between two moves lost the engine built here"
+clean
+# A new engine that does not start, and a stop while the old one goes back.
+printf '#!/bin/sh\n/bin/mv "$@" || exit\ncase "$1" in */old/engine|*/old/metal) kill -TERM $PPID; sleep 1 ;; esac\n' > "$tmp/bin/mv"
+chmod +x "$tmp/bin/mv"
+! run --archive "$tmp/broken.tar.xz" --replace || fail "a stop on the way back was taken for success"
+rm "$tmp/bin/mv"
+[ "$(mark)" = mine ] && [ "$(cat "$root/target/metal/bridge")" = two ] || fail "a stop on the way back lost the engine built here"
+clean
 run --archive "$tmp/one.tar.xz" --replace && [ "$(mark)" = one ] || { cat "$tmp/log"; fail "--replace"; }
 [ "$(cat "$root/target/built-from-source/wine-cx/mark")" = mine ] || fail "the engine built here was not kept"
+# A stop when the new engine runs and the old one is not moved to its place yet: too late to stop, both stay.
+rm "$root/target/engine/engine.json"; echo second > "$root/target/wine-cx/mark"
+printf '#!/bin/sh\nkill -TERM $PPID\nsleep 1\nexec /bin/date "$@"\n' > "$tmp/bin/date"
+chmod +x "$tmp/bin/date"
+run --archive "$tmp/two.tar.xz" --replace || { cat "$tmp/log"; fail "a late stop ended the install"; }
+rm "$tmp/bin/date"
+[ "$(cat "$root"/target/built-from-source-*/wine-cx/mark)" = second ] && [ "$(mark)" = two ] || fail "a late stop lost the engine built here"
 
 # The download: checked against its checksum, and used again from the cache.
 mkdir "$tmp/www"; cp "$tmp/two.tar.xz" "$tmp/www/WinMac-engine-v9.8.7.tar.xz"
@@ -70,6 +100,24 @@ run && [ "$(mark)" = two ] || { cat "$tmp/log"; fail "download"; }
 echo damaged >> "$tmp/www/WinMac-engine-v9.8.7.tar.xz"; rm -rf "${HOME:?}/Library"
 ! run || fail "a damaged download was accepted"
 grep -q 'checksum' "$tmp/log" && [ "$(mark)" = two ] || { cat "$tmp/log"; fail "damaged download"; }
+# Another image than Apple's toolkit: said in words, the app shows them.
+hdiutil create -quiet -srcfolder "$tmp/www" -volname other "$tmp/other.dmg"
+! run --archive "$tmp/one.tar.xz" --dmg "$tmp/other.dmg" || fail "another image was accepted"
+grep -q "^error: other.dmg is not Apple's Game Porting Toolkit" "$tmp/log" && [ "$(mark)" = two ] || { cat "$tmp/log"; fail "no word about the wrong image"; }
+clean
+# A server that does not say how large the engine is: no percentage, but the download goes on.
+printf '#!/bin/sh\ncase "$1" in -fsSLI) exit 22 ;; esac\nexec /usr/bin/curl "$@"\n' > "$tmp/bin/curl"
+chmod +x "$tmp/bin/curl"
+cp "$tmp/two.tar.xz" "$tmp/www/WinMac-engine-v9.8.7.tar.xz"; rm -rf "${HOME:?}/Library"
+run && [ "$(mark)" = two ] || { cat "$tmp/log"; fail "a download without a known size"; }
+rm "$tmp/bin/curl"
+# A slow download: each percentage once, or the lines push the step out of the end of the log that the app reads.
+printf '#!/bin/sh\nif [ "$4" = -C ]; then head -c 200 "${8#file://}" > "$7"; sleep 4; fi\nexec /usr/bin/curl "$@"\n' > "$tmp/bin/curl"
+chmod +x "$tmp/bin/curl"
+rm -rf "${HOME:?}/Library"
+run && [ "$(mark)" = two ] || { cat "$tmp/log"; fail "a slow download"; }
+rm "$tmp/bin/curl"
+grep -q '^PROGRESS' "$tmp/log" && [ -z "$(grep '^PROGRESS' "$tmp/log" | uniq -d)" ] || { cat "$tmp/log"; fail "a percentage was printed twice"; }
 rm "$HOME"/Downloads/*.dmg
 ! run --archive "$tmp/one.tar.xz" || fail "no toolkit"
 grep -q 'Game Porting Toolkit' "$tmp/log" || fail "toolkit message"

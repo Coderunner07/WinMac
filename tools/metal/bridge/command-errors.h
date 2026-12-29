@@ -1,6 +1,7 @@
 // Metal 3 presentation, all Apple families. Observed on M4 Pro only.
 // An error completion still retires its resources. Only an explicit revocation
 // is terminal. Do not infer device loss from a timeout or a discarded buffer.
+#pragma once
 #include <stdatomic.h>
 
 static int access_revoked(NSError *error)

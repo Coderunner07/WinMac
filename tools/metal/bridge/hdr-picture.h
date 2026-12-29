@@ -39,7 +39,62 @@ static NSString *const HDR_PICTURE_MATHS = @
     "    float split;\n"
     "    float hud;\n"
     "    float shadows;\n"
+    "    float cap_pq;\n"
+    "    float tone_whole, tone_top, tone_knee;\n"
+    "    float black_pq;\n"
     "};\n"
+    "#if defined(HDR_PICTURE_LUT) && HDR_PICTURE_LUT\n"
+    // 513-knot u^(1/4) EOTF/OETF tables avoid 12..18 per-pixel pow() calls while preserving monotonicity and <0.2 LSB
+    // accuracy across [0, 1]. Analytic fallbacks cover the first EOTF bin (0, 1/512) (for bilinear near-black + shadow
+    // lift) and out-of-range intermediates > 1.0 (e.g. high gain before tone mapping).
+    "static float hdr_uncode_exact(float e) {\n"
+    "    float p = pow(max(e, 0.0f), 1.0f / 78.84375f);\n"
+    "    float num = max(p - 0.8359375f, 0.0f);\n"
+    "    return num > 0.0f ? pow(num / max(18.8515625f - 18.6875f * p, 1e-7f), 1.0f / 0.1593017578125f) : 0.0f;\n"
+    "}\n"
+    "static float3 hdr_light(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    float3 pos = c * 512.0f;\n"
+    "    uint3 i0 = min(uint3(pos), uint3(511u));\n"
+    "    float3 f = pos - float3(i0);\n"
+    "    float3 v0 = float3(hdr_eotf_q4[i0.r], hdr_eotf_q4[i0.g], hdr_eotf_q4[i0.b]);\n"
+    "    float3 v1 = float3(hdr_eotf_q4[i0.r + 1u], hdr_eotf_q4[i0.g + 1u], hdr_eotf_q4[i0.b + 1u]);\n"
+    "    float3 u = fma(f, v1 - v0, v0);\n"
+    "    float3 u2 = u * u;\n"
+    "    float3 y = u2 * u2;\n"
+    "    if (any(c > 0.0f && c < (1.0f / 512.0f))) {\n"
+    "        if (c.r > 0.0f && c.r < (1.0f / 512.0f)) y.r = hdr_uncode_exact(c.r);\n"
+    "        if (c.g > 0.0f && c.g < (1.0f / 512.0f)) y.g = hdr_uncode_exact(c.g);\n"
+    "        if (c.b > 0.0f && c.b < (1.0f / 512.0f)) y.b = hdr_uncode_exact(c.b);\n"
+    "    }\n"
+    "    return y;\n"
+    "}\n"
+    "static float hdr_code(float y) {\n"
+    "    if (y > 1.0f) {\n"
+    "        float p = pow(y, 0.1593017578125f);\n"
+    "        return pow((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);\n"
+    "    }\n"
+    "    float pos = sqrt(sqrt(max(y, 0.0f))) * 512.0f;\n"
+    "    uint i0 = min(uint(pos), 511u);\n"
+    "    return fma(pos - float(i0), hdr_oetf_q4[i0 + 1u] - hdr_oetf_q4[i0], hdr_oetf_q4[i0]);\n"
+    "}\n"
+    "static float hdr_uncode(float e) {\n"
+    "    if (e > 1.0f || (e > 0.0f && e < (1.0f / 512.0f))) return hdr_uncode_exact(e);\n"
+    "    float pos = max(e, 0.0f) * 512.0f;\n"
+    "    uint i0 = min(uint(pos), 511u);\n"
+    "    float u = fma(pos - float(i0), hdr_eotf_q4[i0 + 1u] - hdr_eotf_q4[i0], hdr_eotf_q4[i0]);\n"
+    "    float u2 = u * u;\n"
+    "    return u2 * u2;\n"
+    "}\n"
+    "static float3 hdr_pq_out(float3 y) {\n"
+    "    float3 pos = sqrt(sqrt(saturate(y * LAYER_SCALE))) * 512.0f;\n"
+    "    uint3 i0 = min(uint3(pos), uint3(511u));\n"
+    "    float3 f = pos - float3(i0);\n"
+    "    float3 v0 = float3(hdr_oetf_q4[i0.r], hdr_oetf_q4[i0.g], hdr_oetf_q4[i0.b]);\n"
+    "    float3 v1 = float3(hdr_oetf_q4[i0.r + 1u], hdr_oetf_q4[i0.g + 1u], hdr_oetf_q4[i0.b + 1u]);\n"
+    "    return fma(f, v1 - v0, v0);\n"
+    "}\n"
+    "#else\n"
     "static float3 hdr_light(float3 c) {\n"
     "    float3 p = pow(saturate(c), 1.0 / 78.84375);\n"
     "    return hdr_pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);\n"
@@ -52,15 +107,19 @@ static NSString *const HDR_PICTURE_MATHS = @
     "    float p = pow(e, 1.0 / 78.84375);\n"
     "    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);\n"
     "}\n"
+    "static float3 hdr_pq_out(float3 y) { return hdr_pq(y); }\n"
+    "#endif\n"
     // The roll-off of ITU-R BT.2390: as it is up to a knee, then a curve that brings `from` to `to`.
-    "static float hdr_roll(float y, float from, float to) {\n"
-    "    if (from <= to) return y;\n"
-    "    float whole = hdr_code(from), top = hdr_code(to) / whole, knee = 1.5 * top - 0.5;\n"
+    "static float hdr_roll(float y, constant HdrPicture &h) {\n"
+    "    if (h.tone <= h.peak) return y;\n"
+    "    float whole = h.tone_whole > 0.0 ? h.tone_whole : hdr_code(h.tone);\n"
+    "    float top = h.tone_whole > 0.0 ? h.tone_top : hdr_code(h.peak) / whole;\n"
+    "    float knee = h.tone_whole > 0.0 ? h.tone_knee : 1.5 * top - 0.5;\n"
     "    float e = min(hdr_code(y) / whole, 1.0);\n"
     "    if (e <= knee) return y;\n"
     "    float t = (e - knee) / (1.0 - knee), t2 = t * t, t3 = t2 * t;\n"
     "    e = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (3.0 * t2 - 2.0 * t3) * top;\n"
-    "    return min(hdr_uncode(e * whole), to);\n"
+    "    return min(hdr_uncode(e * whole), h.peak);\n"
     "}\n"
     "static float3 hdr_fit(float3 y, constant HdrPicture &h) {\n"
     "    y *= h.gain;\n"
@@ -75,12 +134,13 @@ static NSString *const HDR_PICTURE_MATHS = @
     "    if (h.shadows > 0.0) y *= 1.0 + h.shadows * exp(-50.0 * 10000.0 / 203.0 * dot(y, float3(0.2627, 0.6780, 0.0593)));\n"
     // Black goes to the darkest the screen shows and what is just over it stays apart (BT.2390's black level lift).
     "    if (h.black > 0.0) {\n"
-    "        float m = max(y.r, max(y.g, y.b)), e = hdr_code(m), room = 1.0 - e;\n"
-    "        float lit = hdr_uncode(e + hdr_code(h.black) * room * room * room * room);\n"
+    "        float m = max(y.r, max(y.g, y.b)), e = hdr_code(m), room = 1.0 - e, r2 = room * room;\n"
+    "        float bpq = h.black_pq > 0.0 ? h.black_pq : hdr_code(h.black);\n"
+    "        float lit = hdr_uncode(e + bpq * r2 * r2);\n"
     "        y = y * (max(lit - h.black, 0.0) / max(m, 1e-9)) + h.black;\n"
     "    }\n"
     "    float m = max(y.r, max(y.g, y.b)), to = m;\n"
-    "    if (h.tone > 0.0) to = hdr_roll(to, h.tone, h.peak);\n"
+    "    if (h.tone > 0.0) to = hdr_roll(to, h);\n"
     "    if (h.cap > 0.0) to = min(to, h.cap);\n"
     "    return to < m ? y * (to / m) : y;\n"
     "}\n";
@@ -90,10 +150,20 @@ static NSString *const HDR_PICTURE_SOURCE = @
     "static float4 hdr_shown(float3 c, float x, constant HdrPicture &h) {\n"
     "    if (h.split > 0.0) {\n"
     "        float from = (x - 0.5) / fwidth(x);\n"
-    "        if (abs(from) < 1.0) return float4(hdr_pq(float3(0.02)), 1);\n"
+    "        if (abs(from) < 1.0) return float4(hdr_pq_out(float3(0.02)), 1);\n"
     "        if (from < 0.0) return float4(out_colour(c), 1);\n"
     "    }\n"
-    "    return float4(hdr_pq(hdr_fit(hdr_light(c), h)), 1);\n"
+    // Pixels untouched by hdr_fit (under cap and tone knee, and above the shadow-lift range when no global
+    // gain/saturation/black lift is active) take out_colour()'s single 257-knot LUT directly.
+    "    if (h.gain == 1.0 && h.saturation == 1.0 && h.black == 0.0) {\n"
+    "        float hi = max(c.r, max(c.g, c.b));\n"
+    "        float lo = min(c.r, min(c.g, c.b));\n"
+    "        bool under_cap = h.cap <= 0.0 || (h.cap_pq > 0.0 && hi <= h.cap_pq - 1e-5);\n"
+    "        bool under_tone = h.tone <= h.peak || h.tone <= 0.0 || (h.tone_whole > 0.0 && hi <= h.tone_knee * h.tone_whole - 1e-5);\n"
+    "        bool above_shadows = h.shadows <= 0.0 || lo >= 0.48;\n"
+    "        if (under_cap && under_tone && above_shadows) return float4(out_colour(c), 1);\n"
+    "    }\n"
+    "    return float4(hdr_pq_out(hdr_fit(hdr_light(c), h)), 1);\n"
     "}\n"
     "fragment float4 hdr_present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]],\n"
     "                                     constant HdrPicture &h [[buffer(3)]]) {\n"
@@ -110,13 +180,42 @@ static NSString *const HDR_PICTURE_SOURCE = @
     "                                     constant HdrPicture &h [[buffer(3)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    float4 c = plane.read(min(uint2(v.uv * float2(size)), size - 1));\n"
+    "    if (c.a <= 0.0f) discard_fragment();\n"
     "    float3 l = hdr_pow(saturate(c.rgb), 2.2);\n"
     "    float3 w = float3(dot(l, float3(0.6274039, 0.3292830, 0.0433131)),\n"
     "                      dot(l, float3(0.0690973, 0.9195404, 0.0113623)),\n"
     "                      dot(l, float3(0.0163914, 0.0880133, 0.8955953)));\n"
-    "    return float4(hdr_pq(w * h.hud), c.a);\n"
+    "    return float4(hdr_pq_out(w * h.hud), c.a);\n"
     "}\n"
     ;
+
+// 513-knot u^(1/4) PQ EOTF/OETF tables computed in double precision for hdr-picture.h's Metal shaders.
+static NSString *hdr_picture_lut_source(void)
+{
+    static const double m1 = 0.1593017578125, m2 = 78.84375;
+    static const double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    NSMutableString *s = [NSMutableString stringWithCapacity:16384];
+    [s appendString:@"#define HDR_PICTURE_LUT 1\nconstant float hdr_eotf_q4[513] = {\n"];
+    for (int i = 0; i <= 512; i++) {
+        double c = (double)i / 512.0, out = 0.0;
+        if (c > 0.0) {
+            double p = pow(c, 1.0 / m2);
+            double num = p - c1;
+            if (num > 0.0) out = pow(pow(num / (c2 - c3 * p), 1.0 / m1), 0.25);
+        }
+        [s appendFormat:@"%.8ef%s", (float)out, i < 512 ? ((i % 8 == 7) ? ",\n" : ",") : "\n};\n"];
+    }
+    [s appendString:@"constant float hdr_oetf_q4[513] = {\n"];
+    for (int i = 0; i <= 512; i++) {
+        double u = (double)i / 512.0, u2 = u * u, y = u2 * u2, out = 0.0;
+        if (y > 0.0) {
+            double q = pow(y, m1);
+            out = pow((c1 + c2 * q) / (1.0 + c3 * q), m2);
+        }
+        [s appendFormat:@"%.8ef%s", (float)out, i < 512 ? ((i % 8 == 7) ? ",\n" : ",") : "\n};\n"];
+    }
+    return s;
+}
 
 // The pipelines of HDR_PICTURE_SOURCE, made at their first use: nearest, linear.
 // Then the HUD plane's, blended over the picture as layer-hud.h's overlay_pipeline.
@@ -126,8 +225,10 @@ static BOOL hdr_picture_ready(void)
     static int made; // 1 made, -1 failed
     if (made) return made > 0;
     NSError *e = nil;
-    id<MTLLibrary> library = hdr_library([[PRESENT_SOURCE stringByAppendingString:HDR_PICTURE_MATHS]
-                                          stringByAppendingString:HDR_PICTURE_SOURCE], 0, &e);
+    NSString *src = [[[PRESENT_SOURCE stringByAppendingString:hdr_picture_lut_source()]
+                      stringByAppendingString:HDR_PICTURE_MATHS]
+                     stringByAppendingString:HDR_PICTURE_SOURCE];
+    id<MTLLibrary> library = hdr_library(src, 0, &e);
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [library newFunctionWithName:@"present_vertex"];
     d.colorAttachments[0].pixelFormat = hdr_present_format();
@@ -183,6 +284,7 @@ static BOOL hdr_picture_asked(int pq, struct hdr_picture *h, __strong id<MTLRend
     struct hdr_picture now = *h;
     now.cap = now.cap > 0;
     now.peak = 0;
+    now.cap_pq = now.tone_whole = now.tone_top = now.tone_knee = 0;
     if (lines < 40 && (!lines || memcmp(&said, &now, sizeof(now)) || fabsf(headroom - said_headroom) > 0.1f * said_headroom)) {
         lines++;
         said = now;

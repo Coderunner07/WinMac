@@ -167,7 +167,7 @@ private struct Prerequisites: Sendable {
                     rosetta: succeeds("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]),
                     brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
                         fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, metal: succeeds("/usr/bin/xcrun", ["-f", "metal"]), freeGB: bytes.map { $0 >> 30 },
+                    }, metal: succeeds("/usr/bin/xcrun", ["metal", "--version"]), freeGB: bytes.map { $0 >> 30 },
                     mscArm64: mscArm64, mscInstaller: mscInstaller, autoLoader: autoLoader,
                     signingMatch: signingMatch, udid: udid, autoGptk: autoGptk)
     }
@@ -231,7 +231,8 @@ struct SetupGuide: View {
 
     /// The optional Native ARM64 Wine runtime: runs Wine 12 + ARM64EC without Rosetta 2 on macOS 27+.
     @ViewBuilder var arm64: some View {
-        let installed = s.arm64Installed
+        let installed = Settings.arm64RuntimeInstalled(root: root)
+        let repairBridge = installed && !s.arm64Installed
         let crossArch = s.arm64CrossArch
         let outdated = installed && s.arm64Outdated
         let supported = Settings.arm64Supported
@@ -244,7 +245,7 @@ struct SetupGuide: View {
                 Text("Optional · macOS 27+").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
-                    Button(outdated ? "Update" : "Reinstall") { confirmARM64 = true }.disabled(s.running)
+                    Button(repairBridge ? "Repair bridge" : (outdated ? "Update" : "Reinstall")) { confirmARM64 = true }.disabled(s.running)
                 } else if arm64Skipped && supported {
                     Button("Install") { arm64Skipped = false }.disabled(s.running)
                 }
@@ -254,6 +255,8 @@ struct SetupGuide: View {
                     .foregroundStyle(.secondary)
             } else if s.settingUp {
                 Button("View progress") { showSession() }.buttonStyle(.link)
+            } else if repairBridge {
+                row("Native ARM64 Wine is installed. Repair the Metal bridge before playing.", false)
             } else if installed {
                 if outdated {
                     row("Out of date: its sound can start to stutter while you play. Update takes a few minutes, up to 20.", false)

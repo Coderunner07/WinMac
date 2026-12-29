@@ -298,7 +298,7 @@ struct LauncherTests {
         let profile = try LaunchProfile(path: scoped.path)
         precondition(profile.isolated && stock.key != profile.key)
         // The Controls dialog must leave layout selection and Wine routing alone.
-        for layout in [nil, "pc", "xbox", "legacy"] as [String?] {
+        for layout in [nil, "pc", "playstation", "xbox", "legacy"] as [String?] {
             var controls = base
             controls.values["WINMAC_KEYMAP"] = layout
             controls.values["WINMAC_PAD_RUMBLE"] = "1"
@@ -405,6 +405,13 @@ struct LauncherTests {
         settings.extra[aspect] = "1"
         settings.migrateAspectRatio()
         precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
+        // A WINMAC_APP added by hand before it was an option becomes the option, so that Off in its menu turns it off.
+        var byHand = Settings()
+        byHand.extra = ["WINMAC_APP": "1"]
+        var app = try LaunchProfile().restore(try JSONEncoder().encode(byHand))
+        precondition(app.extra["WINMAC_APP"] == nil && app.environment["WINMAC_APP"] == "1")
+        app.values["WINMAC_APP"] = "0"
+        precondition(app.environment["WINMAC_APP"] == "0")
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")
@@ -481,6 +488,15 @@ struct LauncherTests {
         controls.values["WINMAC_KEYMAP"] = "pc"
         precondition(controls.environment["WINMAC_PROMPTS"] == "playstation")
         precondition(controls.environment["WINMAC_ONE_PAD"] == "1")
+        // PlayStation layout: PC keys for the runtime, prompts fixed to PlayStation over any saved choice.
+        controls.values["WINMAC_PROMPTS"] = "keyboard"
+        controls.values["WINMAC_KEYMAP"] = "playstation"
+        let ps = controls.process(root: repo).environment!
+        precondition(ps["WINMAC_KEYMAP"] == "pc" && ps["WINMAC_PROMPTS"] == "playstation")
+        precondition(ps["WINMAC_ONE_PAD"] == "1")
+        precondition(!controls.active.contains { $0.id == "WINMAC_PROMPTS" })
+        precondition(controls.padDisabledReason("WINMAC_PROMPTS", parent: [:])?.contains("PlayStation layout") == true)
+        precondition(controls.padDefault(PadOptions.byKey["WINMAC_PROMPTS"]!, parent: [:]) == "Default · PlayStation")
         let setup = repo.appendingPathComponent("setup.sh")
         try """
         [[ -f ./tools/macos/winmac.sh ]] || exit 1
@@ -809,6 +825,7 @@ struct LauncherTests {
         precondition(Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: ambientHeader.path)
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.arm64RuntimeInstalled(root: repo, cache: arm64Cache, msc: fakeMsc))
         try fm.removeItem(at: ambientHeader)
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)

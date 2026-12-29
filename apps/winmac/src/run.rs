@@ -96,6 +96,18 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+fn launch_config(exe: &Path) -> Result<winmac_core::Config> {
+    let cfg = winmac_core::Config::load()?;
+    // The executable's parent supplies G: even when the configuration is stale.
+    if let Err(error) = crate::check_game_dir(&cfg) {
+        eprintln!(
+            "warning: {error}. Using the directory of the explicit executable {}",
+            exe.display()
+        );
+    }
+    Ok(cfg)
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -130,7 +142,7 @@ pub fn run(
             winmac_hle::modules::xmem::low_guards::install();
         }
     }
-    let cfg = winmac_core::Config::load()?;
+    let cfg = launch_config(exe)?;
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
@@ -423,6 +435,10 @@ pub fn run(
             Err(why) => println!("stream budget  not applied: {why}"),
         }
     }
+    // macOS port: how many lamps get a new shadow map in a frame (`WINMAC_LAMP_SHADOWS`); nothing without the switch.
+    // SAFETY: the image is mapped, whole, at its base.
+    #[cfg(windows)]
+    unsafe { winmac_gpu::lamps::find(image.base() as usize) };
     // macOS port: the longest step the title's clamped timers take in a
     // frame, made longer (winmac_loader::time_step); off unless asked for.
     if let Ok(asked) = std::env::var(winmac_loader::time_step::SWITCH) {
@@ -773,7 +789,10 @@ pub fn run(
         let mode = prompt_mode.unwrap_or_default();
         let renderer: Option<(Vec<Style>, hook::Pick)> = if prompts && mode == "auto" {
             input::prompts::enable();
-            Some((vec![Style::PlayStation, Style::KeyCaps, Style::MenuKeys], Box::new(input::prompts::current)))
+            Some((
+                vec![Style::PlayStation, Style::Nintendo, Style::KeyCaps, Style::MenuKeys],
+                Box::new(input::prompts::current),
+            ))
         } else {
             let style = match mode.as_str() {
                 "xbox" => None,
@@ -840,6 +859,14 @@ pub fn run(
     // Four rewrites of hot title code (`WINMAC_HOT_CODE`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { winmac_loader::hot_code::install(image.base(), image.info().size_of_image as usize) };
+    // Hot functions of the title replaced by quicker ones that do the same (`WINMAC_PATH_TABLE=1`,
+    // `WINMAC_MIXER_FILTER=1`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        let size = image.info().size_of_image as usize;
+        crate::path_table::install(image.base(), size);
+        crate::mixer_filter::install(image.base(), size);
+    }
     // The title's search for hidden objects with less work (`WINMAC_HIDDEN_CHECK=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     #[cfg(target_arch = "x86_64")]
@@ -930,6 +957,9 @@ pub fn run(
     // `WINMAC_CULL_AREA_FIX=1`: the far corners of the title's full-detail area in double precision.
     // SAFETY: mapped title image, no title thread runs yet.
     unsafe { crate::cull_area::install(image.base(), image.info().size_of_image as usize) };
+    // `WINMAC_FAR_SHADOW_CULL=<n>`: fewer small things in the sun's two farthest shadow maps.
+    // SAFETY: mapped title image, no title thread runs yet.
+    unsafe { crate::far_shadows::install(image.base(), image.info().size_of_image as usize) };
     crate::hooks::install_instance_list_guard(
         image.base(),
         image.info().size_of_image as usize,
@@ -1435,7 +1465,8 @@ mod cpu_check_tests {
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+pub fn run(exe: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<u32> {
+    launch_config(exe)?;
     anyhow::bail!("running titles requires Windows")
 }
 

@@ -149,6 +149,8 @@ pub mod pause;
 // mac: `WINMAC_HAIR_ROWS=1`, off by default.
 #[cfg(windows)]
 mod hair_rows;
+// mac: the lamps with new shadows follow the GPU's time (`WINMAC_LAMP_SHADOWS`); plain std, so its tests run everywhere.
+pub mod lamps;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -186,6 +188,10 @@ mod metal {
     pub(crate) mod format;
     pub(crate) mod mipcard;
 }
+// Opt-in sampler LOD bias (`WINMAC_MIP_BIAS`) and secondary console LOD bias;
+// plain std core so its unit tests run everywhere.
+#[cfg(any(windows, test))]
+mod mip_bias;
 // Streamed mip levels on the card only, under handles (`WINMAC_MIPS_ON_CARD`).
 pub mod mips;
 // mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.

@@ -235,6 +235,10 @@ to limit extra sky light in rooms. Looking at a nearby wall can reduce the
 effect outdoors. Large windows can admit too much light. Unset it to restore
 the usual lighting.
 
+### Uneven motion with MetalFX frame generation at low frame rates
+
+**Applies to Apple family 7, measured on M1 Max only.** On the built-in 120 Hz screen at about 16 rendered FPS, try `WINMAC_METALFX_FG_SPACING=1` (#197). In a stationary scene the generated image appeared closer to halfway between the rendered images. Rendered FPS stayed near 16. The longer hold can increase input latency and make interpolation artifacts easier to see. Set it back to `0` if that happens. See [frame pacing diagnostics](docs/tuning.md#metal-frame-pacing-diagnostics) to check both display gaps.
+
 ### Stretched startup videos on 16:10 and ultrawide screens
 
 **Applies to** native Metal with a non-16:9 output (#491). Reported on M5 (Apple family 10). Tested on M1 Max (Apple family 7) only.
@@ -243,7 +247,7 @@ Set `WINMAC_VIDEO_ASPECT=1` to centre the startup videos in their original 16:9 
 
 ### HUD flicker with HDR10 and frame generation
 
-**Applies to: Apple family 10 (M5), measured on M5 Pro only.** On the Metal 4 presenter the last HDR10 draw can already contain the HUD. When it moves with the background in generated frames, the HUD flickers. Fixed by default since 26 Dec 2026 (`WINMAC_METALFX_FG_SCENE`, on with HDR). It separates the scene before the HUD blend and checks fast road edges, shadows and windshield reflections against both rendered pictures. It needs extra GPU work and a coverage texture. `WINMAC_METALFX_FG_SCENE=0` goes back. See [tuning](docs/tuning.md#hdr10-with-a-separate-hud).
+**Applies to: Apple families 9 and 10 (M3, M4, M5), measured on M5 Pro and M3 Max only.** On the Metal 4 presenter the last HDR10 draw can already contain the HUD. When it moves with the background in generated frames, the HUD flickers. Fixed by default since 26 Dec 2026 (`WINMAC_METALFX_FG_SCENE`, on with HDR). It separates the scene before the HUD blend and checks fast road edges, shadows and windshield reflections against both rendered pictures. It needs extra GPU work and a coverage texture. `WINMAC_METALFX_FG_SCENE=0` goes back. See [tuning](docs/tuning.md#hdr10-with-a-separate-hud).
 
 ### Shadows that jump, square edges and HUD movement with frame generation
 
@@ -270,9 +274,9 @@ A soft white light came down from under the top bar, mostly on the right, and co
 
 ### Black squares at lamps by night, and small lamps that give no light
 
-**Applies to:** every Apple family, as none has conservative rasterization. Played on Apple family 10 (M5 Pro) only.
+**Applies to:** every Apple family, as none has conservative rasterization. Played on an M5 Pro (family 10) and an M3 Max (family 9) only.
 
-Lamps lose their light in whole squares of the picture, which come and go as you move past, mostly at the foot of buildings; small and distant lamps may stay dark. Set `WINMAC_CONSERVATIVE_GRID=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default and cost about 1 fps on one drive by day (35.1 to 34.0, one start each).
+Lamps lose their light in whole squares of the picture, which come and go as you move past, mostly at the foot of buildings; small and distant lamps may stay dark. Set `WINMAC_CONSERVATIVE_GRID=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is on by default on Apple family 9 (M3, M4) and off on the others, and cost about 1 fps on one drive by day on the M5 Pro (35.1 to 34.0, one start each).
 
 ### Teeth on steep edges in the sun, and dots in soft shadows
 
@@ -304,6 +308,12 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
 
+### Capturing consecutive freezes (#535)
+
+With `WINMAC_METAL_HITCH_MS` enabled on any Apple family, a second freeze can now produce
+stack dumps even when the first freeze lowered the measured frame rate below 12 fps.
+The observer captures at most two freezes per run, at five and ten seconds each.
+
 ### A MacBook screen with no black bars, and Series X defaults (v0.1.14)
 
 **Applies to:** every Apple family. Played on family 10 (M5 Pro) only; not checked on families 7, 8 and 9.
@@ -317,7 +327,7 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 
 **Applies to:** every Apple family. Played on family 10 (M5 Pro) only; not checked on families 7, 8 and 9.
 
-- **Overhead wires.** Power lines were thin and broken (dotted against the sky) with MetalFX and FSR 4 alike: the title draws them with conservative rasterization, which Apple GPUs do not have. They are now drawn again at full output resolution right after the upscale, as solid, smooth lines. `WINMAC_WIRE_OVERLAY=0` turns it off.
+- **Overhead wires.** Power lines were thin and broken (dotted against the sky) with MetalFX and FSR 4 alike: the title draws them with conservative rasterization, which Apple GPUs do not have. They are now drawn again at full output resolution right after the upscale, as solid, smooth lines that no longer flash or break up in motion (played on Apple family 9, M3 Max, and family 10, M5 Pro; if it costs too much GPU time on an older chip, `WINMAC_WIRE_OVERLAY_SMOOTH=0` draws them with fewer strokes). `WINMAC_WIRE_OVERLAY=0` turns it off.
 - **Render targets after cutscenes and new areas** are released once the title gives them up, so memory no longer climbs from scene to scene. `WINMAC_METAL_TARGET_EVICT_ANY=0` turns it off.
 - Fixes to Metal 4 residency, buffer overflows and releases, the texture census in the memory log, and opt-in memory switches (`WINMAC_DEPTH_TWIN_POOL`, `WINMAC_METAL_EVICT_IDLE_WRAPS`, `WINMAC_METAL_ASYNC_REAP`, see [docs/tuning.md](docs/tuning.md)).
 - The bridges' interface changed (ABI 38): updating rebuilds them, as usual.
@@ -391,11 +401,11 @@ For testing at 1920×1080 with balanced scaling, `WINMAC_FRAME_BUDGET=adaptive` 
 
 ### Thrown out of the water at Kelly River (#468)
 
-**Applies to:** reported on Apple family 10 (M5 Pro). Copy-back tested on M4 Max (family 9) only; not verified in the game.
+**Applies to:** every chip. Seen on Apple family 10 (M5 Pro) and family 7 (M1 Max); on both the fix below was checked in the game.
 
-If the log says `Swizzle(27)` cannot be tiled for `256x256 f41 (R32_FLOAT)`, try `WINMAC_WATER_XOR=1` in front of the launcher. It copies another 256 KiB per matching texture back from the GPU for the CPU to read. The frame-rate cost is not measured. Leave it unset for the old behaviour.
+Rivers and pools pushed everything in them one way, because the game read five water textures that never reached its memory. They are copied back now, by default. `WINMAC_WATER_XOR=0` goes back to the old behaviour, to compare the frame rate or if water looks wrong.
 
-This tests water physics, not speckles or black squares. It applies to both Metal and D3D12. If you override `WINMAC_TEXTURE_BACK`, keep `256x256f41` in the list.
+This is about water physics, not speckles or black squares. It applies to both Metal and D3D12. If you override `WINMAC_TEXTURE_BACK`, name the river and pool kinds too (`256x256f41,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57`).
 
 ### Black squares on water, or nearby foliage popping in and out
 

@@ -51,6 +51,7 @@
 
 use std::collections::HashMap;
 
+mod bits;
 #[cfg(test)]
 pub(crate) mod check;
 #[cfg(test)]
@@ -63,6 +64,7 @@ mod lanes_tests;
 #[cfg(test)]
 mod meet_tests;
 mod need;
+mod own_lights;
 mod same;
 
 use super::{
@@ -91,11 +93,33 @@ pub const MEET: u32 = 128;
 /// Work whose result only some lanes need, behind their own branch ([`lanes`]). Not one of a mask's: a few programs get it
 /// by name (`WINMAC_LANE_BRANCHES=1`).
 pub const LANES: u32 = 8192;
+/// A loop over the bits of a wave's masks together becomes one over each lane's own ([`own_lights`]). Only where asked
+/// for (`WINMAC_OWN_LIGHTS=1`).
+pub const OWN_LIGHTS: u32 = 1 << 24;
+/// With [`OWN_LIGHTS`]: also the loops that do not test the lane's own bit (`WINMAC_OWN_LIGHTS=2`).
+pub const OWN_LIGHTS_ALL: u32 = 1 << 25;
+/// Integers whose bits nothing reads, and checks the ranges of values settle ([`bits`]). Only where asked for
+/// (`WINMAC_SHADER_BITS=1`).
+pub const BITS: u32 = 1 << 26;
+/// Not a pass: a cube lookup whose face, s and t the program works out of one direction is given that direction
+/// (`Lower::cube_source`, `WINMAC_CUBE_DIRECT=1`). Here because the translation's key has these bits.
+pub const CUBE_DIRECT: u32 = 1 << 27;
+/// Not a pass: a typed buffer is read and written through its float view alone, whatever its format's kind
+/// (`Lower::typed_kind`, `WINMAC_TYPED_ONE=1`).
+pub const TYPED_ONE: u32 = 1 << 21;
+/// Not a pass: a raw or structured shader view at a computed heap index is read without looking the slot up in the
+/// view-stride table (`Lower::buffer_guard`, `WINMAC_SLOT_NULLS=1`).
+pub const SLOT_NULLS: u32 = 1 << 22;
+/// The bits that are not passes.
+pub const LOWERING: u32 = CUBE_DIRECT | TYPED_ONE | SLOT_NULLS;
+/// Passes with a switch of their own, not part of [`ALL`].
+pub const ASKED: u32 = OWN_LIGHTS | OWN_LIGHTS_ALL | BITS;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | LANES;
-/// The passes a program gets when none are named: every pass but [`LANES`], which no Mac has measured, and [`TABLES`],
-/// which measured no gain (Apple family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
-pub const ALL: u32 = MODULE & !(TABLES | LANES);
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | LANES | ASKED;
+/// The passes a program gets when none are named: every pass but [`ASKED`], [`LANES`], which no Mac has measured, and
+/// [`TABLES`], which measured no gain (Apple family 10, one pair) and so stays one to ask for
+/// (`WINMAC_SHADER_CLEAN_PASSES=63`).
+pub const ALL: u32 = MODULE & !(TABLES | LANES | ASKED);
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -241,6 +265,30 @@ impl Module {
         if passes & MEET != 0 {
             self.meet();
         }
+        self.clean(passes);
+        if passes & OWN_LIGHTS != 0 && self.own_lights(passes & OWN_LIGHTS_ALL != 0) != 0 {
+            self.clean(passes);
+        }
+        if passes & BITS != 0 {
+            // A check settled takes code away, and with it readers of bits.
+            for _ in 0..3 {
+                let settled = self.settle_ranges();
+                if settled {
+                    self.clean(passes);
+                }
+                let dropped = self.drop_unread_bits();
+                if dropped {
+                    self.clean(passes);
+                }
+                if !settled && !dropped {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The passes that leave the branches as they are.
+    fn clean(&mut self, passes: u32) {
         // Without the old values, more of what is left is the same, and
         // conditions merged settle more of the guards.
         for _ in 0..3 {

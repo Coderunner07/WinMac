@@ -198,7 +198,10 @@ fn spill_to(dir: &std::path::Path, before: Option<&HashMap<[u8; 32], u64>>, shad
     let path = spill_path(dir, full);
     let there = match before.and_then(|b| b.get(full)) {
         Some(&size) => size == shader.size as u64,
-        None => std::fs::File::open(&path).is_ok(),
+        // A run cut short may have left a short file; seeking to its end costs less than asking for its metadata.
+        None => std::fs::File::open(&path)
+            .and_then(|mut file| std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0)))
+            .is_ok_and(|len| len == shader.size as u64),
     };
     if !there {
         let Some(shard) = path.parent() else { return };
@@ -268,6 +271,43 @@ pub(crate) struct Translated {
     /// (`buffer_*_format_*`, `tbuffer_*`): the native copy would need the
     /// typed view's texture, which the mirror does not give.
     pub(crate) format: bool,
+    /// The translated program's bytes when they may wait on disk ([`lean`]); `host.dxil` is empty then. `None`: they
+    /// are in `host.dxil`.
+    pub(crate) program: Option<lean::Program>,
+}
+
+/// A translated program's bytes, wherever they were.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) enum Dxil<'a> {
+    Held(&'a Vec<u8>),
+    Read(Arc<Vec<u8>>),
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl std::ops::Deref for Dxil<'_> {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        match self {
+            Dxil::Held(bytes) => bytes,
+            Dxil::Read(bytes) => bytes,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Translated {
+    /// The program's bytes. The Metal path takes them from here, never from `host.dxil`.
+    pub(crate) fn dxil(&self) -> Dxil<'_> {
+        self.program.as_ref().map_or(Dxil::Held(&self.host.dxil), |p| Dxil::Read(p.bytes()))
+    }
+
+    /// With `WINMAC_LEAN_SHADERS`: the bytes move to where they can be let go of. `entry` is the cache entry they came from.
+    fn lean(mut self, entry: Option<std::path::PathBuf>) -> Self {
+        if lean::on() && entry.is_some() {
+            self.program = Some(lean::Program::new(std::mem::take(&mut self.host.dxil), entry));
+        }
+        self
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -278,6 +318,7 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let (started, cpu) = (std::time::Instant::now(), thread_cpu());
+                let entry;
                 let (done, cached) = {
                     let mut container = self.container.lock().unwrap_or_else(|e| e.into_inner());
                     if container.is_empty()
@@ -288,7 +329,9 @@ impl Shader {
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
                     let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
+                    let _ = winmac_pipeline::take_last_entry();
                     let done = translate(self.stage, &container, options);
+                    entry = winmac_pipeline::take_last_entry();
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -360,9 +403,16 @@ impl Shader {
                         crate::shader_replace::untranslated(&self.hash, self.stage);
                     }
                 }
-                done.ok()
+                done.ok().map(|t| t.lean(entry))
             })
             .as_ref()
+    }
+
+    /// Lets go of the translated program's bytes until someone wants them again ([`lean`]; nothing without the switch).
+    pub(crate) fn release_program(&self) {
+        if let Some(Some(Translated { program: Some(program), .. })) = self.translated.get() {
+            program.release();
+        }
     }
 }
 
@@ -590,7 +640,7 @@ fn with_resources(
         );
     }
     let used = program.map(|p| p.used).unwrap_or_default();
-    Ok(Translated { host, used, format })
+    Ok(Translated { host, used, format, program: None })
 }
 
 /// mac (`WINMAC_SHADER_REPLACE`): the shader `s` with its
@@ -612,7 +662,7 @@ pub(crate) fn replaced(s: &Arc<Shader>) -> Option<Arc<Shader>> {
         .entry(key)
         .or_insert_with(|| {
             let (host, _) = crate::shader_replace::apply(&s.hash, s.stage, &translated.host)?;
-            Some(s.with_translation(Translated { host, used: translated.used.clone(), format: translated.format }))
+            Some(s.with_translation(Translated { host, used: translated.used.clone(), format: translated.format, program: None }))
         })
         .clone()
 }
@@ -785,12 +835,14 @@ pub(crate) fn translate_linked(
                 host: ms_host,
                 used: ms_used,
                 format: ms_format,
+                program: None,
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
                     format: p.translated()?.format,
+                    program: None,
                 })),
                 _ => None,
             };
@@ -1561,6 +1613,8 @@ static FUNCTIONS: Table<24> = {
 #[cfg(windows)]
 mod builder;
 #[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod lean;
+#[cfg(any(windows, target_os = "macos"))]
 mod depth16_bias;
 #[cfg(target_os = "macos")]
 pub(crate) mod d3d12_types;
@@ -1894,6 +1948,24 @@ mod tests {
             None
         });
         assert_eq!(*seen.borrow(), [("vertex", 0x1000, 7)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spilling_replaces_a_container_of_the_wrong_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"synthetic container";
+        let full = *blake3::hash(bytes).as_bytes();
+        let path = spill_path(dir.path(), &full);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for size in [0, bytes.len() - 1, bytes.len() + 1] {
+            std::fs::write(&path, vec![0; size]).unwrap();
+            let shader = Shader::new("pixel", bytes);
+            spill_to(dir.path(), None, &shader, &full);
+            assert_eq!(shader.spilled.get(), Some(&full));
+            assert!(shader.container.lock().unwrap().is_empty());
+            assert_eq!(crate::read_file(&path).unwrap(), bytes, "old length {size}");
+        }
     }
 
     /// A spilled container leaves memory, is on disk whole, and one already

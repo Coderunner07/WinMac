@@ -11,27 +11,27 @@ const DEPTHS: usize = 3072;
 /// Where a tile's small triangles begin; the list fills downwards.
 const SMALL_END: i32 = 0x6ff;
 
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0 >> 16
     }
 
-    fn within(&mut self, low: f32, high: f32) -> f32 {
+    pub(super) fn within(&mut self, low: f32, high: f32) -> f32 {
         low + (self.next() as u32 as f32 / u32::MAX as f32) * (high - low)
     }
 }
 
 /// The title's object, aligned as it is there.
 #[derive(Clone, PartialEq)]
-struct Graph(Vec<u32>);
+pub(super) struct Graph(pub(super) Vec<u32>);
 
 impl Graph {
-    fn new(flags: u32, limit: f32) -> Self {
+    pub(super) fn new(flags: u32, limit: f32) -> Self {
         let mut graph = Self(vec![0; GRAPH_BYTES / 4]);
         for tile in 0..TILES {
             graph.set(GRAPH_COUNTS_SMALL_OFF + tile * 4, SMALL_END as u32);
@@ -53,12 +53,12 @@ impl Graph {
         f32::from_bits(self.0[at / 4])
     }
 
-    fn at(&mut self) -> *mut u8 {
+    pub(super) fn at(&mut self) -> *mut u8 {
         self.0.as_mut_ptr().cast()
     }
 
     /// What the title reads of the object: counts, triangles, and per tile the numbers its counts span.
-    fn read(&self) -> (Vec<i32>, Vec<u32>, Vec<Vec<u16>>) {
+    pub(super) fn read(&self) -> (Vec<i32>, Vec<u32>, Vec<Vec<u16>>) {
         let number = |tile: usize, i: usize| {
             let at = GRAPH_TILE_LISTS_OFF + tile * GRAPH_TILE_STRIDE + i * 2;
             (self.0[at / 4] >> (at % 4 * 8)) as u16
@@ -259,11 +259,11 @@ fn plain_large(t: [[f32; 4]; 4], depth: &mut [f32], [tile_x, tile_y]: [f32; 2]) 
     }
 }
 
-fn can_run() -> bool {
+pub(super) fn can_run() -> bool {
     std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
 }
 
-fn random_mesh(rng: &mut Rng, corners: usize, flags: u32, spread: f32) -> (Graph, Vec<[f32; 4]>, Vec<u8>) {
+pub(super) fn random_mesh(rng: &mut Rng, corners: usize, flags: u32, spread: f32) -> (Graph, Vec<[f32; 4]>, Vec<u8>) {
     let mut graph = Graph::new(flags, 6.0);
     let matrix = [26.0, 0.5, 0.0, 0.0, -0.3, 18.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.1, 64.0, 36.0, 2.0, 1.0f32];
     for (i, value) in matrix.iter().enumerate() {

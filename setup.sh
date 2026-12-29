@@ -13,6 +13,8 @@ cd "$ROOT"
 [[ -f $ROOT/tools/macos/host-banner.sh ]] && sh "$ROOT/tools/macos/host-banner.sh" "$ROOT" >&2 || true
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
+# Compilers join folders with colons, so one in a folder's name ends the build after half an hour with an unclear error (#824).
+[[ $ROOT != *:* ]] || die "a folder in this path has a colon (:) or, in Finder, a slash (/) in its name, which the build tools cannot read. Rename it and start again: $ROOT"
 
 # 1. The Mac itself.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
@@ -148,7 +150,7 @@ version_out=$(tools/macos/winmac.sh --version) || {
   die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
 }
 # Native ARM64 CLI for zero-Wine offline shader warming and pipeline prebuilding.
-cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
+env -u SDKROOT -u CPATH cargo build --quiet --release -p winmac || echo "Native ARM64 prebuilder build failed; offline prebuild will fall back to Wine." >&2
 
 # 8. The native Metal bridge includes the controller implementation.
 # Track both halves of the bridge and exclude the separate test fixtures.

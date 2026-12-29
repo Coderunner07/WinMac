@@ -16,14 +16,16 @@ cd "$ROOT"
 say() { print -P "%F{cyan}==>%f $*"; }
 warn() { print -P "%F{yellow}note:%f $*" >&2; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
+# Compilers join folders with colons, so one in a folder's name ends the build after half an hour with an unclear error (#824).
+[[ $ROOT != *:* ]] || die "a folder in this path has a colon (:) or, in Finder, a slash (/) in its name, which the build tools cannot read. Rename it and start again: $ROOT"
 
 seeded_rosetta_cache=0
 
 # Copy-on-write seed a fresh ARM64 prefix's WinMac cache from an existing
 # Rosetta prefix (target/wineprefix-play) so DXIL shaders/ and
-# early-pipelines.txt start warm without extra disk usage on APFS. On
+# pipelines/early-pipelines.txt start warm without extra disk usage on APFS. On
 # already-populated ARM64 prefixes, never overwrite shaders/ or metal/, and
-# merge only missing lines into early-pipelines.txt.
+# merge only missing lines into pipelines/early-pipelines.txt.
 seed_cache_from_rosetta() {
   local pfx="$1"
   local rosetta_pfx="${2:-$ROOT/target/wineprefix-play}"
@@ -32,12 +34,12 @@ seed_cache_from_rosetta() {
 
   local src="" cand=""
   local preferred="$rosetta_pfx/drive_c/users/${USER}/AppData/Local/winmac/cache"
-  if [[ -d $preferred/shaders || -d $preferred/metal || -s $preferred/early-pipelines.txt ]]; then
+  if [[ -d $preferred/shaders || -d $preferred/metal || -s $preferred/pipelines/early-pipelines.txt || -s $preferred/early-pipelines.txt ]]; then
     src="$preferred"
   else
     for cand in "$rosetta_pfx"/drive_c/users/*/AppData/Local/winmac/cache(N/); do
       [[ $cand == */Public/AppData/* ]] && continue
-      if [[ -d $cand/shaders || -d $cand/metal || -s $cand/early-pipelines.txt ]]; then
+      if [[ -d $cand/shaders || -d $cand/metal || -s $cand/pipelines/early-pipelines.txt || -s $cand/early-pipelines.txt ]]; then
         src="$cand"
         break
       fi
@@ -72,21 +74,25 @@ seed_cache_from_rosetta() {
     say "seeded ARM64 $part/ from Rosetta prefix"
   done
 
-  if [[ -s $src/early-pipelines.txt ]]; then
-    mkdir -p "$dst"
+  local -a early_srcs=()
+  [[ -s $src/pipelines/early-pipelines.txt ]] && early_srcs+=("$src/pipelines/early-pipelines.txt")
+  [[ -s $src/early-pipelines.txt ]] && early_srcs+=("$src/early-pipelines.txt")
+  if (( ${#early_srcs} )); then
+    local dst_early="$dst/pipelines/early-pipelines.txt"
+    mkdir -p "$dst/pipelines"
     local before=0 after=0 tmp=""
-    [[ -f $dst/early-pipelines.txt ]] && before=$(wc -l < "$dst/early-pipelines.txt" | tr -d ' ')
-    tmp="$(mktemp "$dst/early-pipelines.txt.XXXXXX")"
-    if [[ -f $dst/early-pipelines.txt ]]; then
-      awk '!seen[$0]++' "$dst/early-pipelines.txt" "$src/early-pipelines.txt" > "$tmp"
-    else
-      awk '!seen[$0]++' "$src/early-pipelines.txt" > "$tmp"
-    fi
-    mv "$tmp" "$dst/early-pipelines.txt"
-    after=$(wc -l < "$dst/early-pipelines.txt" | tr -d ' ')
+    [[ -f $dst_early ]] && before=$(wc -l < "$dst_early" | tr -d ' ')
+    local -a merge_inputs=()
+    [[ -f $dst_early ]] && merge_inputs+=("$dst_early")
+    [[ -s $dst/early-pipelines.txt ]] && merge_inputs+=("$dst/early-pipelines.txt")
+    merge_inputs+=("${early_srcs[@]}")
+    tmp="$(mktemp "$dst/pipelines/early-pipelines.txt.XXXXXX")"
+    awk '!seen[$0]++' "${merge_inputs[@]}" > "$tmp"
+    mv "$tmp" "$dst_early"
+    after=$(wc -l < "$dst_early" | tr -d ' ')
     if (( after > before )); then
       seeded_rosetta_cache=1
-      say "merged $(( after - before )) new early-pipelines.txt entries from Rosetta prefix"
+      say "merged $(( after - before )) new pipelines/early-pipelines.txt entries from Rosetta prefix"
     fi
   fi
 }
@@ -523,8 +529,20 @@ fi
 bridge_dll="$ROOT/target/metal-arm64/aarch64-windows/winmac_metal.dll"
 bridge_so="$ROOT/target/metal-arm64/aarch64-unix/winmac_metal.so"
 bridge_dylib="$ROOT/target/metal-arm64/arm64-unix/winmac_metal.dylib" # the native shader preparation's
-if [[ ! -f $bridge_dll || ! -f $bridge_so || ! -f $bridge_dylib || tools/macos/metal-bridge.sh -nt $bridge_dylib || tools/macos/metal-bridge.sh -nt $bridge_so || tools/metal/bridge/arm64-wine.h -nt $bridge_so ||
-      tools/metal/bridge/ambient-source.h -nt $bridge_so || tools/metal/bridge/ambient-source.h -nt $bridge_dylib ]]; then
+# A header-only update can change both the Wine bridge and native shader preparation.
+bridge_needs_build() {
+  local input output
+  for output in "$bridge_dll" "$bridge_so" "$bridge_dylib"; do
+    [[ -f $output && -s $output ]] || return 0
+  done
+  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
+               tools/metal/bridge/*.h tools/metal/fg-projection/projected.h \
+               tools/metal/frame-replay/*capture.h; do
+    [[ $input -nt $bridge_dll || $input -nt $bridge_so || $input -nt $bridge_dylib ]] && return 0
+  done
+  return 1
+}
+if bridge_needs_build; then
   say "building the native ARM64 Metal bridge"
   WINMAC_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh "$ROOT/target/metal-arm64" "$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
     || die "the ARM64 Metal bridge failed to build"
@@ -564,7 +582,9 @@ fi
 print "Start the title on Native ARM64 Wine + Native Metal with:"
 print "  WINMAC_WINE_ARM64=1 tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
 if (( seeded_rosetta_cache )); then
-  print "Tip: run 'WINMAC_WINE_ARM64=1 tools/macos/winmac.sh prebuild' (or Settings -> Speed and memory -> Prepare recent in WinMac.app) to pre-compile ARM64 Metal pipeline archives from the seeded Rosetta list."
+  print "Tip: prepare ARM64 Metal pipeline archives from the seeded Rosetta list with the same rendering settings as during play:"
+  print "  WINMAC_WINE_ARM64=1 WINMAC_PREWARM=recent tools/macos/repro-native.sh \"/path/to/<the game's executable>.exe\""
+  print "Or choose Settings -> Speed and memory -> Prepare recent in WinMac.app."
 elif [[ -d $ROOT/target/wineprefix-play ]]; then
   print "Tip: to share caches live between Rosetta and ARM64, set WINMAC_CACHE_DIR to a folder outside this checkout and point both at the same universal WINMAC_MSC_LIB (see docs/macos-arm64.md)."
 fi

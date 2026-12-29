@@ -45,7 +45,8 @@ if [ -z "$arm64_cc" ]; then
     done
 fi
 
-xcrun -f metal >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
+# Run, not just found: without the toolchain Xcode has a stand-in there that only says so.
+xcrun metal --version >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain is missing: xcodebuild -downloadComponent MetalToolchain" >&2; exit 1; }
 # The Windows side of the bridge is a module without code of its own, the same in every bridge. Where there is no
 # compiler (the ready-built engine comes without developer tools), the engine's copy is taken.
 ready_dll="$repo/target/metal/x86_64-windows/winmac_metal.dll"
@@ -69,14 +70,29 @@ if [ -d "$root/src" ]; then
         exit 1
     fi
 else
-    tmp=$(mktemp -d)
+    # An empty folder may stand there; in another one the release would land beside what it holds, where nothing looks.
+    if [ -n "$(ls -A "$root" 2>/dev/null)" ]; then
+        echo "fsr4: $root is there and is not the port: name an empty or a new folder in WINMAC_FSR4_ROOT" >&2
+        exit 1
+    fi
+    # Stage on the destination volume so publication is a single rename.
+    parent=$(dirname "$root")
+    mkdir -p "$parent"
+    tmp=$(mktemp -d "$parent/.winmac-fsr4.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     echo "fsr4: downloading the port's v$port release ($size MB) into $root"
     curl -fL --retry 3 -o "$tmp/fsr4.zip" "$url"
     [ "$(shasum -a 256 "$tmp/fsr4.zip" | cut -d' ' -f1)" = "$sha" ] || { echo "fsr4: the download does not match its checksum" >&2; exit 1; }
     unzip -q "$tmp/fsr4.zip" -d "$tmp/x"
-    mkdir -p "$(dirname "$root")"
-    mv "$tmp/x/fsr4-mac-v$port-crossover" "$root"
+    # mv would nest the release inside an existing directory without src.
+    # rename accepts an empty destination and leaves a nonempty one untouched.
+    python3 -I -c '
+import os, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError as error:
+    sys.exit(f"fsr4: cannot install into {sys.argv[2]}: {error.strerror}")
+' "$tmp/x/fsr4-mac-v$port-crossover" "$root"
 fi
 
 # The game's upscale has reversed depth, render-size motion without jitter and asks for auto exposure (ae1); the
@@ -134,16 +150,17 @@ passed=0
 smoke_arch=x86_64
 if [ "$cc" != none ] && [ ! -x "$cc" ] && [ -x "$arm64_cc" ]; then smoke_arch=arm64; fi
 for mode in $modes; do
-    if WINMAC_BRIDGE_ARCH="$smoke_arch" WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$repo/target/fsr4-smoke.log"; then
+    log=$repo/target/fsr4-smoke-$mode.log
+    if WINMAC_BRIDGE_ARCH="$smoke_arch" WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$log"; then
         echo "fsr4: $mode runs on this GPU"
         passed=$((passed + 1))
     else
-        echo "fsr4: $mode failed its check (target/fsr4-smoke.log); MetalFX temporal upscales if it is chosen" >&2
+        echo "fsr4: $mode failed its check (target/fsr4-smoke-$mode.log); MetalFX temporal upscales if it is chosen" >&2
     fi
 done
 if [ "$passed" = 0 ]; then
     # Nothing to switch to: say why instead of building a bridge and calling it ready.
-    tail -n 5 "$repo/target/fsr4-smoke.log" >&2 || true
+    tail -n 5 "$log" >&2 || true
     echo "fsr4: no model passed its check on this Mac, so FSR 4 is not set up; MetalFX temporal upscales as before" >&2
     exit 1
 fi

@@ -24,7 +24,7 @@ fail() { echo "package-engine: $*" >&2; exit 1; }
 version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
 wine=$from/target/wine-cx
 [ -x "$wine/bin/wine" ] || fail "no built Wine in $from/target/wine-cx: run setup.sh there first"
-[ -n "$dmg" ] || dmg=$(ls -t "$HOME"/Downloads/Game_Porting_Toolkit*.dmg 2>/dev/null | head -1)
+[ -n "$dmg" ] || dmg=$(ls -t "$HOME"/Downloads/Game_Porting_Toolkit*.dmg 2>/dev/null | head -1 || true)
 [ -f "$dmg" ] || fail "name Apple's Game Porting Toolkit with --dmg"
 [ "$(cat "$wine/.winmac-patches" 2>/dev/null)" = "$(tools/macos/build-crossover-wine.sh --stamp)" ] ||
     fail "that Wine was built with other patches than this checkout has: run setup.sh there again"

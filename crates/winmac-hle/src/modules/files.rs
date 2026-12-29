@@ -328,7 +328,7 @@ fn is_movie(name: &str) -> bool {
 
 /// Whether the movie `name` (lower case) is one of `names` (as
 /// [`skipped_movie`] reads them).
-fn skips(names: &str, name: &str) -> bool {
+pub(super) fn skips(names: &str, name: &str) -> bool {
     names.split(',').map(str::trim).filter(|n| !n.is_empty()).any(|n| {
         n.eq_ignore_ascii_case("all") || matches(n.to_lowercase().as_bytes(), name.as_bytes())
     })
@@ -365,7 +365,7 @@ pub extern "system" fn CreateFileW(
     if !path.is_null() && skipped_movie(title_path(path)) {
         return no_movie();
     }
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -373,7 +373,11 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    if !path.is_null() {
+        super::read_ahead::opened(title_path(path), handle);
+    }
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -385,7 +389,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    let handle = match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -408,7 +412,13 @@ pub extern "system" fn CreateFileA(
                 template,
             )
         }
+    };
+    if !path.is_null() {
+        // SAFETY: the title passes a NUL-terminated path; the names compared are ASCII.
+        let name: Vec<u16> = unsafe { CStr::from_ptr(path) }.to_bytes().iter().map(|&b| u16::from(b)).collect();
+        super::read_ahead::opened(&name, handle);
     }
+    handle
 }
 
 /// Used by Bink.
@@ -423,13 +433,17 @@ pub extern "system" fn CreateFile2(
     if !path.is_null() && skipped_movie(title_path(path)) {
         return no_movie();
     }
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    if !path.is_null() {
+        super::read_ahead::opened(title_path(path), handle);
+    }
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {

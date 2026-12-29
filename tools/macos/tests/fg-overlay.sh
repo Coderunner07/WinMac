@@ -22,8 +22,11 @@ static void cross(Pixel *plane, int cx, int cy, Pixel colour)
         if (abs(x) <= 3 || abs(y) <= 3) plane[(cy + y) * W + cx + x] = colour;
 }
 
+// `back`: how much of the way from the current overlay to the previous one the made picture is.
+static float back = 0.5f;
 static int run(id<MTLDevice> d, id<MTLLibrary> lib, int dx, int dy, BOOL cut, int map, enum Feature feature)
 {
+    const float on = 1 - back;
     static Pixel cur[N], old[N], out[N], expected[N];
     memset(cur, 0, sizeof cur);
     memset(old, 0, sizeof old);
@@ -43,7 +46,7 @@ static int run(id<MTLDevice> d, id<MTLLibrary> lib, int dx, int dy, BOOL cut, in
         memset(expected, 0, sizeof expected);
         cross(old, 456, 40, pink);
         cross(cur, 456 + dx, 40 + dy, pink);
-        cross(expected, 456 + dx / 2, 40 + dy / 2, pink);
+        cross(expected, 456 + (int)lroundf(dx * on), 40 + (int)lroundf(dy * on), pink);
         cross(old, 152, 72, white);
         cross(cur, 152, 72, white);
         cross(expected, 152, 72, white);
@@ -103,6 +106,7 @@ static int run(id<MTLDevice> d, id<MTLLibrary> lib, int dx, int dy, BOOL cut, in
         [ce setBuffer:field offset:FG_HUD_HEADER atIndex:0];
         [ce setBytes:&scene length:4 atIndex:1];
         [ce setBuffer:field offset:0 atIndex:2];
+        [ce setBytes:&back length:4 atIndex:3];
         if (!k) [ce dispatchThreadgroups:MTLSizeMake(X, Y, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         else [ce dispatchThreads:MTLSizeMake(k == 3 ? W : X, k == 3 ? H : Y, 1) threadsPerThreadgroup:MTLSizeMake(k == 3 ? 16 : 8, 8, 1)];
         [ce endEncoding];
@@ -116,8 +120,12 @@ static int run(id<MTLDevice> d, id<MTLLibrary> lib, int dx, int dy, BOOL cut, in
     for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
         Pixel p = out[y * W + x];
         if (x < 620 && feature == CROSSING) {
-            if (memcmp(&p, &expected[y * W + x], sizeof p)) {
-                fprintf(stderr, "marker crossing reticle differs at %d,%d\n", x, y);
+            // (a third is no exact number: a texel nobody sees may keep a trace of colour there)
+            Pixel want = expected[y * W + x];
+            if (back != 0.5f && !p.a && !want.a) continue;
+            if (memcmp(&p, &want, sizeof p)) {
+                fprintf(stderr, "marker crossing reticle differs at %d,%d: %d,%d,%d,%d for %d,%d,%d,%d\n", x, y, p.r, p.g, p.b, p.a,
+                        expected[y*W+x].r, expected[y*W+x].g, expected[y*W+x].b, expected[y*W+x].a);
                 return 1;
             }
         } else if (x < 620) {
@@ -135,7 +143,7 @@ static int run(id<MTLDevice> d, id<MTLLibrary> lib, int dx, int dy, BOOL cut, in
         double wantArea = 5 * 112 + (64 - 5) * 112 * (220.0 / 255.0);
         // White text inside the card has alpha 255 instead of 220; allow its small positive contribution.
         if (weight < wantArea - 20 || weight > wantArea + 120
-            || fabs(sx / weight - (60 + 55.5 + dx * 0.5)) > 1.2 || fabs(sy / weight - (24 + 31.5 + dy * 0.5)) > 1.2) {
+            || fabs(sx / weight - (60 + 55.5 + dx * on)) > 1.2 || fabs(sy / weight - (24 + 31.5 + dy * on)) > 1.2) {
             fprintf(stderr, "card moving %d,%d has area %.2f and centre %.2f,%.2f\n", dx, dy, weight, sx / weight, sy / weight);
             return 1;
         }
@@ -143,7 +151,7 @@ static int run(id<MTLDevice> d, id<MTLLibrary> lib, int dx, int dy, BOOL cut, in
     }
     double area = 197 * (fade ? 191.0 / 255.0 : 1.0);
     int start = dx < -56 ? 540 : 56;
-    if (fabs(weight - area) > 3 || fabs(sx / weight - (start + dx * 0.5)) > 0.4 || fabs(sy / weight - (44 + dy * 0.5)) > 0.4) {
+    if (fabs(weight - area) > 3 || fabs(sx / weight - (start + dx * on)) > 0.4 || fabs(sy / weight - (44 + dy * on)) > 0.4) {
         fprintf(stderr, "marker moving %d,%d has area %.2f and centre %.2f,%.2f\n", dx, dy, weight, sx / weight, sy / weight);
         return 1;
     }
@@ -165,6 +173,15 @@ int main(void)
             || run(d, lib, 11, 0, NO, 2, MARKER) || run(d, lib, 214, -18, NO, 0, MARKER) || run(d, lib, 186, -8, NO, 0, CARD)
             || run(d, lib, -340, 7, NO, 0, MARKER) || run(d, lib, 467, 32, NO, 0, MARKER)
             || run(d, lib, 467, 32, YES, 0, MARKER) || run(d, lib, -352, 0, NO, 0, CROSSING)) return 1;
+        // Two made pictures (WINMAC_METALFX_FG_FACTOR=3): the same movements at one third and at two thirds.
+        for (int part = 1; part < 3; ++part) {
+            back = 1 - part / 3.0f;
+            if (run(d, lib, 11, 0, NO, 0, MARKER) || run(d, lib, 0, 16, NO, 0, MARKER) || run(d, lib, -13, -9, NO, 0, MARKER)
+                || run(d, lib, 0, 0, NO, 0, MARKER) || run(d, lib, 11, 0, YES, 0, MARKER) || run(d, lib, -23, 0, NO, 1, MARKER)
+                || run(d, lib, 11, 0, NO, 2, MARKER) || run(d, lib, 214, -18, NO, 0, MARKER) || run(d, lib, 186, -8, NO, 0, CARD)
+                || run(d, lib, -340, 7, NO, 0, MARKER) || run(d, lib, 467, 32, NO, 0, MARKER)
+                || run(d, lib, -351, 0, NO, 0, CROSSING)) { fprintf(stderr, "(at %d/3)\n", part); return 1; }
+        }
         puts("FG overlay checks passed");
     }
     return 0;
