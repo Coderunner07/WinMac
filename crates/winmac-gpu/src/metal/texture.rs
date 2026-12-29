@@ -3873,6 +3873,13 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
+/// `WINMAC_UPLOAD_ONCE=1`: an upload uses the bytes and the verdict of the
+/// compare before it, and does not read and hash a changed page again.
+fn upload_once_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_UPLOAD_ONCE"))
+}
+
 /// Of the changed pages `(page, start, end, hash)`, in order: whether they
 /// cover all of `[a, b)`, and whether one lies wholly inside it. Only the
 /// pages that reach into `[a, b)` are looked at.
@@ -4803,6 +4810,7 @@ impl MetalTexture {
         ensure_tiled(&mut tiled_vec);
         {
             let tiled = &mut tiled_vec[..len];
+            let compared: &[_] = if upload_once_on() { &changed_pages } else { &[] };
             // Read only the tiled bytes actually needed by the plan.
             let mut read_spans: Vec<(usize, usize)> = Vec::new();
             for &(sub, ref band) in &plan {
@@ -4811,7 +4819,7 @@ impl MetalTexture {
                     None => span(sub),
                 };
                 // The compare above left the changed pages' bytes in `tiled`.
-                let read = changed_pages_hold(&changed_pages, a, b).0;
+                let read = changed_pages_hold(compared, a, b).0;
                 if a < b && !read && !read_spans.contains(&(a, b)) {
                     read_span(tiled, memory, a, b, &st.unmapped);
                     read_spans.push((a, b));
@@ -4879,7 +4887,7 @@ impl MetalTexture {
                 // page with its neighbour keeps its hash: that says next time that
                 // only the neighbour changed.
                 let shares = [a, b].iter().any(|&at| at > 0 && at < len && !(memory + at).is_multiple_of(page));
-                let hash = if !shares && changed_pages_hold(&changed_pages, a, b).1 { 2 } else { hash_bytes(&tiled[a..b]) };
+                let hash = if !shares && changed_pages_hold(compared, a, b).1 { 2 } else { hash_bytes(&tiled[a..b]) };
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
