@@ -4904,7 +4904,10 @@ impl MetalTexture {
                 };
                 // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
                 let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
-                let detile_res = if depth == 1 && sub_bytes >= (512 << 10) && info.height >= 128 && row > 0 {
+                // One thread reorders 1 MiB in about 0.05 ms, and waiting for busy helpers took over 1 ms in the city:
+                // `WINMAC_UPLOAD_ONCE` shares out only images from 8 MiB.
+                let split_from = if upload_once_on() { 8 << 20 } else { 512 << 10 };
+                let detile_res = if depth == 1 && sub_bytes >= split_from && info.height >= 128 && row > 0 {
                     // Split large 2D frames (e.g. 1920x1088 video textures) across rayon workers.
                     let band_rows = (info.height.div_ceil(4) + 1) & !1;
                     let chunk_bytes = band_rows as usize * row as usize;
