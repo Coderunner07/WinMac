@@ -45,6 +45,7 @@ final class Session: ObservableObject {
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         readF10()
+        redstone = settings.redstoneGlance()
     }
 
     // MARK: Choices made in the game
@@ -255,6 +256,50 @@ final class Session: ObservableObject {
         run(Settings.fsrProcess(root: root), setup: true)
     }
 
+    // MARK: AMD Redstone
+
+    /// Read at a glance at the start and after a setup, and compared file by file by `checkRedstone`.
+    @Published private(set) var redstone = Settings.Redstone.missing
+    @Published private(set) var redstoneNeural: Settings.RedstoneNeural?
+    @Published private(set) var installingRedstone = false
+    @Published private(set) var redstoneFailure: String?
+
+    /// Chosen here, or with F10 while the choice is left to the game.
+    var redstoneChosen: Bool {
+        guard settings.inactiveReason(generatedFrames.id) == nil else { return false }
+        return settings.values[generatedFrames.id].map { $0 == "3" } ?? (f10["frame_generation"]?.lowercased() == "redstone")
+    }
+
+    /// What it depends on besides the files: another folder, output size or Wine needs another look.
+    var redstoneTopic: String { settings.redstoneFolder.path + "|" + (settings.neuralSize ?? "") }
+
+    func checkRedstone() async {
+        // It reads about 35 MB and starts Python, so not beside the game or while the files are being made.
+        guard !running else { return }
+        let asked = settings, topic = redstoneTopic
+        let found = await Task.detached { asked.redstoneCheck(root: root) }.value
+        guard !running, topic == redstoneTopic, !Task.isCancelled else { return }
+        if redstone != found.state { redstone = found.state }
+        if redstoneNeural != found.neural { redstoneNeural = found.neural }
+    }
+
+    /// Installs, updates or repairs the optional AMD Redstone, or makes it again when it is good. Its log is kept in bench-logs like setup's.
+    func installRedstone() { runRedstone(settings.redstoneInstall(root: root, state: redstone)) }
+
+    /// Makes its networks for the Neural Engine at the output size of the settings. Nothing is downloaded for that.
+    func prepareRedstoneNeural() {
+        guard let size = settings.neuralSize else { return }
+        runRedstone(settings.redstoneProcess(root: root, ["--neural", size]))
+    }
+
+    private func runRedstone(_ p: Process) {
+        guard !running else { return }
+        redstoneFailure = nil
+        installingRedstone = true
+        run(p, setup: true)
+        if !running { installingRedstone = false }
+    }
+
     /// The optional Native ARM64 Wine runtime, from the Setup page. Its log is kept in bench-logs like setup's.
     func installARM64() {
         guard !running else { return }
@@ -296,6 +341,15 @@ final class Session: ObservableObject {
                         self.engineFailure = proc.terminationStatus == 0 ? nil
                             : EngineProgress.failure(log: self.output) ?? "The engine could not be installed. The log says more."
                         self.status = proc.terminationStatus == 0 ? "Engine installed" : "Engine not installed"
+                        return
+                    }
+                    if self.installingRedstone {
+                        self.installingRedstone = false
+                        // Said in its panel, where the button to try again is.
+                        self.redstoneFailure = proc.terminationStatus == 0 ? nil : Settings.redstoneFailure(log: self.output)
+                        self.status = self.redstoneFailure == nil ? "AMD Redstone is ready" : "AMD Redstone is not set up"
+                        self.redstone = self.settings.redstoneGlance()
+                        Task { await self.checkRedstone() }
                         return
                     }
                     self.status = proc.terminationStatus == 0 ? (setup ? "Setup complete" : "Session ended") : "Exit code \(proc.terminationStatus)"
