@@ -82,6 +82,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
+        Target::AntiLag => env("WINMAC_ANTI_LAG")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
@@ -186,6 +187,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
+        Target::AntiLag => live::ask(Live::AntiLag, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Hdr(tune) => {
@@ -284,6 +286,11 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerationClean => match live::state(Live::FrameGenerationClean) {
             Some((1, _)) => "On.".to_owned(),
             Some(_) => "Off: the title's motion vectors as they are, and a fixed camera.".to_owned(),
+            None => String::new(),
+        },
+        Target::AntiLag => match live::state(Live::AntiLag) {
+            Some((1, _)) => "On.".to_owned(),
+            Some(_) => "Off.".to_owned(),
             None => String::new(),
         },
         Target::PresentFilter => match live::state(Live::PresentFilter) {

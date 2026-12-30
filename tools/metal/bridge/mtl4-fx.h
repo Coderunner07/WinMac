@@ -1324,8 +1324,10 @@ static BOOL present_mtl4_body_impl(
                             uint32_t fg_qgen = m4q_epoch(M4Q_MAIN);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
                             u64 fg_commit_ns = now_ns();
+                            al_sends(frame_id, 0);
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
+                                al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
                                 mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -1615,6 +1617,7 @@ static BOOL present_mtl4_body_impl(
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
             fg3_written(writes, fb.error != nil);
+            al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
             if (fb.error) {
@@ -1641,6 +1644,8 @@ static BOOL present_mtl4_body_impl(
             interp_commit_ns = now_ns();
             idisp_gen = m4q_epoch(M4Q_SCREEN);
             if (made) [to waitForDrawable:made];
+            al_sends(frame_id, 0);
+            if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
             [to commit:&cb_i4 count:1 options:iopts];
             if (made) [to signalDrawable:made];
             const double when = made && in_turn ? on_step_show(made, frame_id) : 0;
@@ -1788,6 +1793,7 @@ static BOOL present_mtl4_body_impl(
         (void)real_retain;
         defer_unresident_drain(real_defer_unres);
         fg3_written(writes, fb.error != nil);
+        al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (real_unres) { for (id<MTLAllocation> al in real_unres) unresident(al); }
         if (fb.error) {
@@ -1809,6 +1815,8 @@ static BOOL present_mtl4_body_impl(
     mtl4_disp_done_val = disp_done;
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
         if (drawable) [to waitForDrawable:drawable];
+        al_sends(frame_id, 1);
+        if (drawable && al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
         [to commit:&cb_r4 count:1 options:ropts];
         if (drawable) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];

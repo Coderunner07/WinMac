@@ -20,9 +20,11 @@ pub enum Live {
     PresentFilter = 2,
     /// Frame interpolation's mended motion vectors and real camera: 0 off, 1 on.
     FrameGenerationClean = 3,
+    /// Anti-lag ([`crate::anti_lag`]): 0 off, 1 on.
+    AntiLag = 4,
 }
 
-const OPTIONS: usize = 4;
+const OPTIONS: usize = 5;
 /// Nothing asked, or nothing answered yet.
 const NONE: u32 = u32::MAX;
 
@@ -38,7 +40,7 @@ impl Live {
     /// The value that means "as the environment says" to the bridge.
     const fn environment(self) -> u32 {
         match self {
-            Live::FrameGeneration | Live::FrameCounter | Live::FrameGenerationClean => 2,
+            Live::FrameGeneration | Live::FrameCounter | Live::FrameGenerationClean | Live::AntiLag => 2,
             Live::PresentFilter => 3,
         }
     }
@@ -100,6 +102,9 @@ pub(crate) fn take() -> Vec<(u64, u64)> {
 pub(crate) fn answered(slot: u64, value: u64, ok: bool) {
     if let Some(a) = ANSWERED.get(slot as usize) {
         a.store((value as u32 & 0xFF) | if ok { 0x100 } else { 0 }, Ordering::Release);
+    }
+    if slot == Live::AntiLag as u64 && ok {
+        crate::anti_lag::turned(value != 0);
     }
 }
 

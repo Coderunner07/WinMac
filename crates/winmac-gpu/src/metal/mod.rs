@@ -816,12 +816,37 @@ impl Metal {
         (desc.ok != 0).then_some(desc.handle)
     }
 
+    /// What the title's own threads tell the bridge for [`crate::anti_lag`]; returns once the title may go on.
+    pub(crate) fn anti_lag(&self, told: crate::anti_lag::Told) {
+        use crate::anti_lag::Told;
+        let ns = |d: Duration| d.as_nanos() as u64;
+        let mut a = match told {
+            Told::Begins { picture, ago } => bridge::AntiLagArgs { what: 0, picture, ago: ns(ago), ..Default::default() },
+            Told::Presents { picture, ago, tick, slack } => bridge::AntiLagArgs {
+                what: 1,
+                picture,
+                ago: ns(ago),
+                tick: tick.unwrap_or(0),
+                apart: tick.is_some().into(),
+                slack: ns(slack),
+            },
+            Told::Looks { picture, tick, apart } => {
+                bridge::AntiLagArgs { what: 2, picture, tick, apart: ns(apart), ..Default::default() }
+            }
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::AntiLag, &mut a) };
+    }
+
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        self.submit_waited(stream, 0)
+    }
+    pub(crate) fn submit_waited(&self, stream: &mut Stream, waited: u64) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
         let began = Instant::now();
@@ -833,7 +858,10 @@ impl Metal {
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_waited(words, 0)
+    }
+    pub(crate) fn submit_words_waited(&self, words: &[u64], waited: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();

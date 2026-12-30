@@ -555,6 +555,8 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
 pub(crate) struct MetalSlot {
     recording: std::cell::UnsafeCell<Option<Recording>>,
     published: std::sync::Mutex<Vec<Arc<Segment>>>,
+    /// When the title closed it ([`newly_recorded`]).
+    closed: std::sync::Mutex<crate::anti_lag::Closed>,
 }
 
 // SAFETY: D3D12 guarantees an open command list has one exclusive recording
@@ -567,6 +569,7 @@ impl MetalSlot {
         Self {
             recording: std::cell::UnsafeCell::new(None),
             published: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::Mutex::new(None),
         }
     }
 
@@ -2313,8 +2316,18 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     });
     // SAFETY: called from the list's own methods; publishes closed segments
     // under the mutex for cross-thread queue submission (`segments()`).
-    unsafe { &*this.cast::<List>() }.metal.publish(done);
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.publish(done);
+    *list.metal.closed.lock().unwrap_or_else(|e| e.into_inner()) = crate::anti_lag::closes();
     crate::object::S_OK
+}
+
+/// When the title closed the list and by which thread, for [`crate::anti_lag`]; `None` where it is handed over again
+/// without having been recorded anew.
+pub(crate) fn newly_recorded(this: This) -> crate::anti_lag::Closed {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.closed.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {

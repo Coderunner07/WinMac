@@ -182,7 +182,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 44
+#define ABI 45
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -377,6 +377,9 @@ static int ct_on(void)
 
 #include "fault-priority.h"
 #include "frame-pace.h"
+// WINMAC_ANTI_LAG: the title looks at the controller later.
+#include "anti-lag.h"
+#include "anti-lag-glue.h"
 #include "fg-spacing.h"
 
 static FGSpacing spacing;
@@ -1740,6 +1743,9 @@ static NTSTATUS panel(void *p)
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;
             a->value = fg_clean_on;
             a->ok = 1;
+        } else if (a->op == 2 && a->slot == 4) {
+            a->value = al_turn(a->value >= 2 ? -1 : (int)a->value) != 0;
+            a->ok = 1;
         }
     }
     return 0;
@@ -2352,6 +2358,7 @@ static NTSTATUS present(void *p)
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
+    al_presents(a->frame);
     atomic_store(&motion_window, a->frame + 1);
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
@@ -2379,11 +2386,13 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable = triple ? nil : [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         u64 real_ns = asked + a->waited_ns - before_real;
+        al_got(a->frame, asked, asked + a->waited_ns);
         if (!drawable && drawable_interp && fg_drawable_fallback()) {
             drawable = drawable_interp;
             drawable_interp = nil;
         }
         if (!drawable && set3 < 0) {
+            al_drop(a->frame);
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
@@ -5779,7 +5788,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+struct submit_args { u64 stream, words, ok, serial, bad, waited; };
 struct wait_args { u64 serial, timeout_ms, done; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
@@ -6014,6 +6023,7 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    al_takes(a->waited);
     if (mtl4_cmd_active()) return submit_mtl4(a);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
@@ -9280,6 +9290,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     memory_writable,
     release_batch,
     alias_named,
+    anti_lag,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \

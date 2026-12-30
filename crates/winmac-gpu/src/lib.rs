@@ -48,6 +48,7 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+pub mod anti_lag;
 // mac (`WINMAC_METAL_RT`): the title's calls into its ray-tracing structure builder, observed.
 #[cfg(windows)]
 pub mod bvh;
@@ -602,6 +603,18 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
 /// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
 pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
     metal::bridge::memory_writable(at, len)
+}
+
+/// `WINMAC_INPUT_FRESH=1`: the controllers are read when the title is about to look, and not only every 8 ms, so what it
+/// sees is younger. Not set: while anti-lag is on.
+pub fn input_fresh() -> bool {
+    static SAID: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let said = SAID.get_or_init(|| match std::env::var("WINMAC_INPUT_FRESH").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    said.unwrap_or_else(anti_lag::on)
 }
 
 #[cfg(test)]

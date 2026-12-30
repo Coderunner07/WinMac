@@ -109,6 +109,9 @@ if [ "${WINMAC_KEYMAP:-}" = playstation ]; then export WINMAC_KEYMAP=pc; d WINMA
 d WINMAC_KEYMAP pc
 # Keep keyboard and mouse available when a controller connects.
 if [ "$WINMAC_KEYMAP" = xbox ]; then d WINMAC_ONE_PAD 0; else d WINMAC_ONE_PAD 1; fi
+# The title looks at the controller as late as it can without the GPU having to wait for the picture, so that what is
+# pressed is on the screen sooner (tools/metal/bridge/anti-lag.h). All Apple families. 0 turns it off, F10 as well.
+d WINMAC_ANTI_LAG 1
 d WINMAC_INPUT_WATCH 1;           d WINMAC_STICK_DEADZONE 0.15
 d WINMAC_TIME_STEP_MAX 0.25;     d WINMAC_DESCRIPTOR_AS_DATA 1
 d WINMAC_PAD_REARM 1;            d WINMAC_PAD_RUMBLE 0
