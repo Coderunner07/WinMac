@@ -1773,20 +1773,17 @@ pub(crate) fn defer_step(at: usize, len: usize) {
     if len == 0 || super::metal().is_none() {
         return;
     }
-    if super::pages::any_page_covered(at as u64, len as u64) {
-        wrap_step(at, len, true);
-        return;
-    }
     let overlaps = has_overlap(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), at, len);
     if overlaps {
         unwrap(at, len);
     }
     record_deferred_step(at, len);
-    // Close concurrent race with `pages::name_holding` / `name_buffer` setting
-    // `COVERED` right before `record_unwired` became visible.
+    // If pages in `[at, at + len)` are already covered (or became covered
+    // concurrently in `pages::name_holding`/`name_buffer`), materialize right
+    // away; if Metal refuses, the unwired record remains for later retries.
     std::sync::atomic::fence(Ordering::SeqCst);
-    if super::pages::any_page_covered(at as u64, len as u64) {
-        ensure_unwired_for_pages(at as u64, len as u64);
+    if super::pages::any_page_covered(at as u64, len as u64) && !ensure_unwired_for_pages(at as u64, len as u64) {
+        UNWIRED_RETRY_COVERED.store(true, Ordering::Release);
     }
 }
 
@@ -2535,6 +2532,10 @@ fn evict_idle_wraps_on() -> bool {
 /// demand if accessed later.
 static UNWIRED_WRAPS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 static UNWIRED_WRAPS_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Set when a post-coverage restoration attempt fails so `pages::name_holding`
+/// retries even for already-covered pages without locking `UNWIRED_WRAPS` on
+/// the common fast path.
+static UNWIRED_RETRY_COVERED: AtomicBool = AtomicBool::new(false);
 
 fn prune_unwired_overlap_in(unwired: &mut BTreeMap<usize, usize>, start: usize, len: usize) {
     if len == 0 || unwired.is_empty() {
@@ -2782,6 +2783,10 @@ fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
             prune_unwired_overlap(at, len);
             return false;
         }
+        // A concurrent unwrap/decommit removes the deferred record under this same `WRAPS` lock.
+        if UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at) != Some(&len) {
+            return false;
+        }
         match wrap_writable(m, at, len, false) {
             Some(w) => {
                 let adj_touched = map
@@ -2917,19 +2922,40 @@ fn rewrap_contiguous_unwired<'a>(
 
 /// Materializes every unwired/deferred step intersecting `[start, start + len)`
 /// so GPU page-table naming (`pages::name_holding`, `pages::name_buffer`)
-/// populates valid entries even when shaders bypass `translate`.
+/// populates valid entries even when shaders bypass `translate`. Returns `true`
+/// if no unwired range still overlaps `[start, start + len)`.
 /// Must be called outside `WRAPS` and `pages::OWNERS`.
-pub(crate) fn ensure_unwired_for_pages(start: u64, len: u64) {
+pub(crate) fn ensure_unwired_for_pages(start: u64, len: u64) -> bool {
     if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
-        return;
+        UNWIRED_RETRY_COVERED.store(false, Ordering::Release);
+        return true;
     }
     let ranges = {
         let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
         unwired_overlapping_in(&unwired, start as usize, len as usize)
     };
+    if ranges.is_empty() {
+        return true;
+    }
     for (s, l) in ranges {
         let _ = try_rewrap_unwired_entry(s, l);
     }
+    let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let done = unwired_overlapping_in(&unwired, start as usize, len as usize).is_empty();
+    if unwired.is_empty() {
+        UNWIRED_RETRY_COVERED.store(false, Ordering::Release);
+    }
+    done
+}
+
+pub(crate) fn retry_covered_unwired_if_needed(start: u64, len: u64) {
+    if UNWIRED_RETRY_COVERED.load(Ordering::Acquire) {
+        let _ = ensure_unwired_for_pages(start, len);
+    }
+}
+
+pub(crate) fn note_covered_unwired_retry_needed() {
+    UNWIRED_RETRY_COVERED.store(true, Ordering::Release);
 }
 
 fn finish_removed(removed: Removed) {

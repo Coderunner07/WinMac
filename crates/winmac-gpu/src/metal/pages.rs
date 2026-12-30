@@ -730,9 +730,12 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
     // Materialize any deferred/unwired wraps intersecting this buffer before
-    // locking `OWNERS` (lock order: `WRAPS` -> `OWNERS`), then recheck after
-    // publishing `COVERED` to close races with concurrent `defer_step`.
-    super::memory::ensure_unwired_for_pages(start, len);
+    // locking `OWNERS` (lock order: `WRAPS` -> `OWNERS`), keeping coverage
+    // retryable if restoration fails, then recheck after publishing `COVERED`
+    // to close races with concurrent `defer_step`.
+    if !super::memory::ensure_unwired_for_pages(start, len) {
+        return;
+    }
     let newly_covered = {
         let mut o = owners();
         if o.named.insert((start, len)) {
@@ -744,7 +747,9 @@ pub(crate) fn name_buffer(start: u64, len: u64) {
     };
     if newly_covered {
         std::sync::atomic::fence(Ordering::SeqCst);
-        super::memory::ensure_unwired_for_pages(start, len);
+        if !super::memory::ensure_unwired_for_pages(start, len) {
+            super::memory::note_covered_unwired_retry_needed();
+        }
     }
 }
 
@@ -765,6 +770,9 @@ pub(crate) fn name_holding(address: u64, len: u64) {
         return;
     }
     if all_pages_covered(address, len) {
+        // Lock-free on the common path; retries if a prior post-cover
+        // restoration failed under transient memory pressure.
+        super::memory::retry_covered_unwired_if_needed(address, len.max(1));
         return;
     }
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
@@ -774,7 +782,9 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     let first = address & !(WINDOW - 1);
     let end = address.saturating_add(len.max(1)).min(TOP);
     let span = end.saturating_sub(first).next_multiple_of(WINDOW);
-    super::memory::ensure_unwired_for_pages(first, span);
+    if !super::memory::ensure_unwired_for_pages(first, span) {
+        return;
+    }
     let newly_covered = {
         let mut o = owners();
         let mut any = false;
@@ -790,7 +800,9 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     };
     if newly_covered {
         std::sync::atomic::fence(Ordering::SeqCst);
-        super::memory::ensure_unwired_for_pages(first, span);
+        if !super::memory::ensure_unwired_for_pages(first, span) {
+            super::memory::note_covered_unwired_retry_needed();
+        }
     }
 }
 
