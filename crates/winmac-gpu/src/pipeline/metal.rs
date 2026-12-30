@@ -33,6 +33,7 @@ use super::d3d12_types::*;
 use super::Shader;
 use super::host::{GraphicsState, QUADS, RECTANGLES, host_blend};
 use super::layout::{Layout, layout};
+use crate::metal::bridge::{GRID_APART, KEEP_BOUNDS};
 use crate::metal::format::{self, mtl};
 #[cfg(windows)]
 use crate::metal::stream::GeometrySizes;
@@ -77,6 +78,10 @@ pub(crate) struct MetalPipeline {
     /// `WINMAC_CONSERVATIVE_GRID`: the geometry program stands in for conservative rasterization
     /// ([`conservative_grid`]). The same pipeline without it, for draws that are no triangle lists.
     pub(crate) grid_plain: Option<Handle>,
+    /// `WINMAC_GRID_CORNERS`: a draw that no geometry program covers is drawn again at the corners of a cell
+    /// (`crate::grid_corners`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) corners: bool,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -178,6 +183,23 @@ fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, input
 /// [`volume_draw`] with a pixel program that runs the same over the grid's rectangles ([`conservative_grid_on`]).
 fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize, pixel: Option<&[u8]>) -> bool {
     volume_draw(r, t, vertex, inputs) && pixel.is_some_and(winmac_shader::emit::only_flat_inputs)
+}
+
+/// What `WINMAC_GRID_CORNERS` asks of a pipeline (`crate::grid_corners::sorts`); `None` where the title did not ask for
+/// conservative rasterization. `plain`: triangles as the title gives them, no geometry program and no expanded rectangles.
+fn corners_asked(g: &GraphicsState, plain: bool, writes: bool, pixel: bool) -> Option<crate::grid_corners::Asked> {
+    let d = &g.depth;
+    (g.rasterizer.ConservativeRaster.0 != 0).then(|| crate::grid_corners::Asked {
+        triangles: plain
+            && matches!(g.topology.0, 0 | 3)
+            && g.rasterizer.FillMode != D3D12_FILL_MODE_WIREFRAME
+            && g.samples.Count <= 1,
+        targets: g.targets.NumRenderTargets,
+        depth: format::has_depth(format::pixel(g.depth_format.0 as u32)),
+        stencil_twice: !d.StencilEnable.as_bool() || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)),
+        writes,
+        pixel,
+    })
 }
 
 /// Each stage's program as the converter takes it: the translation's container with the root signature `layout`
@@ -534,7 +556,7 @@ impl MetalPipeline {
                 Some(&containers[1]),
                 &targets,
                 &[],
-                self.stages.iter().any(|(s, _)| keeps_bounds(&s.hash)),
+                bounds_flag(self.stages.iter().map(|(s, _)| s)),
             ) {
                 Ok(p) => {
                     tracing::info!(ms = started.elapsed().as_millis() as u64, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer made");
@@ -584,7 +606,7 @@ impl MetalPipeline {
         };
         let fragment = containers.get(1).map(Vec::as_slice);
         let targets = RenderTargets { colors: want, ..src.targets };
-        let keep = self.stages.iter().any(|(s, _)| keeps_bounds(&s.hash));
+        let keep = bounds_flag(self.stages.iter().map(|(s, _)| s));
         let made_again = match src.glass.as_deref() {
             Some(bytes) => m
                 .render_pipeline_with(first, Some(bytes), &targets, &src.inputs, keep)
@@ -761,6 +783,7 @@ impl MetalPipeline {
                     stages,
                     geometry: None,
                     grid_plain: None,
+                    corners: false,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     variant_src: None,
@@ -869,18 +892,32 @@ impl MetalPipeline {
             None
         };
         let geometry_bytes = geometry.clone();
-        let keep = shaders.iter().any(|s| keeps_bounds(&s.hash));
+        let writes = stages.iter().any(|(s, _)| {
+            s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
+        });
+        // `WINMAC_GRID_CORNERS`, also where the grid's geometry program is refused or left out for a draw.
+        let corners = crate::grid_corners::on() && {
+            let pixel = stages.iter().any(|&(_, v)| v == Visibility::Pixel);
+            corners_asked(g, (grid || geometry.is_none()) && rect_inputs.is_empty(), writes, pixel).is_some_and(crate::grid_corners::sorts)
+        };
+        // On Metal nothing but the locks of 64-bit atomics sets this (`shader_cache::runtime_options`).
+        let locks = stages.iter().any(|(s, _)| s.translated().is_none_or(|t| t.host.view_marks));
+        let apart = crate::grid_corners::apart(corners && geometry.is_none() && !is_mesh, locks, || crate::grid_corners::layered(&containers[0]));
+        let flags = bounds_flag(shaders) | if apart { GRID_APART } else { 0 };
+        if corners && !prebuild {
+            tracing::info!(?shaders, apart, geometry = geometry.is_some(), "WINMAC_GRID_CORNERS: sorts into cells");
+        }
         let result = match glass.as_deref() {
-            Some(bytes) => m.render_pipeline_with(first, Some(bytes), &targets, &inputs, keep).or_else(|error| {
+            Some(bytes) => m.render_pipeline_with(first, Some(bytes), &targets, &inputs, flags).or_else(|error| {
                 // An early cache-only miss is retried at first use. The caller
                 // discards any fallback built during that probe.
                 if crate::metal::not_cached() {
                     return Err(error);
                 }
                 tracing::warn!(%error, "WINMAC_GLASS_LIMIT: retrying the original pipeline");
-                m.render_pipeline_with(first, fragment, &targets, &inputs, keep)
+                m.render_pipeline_with(first, fragment, &targets, &inputs, flags)
             }),
-            None => m.render_pipeline_with(first, fragment, &targets, &inputs, keep),
+            None => m.render_pipeline_with(first, fragment, &targets, &inputs, flags),
         };
         // The same pipeline without the grid's geometry shader: for draws that are no triangle lists, and in its
         // place where Metal refuses it.
@@ -888,7 +925,7 @@ impl MetalPipeline {
         let mut geometry = geometry;
         let mut geometry_bytes = geometry_bytes;
         let result = if grid && geometry.is_some() {
-            match (result, m.render_pipeline_with(Program::Vertex(&containers[0]), fragment, &targets, &inputs, keep)) {
+            match (result, m.render_pipeline_with(Program::Vertex(&containers[0]), fragment, &targets, &inputs, flags)) {
                 (Ok(p), Ok(plain)) => {
                     grid_plain = Some(plain.handle);
                     tracing::info!(?shaders, cull = raster.cull, "WINMAC_CONSERVATIVE_GRID: draws into every cell its volumes touch");
@@ -934,9 +971,6 @@ impl MetalPipeline {
         };
         // `WINMAC_WIRE_OVERLAY`: wires with no input layout and no geometry program, that write no UAV or
         // title memory (atomics, counters are not scene geometry), keep their first program for the overlay.
-        let writes = stages.iter().any(|(s, _)| {
-            s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
-        });
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
         let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
             .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
@@ -952,6 +986,7 @@ impl MetalPipeline {
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             grid_plain,
+            corners,
             vertex_slots,
             rect_inputs,
             variant_src: Some(VariantSource {
@@ -1054,6 +1089,11 @@ fn keeps_bounds(hash: &str) -> bool {
         set
     });
     !programs.is_empty() && programs.contains(&hash.to_ascii_lowercase())
+}
+
+/// The bridge's flag for a pipeline of `shaders`, one of which may keep its bounds checks ([`keeps_bounds`]).
+fn bounds_flag<'a>(shaders: impl IntoIterator<Item = &'a Arc<Shader>>) -> u64 {
+    if shaders.into_iter().any(|s| keeps_bounds(&s.hash)) { KEEP_BOUNDS } else { 0 }
 }
 
 /// Whether pipelines are logged with the handle the bridge names them by: with

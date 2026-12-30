@@ -115,7 +115,8 @@ static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc(
     pass.renderTargetWidth = (NSUInteger)o[48];
     pass.renderTargetHeight = (NSUInteger)o[49];
     pass.defaultRasterSampleCount = o[50] ? (NSUInteger)o[50] : 1;
-    if (o[51] > 1) pass.renderTargetArrayLength = (NSUInteger)o[51];
+    const int lamp_layers = gc_layers(o);               // grid-corners.h
+    if (o[51] > 1 || lamp_layers) pass.renderTargetArrayLength = lamp_layers ? (NSUInteger)lamp_layers : (NSUInteger)o[51];
     return pass;
 }
 
@@ -471,6 +472,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         NSUInteger fg_pass_w = 0, fg_pass_h = 0, fg_pass_arr = 1;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
+        uint32_t lamp_layers = 0, lamp_at = 0;          // grid-corners.h: the layers of this pass, and the next one's number
         const u64 *cur_begin = NULL, *prev_begin = NULL;
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
@@ -1555,7 +1557,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
                                     || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
                                     || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE || kk == K_RAIN_RESOLVE
-                                    || kk == K_CHARACTER_GRAPH) {
+                                    || kk == K_CHARACTER_GRAPH || kk == K_CLOUD_MOTION) {
                                     break;
                                 }
                                 if (kk == K_BARRIER) {
@@ -1755,6 +1757,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 at_r_bound[0] = 1; at_r_bound[1] = 1;
                 pass_w = o[48];
                 pass_h = o[49];
+                lamp_layers = [device supportsVertexAmplificationCount:2] ? (uint32_t)gc_layers(o) : 0; lamp_at = 0;
+                if (lamp_layers) {
+                    static int said;
+                    if (!said++) fprintf(stderr, "winmac_metal: lamps are sorted into their grid on %u layers, %llux%llu cells (WINMAC_GRID_CORNER_LAYERS)\n", lamp_layers, o[48], o[49]);
+                }
                 cur_begin = o;
                 r_draws = 0;
                 if (fg_pass_capture_enabled() && !fg_temporal_seen) {
@@ -1804,6 +1811,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             case K_VIEWPORTS: {
                 if (len < 2 || !r4 || len != 2 + 3 * o[0] || o[0] > 16) { ok = 0; break; }
+                if (lamp_layers) {
+                    // What is drawn next goes to a layer of its own (grid-corners.h): each drawing at another corner comes with this command.
+                    const MTLVertexAmplificationViewMapping next = { 0, lamp_at++ % lamp_layers };
+                    [r4 setVertexAmplificationCount:1 viewMappings:&next];
+                }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *x = o + 1 + 3 * i;
                     cur_vps[i] = (MTLViewport){
@@ -2747,6 +2759,33 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 compute_dirty = 0;
                 break;
             }
+            case K_CLOUD_MOTION: {
+                // WINMAC_CLOUD_MOTION (cloud-motion.h): where the title's clouds were, kept for this picture's upscale.
+                if (len != 3) { ok = 0; break; }
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLTexture> cloud_mv = o[0] ? OBJ(o[0]) : nil, cloud_light = o[1] ? OBJ(o[1]) : nil;
+                id<MTLTexture> kept = cloud_keep_in(cloud_mv, cloud_light, cb_retain);
+                if (!kept) break;
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
+                }
+                [ce4 setComputePipelineState:cloud_pso[CLOUD_KEEP]];
+                M4_RESET_C();
+                [at_c setTexture:cloud_mv.gpuResourceID atIndex:0];
+                [at_c setTexture:cloud_light.gpuResourceID atIndex:1];
+                [at_c setTexture:kept.gpuResourceID atIndex:2];
+                [ce4 dispatchThreadgroups:MTLSizeMake((kept.width + 7) / 8, (kept.height + 7) / 8, 1)
+                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 0;
+                cloud_lies = now_ns();
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = o[0] ? OBJ(o[0]) : nil;
@@ -2847,6 +2886,35 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (color_view != color_tex) {
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
+                }
+                // WINMAC_CLOUD_MOTION: the clouds of this picture over the title's motion, for all that follows here (cloud-motion.h).
+                if (umode == 0) {
+                    if (cloud_lies && !cb_retain) cb_retain = [NSMutableArray new];
+                    struct cloud_args ca;
+                    id<MTLTexture> laid = cloud_lay_in(&ca, depth_tex, motion_tex, in_w, in_h, mvx, mvy, cam_near, uflags, cb_retain);
+                    if (laid) {
+                        M4_PREP_DISPATCH();
+                        if (!ok) break;
+                        if (compute_dirty) {
+                            [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                        }
+                        [ce4 setComputePipelineState:cloud_lay_pso(depth_tex)];
+                        M4_RESET_C();
+                        [at_c setTexture:motion_tex.gpuResourceID atIndex:0];
+                        [at_c setTexture:depth_tex.gpuResourceID atIndex:1];
+                        [at_c setTexture:cloud_kept.gpuResourceID atIndex:2];
+                        [at_c setTexture:laid.gpuResourceID atIndex:3];
+                        [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:0];
+                        [ce4 dispatchThreadgroups:MTLSizeMake((in_w + 7) / 8, (in_h + 7) / 8, 1)
+                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                        ce4_stages_dirty |= MTLStageDispatch;
+                        compute_dirty = 0;
+                        motion_tex = laid;
+                    }
+                    cloud_picture(laid != nil);
                 }
                 int did_mfx = 0;
                 if (umode == 0 && depth_tex && motion_tex && [MTLFXTemporalScalerDescriptor supportsDevice:device]

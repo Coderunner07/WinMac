@@ -629,6 +629,12 @@ fn with_resources(
     {
         crate::shader_replace::note_walks(&blake3::hash(container).to_hex()[..16]);
     }
+    // mac (`WINMAC_CLOUD_MOTION`): whether it is the one that lays the title's clouds over the picture. Here, as this is
+    // passed for every program in use, translated now or read from the cache.
+    #[cfg(windows)]
+    if let Some(p) = &program {
+        crate::cloud_motion::note_program(container, p);
+    }
     // mac (`WINMAC_SHADER_REPLACE`): a named program's replacement has its host-computed
     // user-data words after the console layout's own.
     if crate::shader_replace::on()

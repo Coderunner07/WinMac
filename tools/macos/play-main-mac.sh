@@ -317,6 +317,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # family 9 (M3 Max) and family 10 (M5 Pro); not on families 7 and 8, and the GPU time is not measured.
   # SMOOTH=0, KNEE=1 and EDGE=0 bring the old ones back.
   d WINMAC_WIRE_OVERLAY_SMOOTH 1;   d WINMAC_WIRE_OVERLAY_KNEE 4;   d WINMAC_WIRE_OVERLAY_EDGE 1
+  # Near clouds tell the upscaler and frame generation where they were: the title's motion picture has only the turn of
+  # the camera for the sky, so a cloud flown past was looked for in the wrong place and flickered. Every Apple family; not
+  # yet played on any. Changes no shader. 0 turns it off.
+  d WINMAC_CLOUD_MOTION 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
@@ -406,6 +410,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_HALVES_GROUP_SKIP 1
   # Lamps don't lose their light in black squares. Applies to: Apple family 9 (M3, M4), played on an M3 Max only; 0 turns it off.
   if [ "$fg_family" = 1009 ]; then d WINMAC_CONSERVATIVE_GRID 1; fi
+  # The same without a geometry program: what sorts lamps into cells is drawn again at the corners of a cell, on 16 layers so
+  # that all cores of the GPU take part. Every Apple family; on family 9 it takes only the draws the switch above leaves
+  # out. No shader is translated again. Not yet played on any family. 0 turns each off.
+  d WINMAC_GRID_CORNERS 1;        d WINMAC_GRID_CORNER_LAYERS 16
   d WINMAC_SHADER_CLEAN 1
   # On Apple family 7 (M1 and M1 Max) add only the two measured passes, 64 and 128.
   # Families 9 and 10 keep following the shader defaults.
