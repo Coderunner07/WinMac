@@ -327,6 +327,10 @@ bool neural_asked()
     static const bool asked = redstone_neural_asked();
     return asked;
 }
+// Apple family 10 (M5) alone. What stands behind this is for that chip only.
+bool on_m5() { return [gpu supportsFamily:MTLGPUFamily(1010)] && ![gpu supportsFamily:MTLGPUFamily(1011)]; }
+// WINMAC_REDSTONE_CLEAN=1 keeps every picture off the Neural Engine, whatever its size: that last step looks at the title's depth and motion, which are the next picture's by then.
+bool clean_asked() { const char *e = getenv("WINMAC_REDSTONE_CLEAN"); return e && !strcmp(e, "1"); }
 // Its library lies beside the bridge.
 std::string engine_library()
 {
@@ -348,6 +352,8 @@ double tested_takes(const std::string &files)
 }
 void open_engine(Pictures &with)
 {
+    // Its models would take their memory and their time to open, and no picture would go there.
+    if (on_m5() && clean_asked()) { fprintf(stderr, "winmac_metal: AMD Redstone's networks are not opened on the Neural Engine: WINMAC_REDSTONE_CLEAN=1 is not for it\n"); return; }
     const auto began = std::chrono::steady_clock::now();
     const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size;
     std::string why;

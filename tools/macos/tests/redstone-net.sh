@@ -12,13 +12,15 @@ cat > "$work/engine.c" <<'C'
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-static _Atomic int answers, gone;
+static _Atomic int answers, gone, opens;
 static int it;
 void answer(int yes) { answers = yes; }
 int closed(void) { return gone; }
+int opened(void) { return opens; }
 int rs_engine_version(void) { return 1; }
 void *rs_engine_open(const char *folder, unsigned w, unsigned h, int untested, char *why, size_t n)
 {
+    opens++;
     if (!strcmp(folder, "/no")) { snprintf(why, n, "a made-up reason"); return NULL; }
     while (!strcmp(folder, "/never") && !answers) usleep(1000);
     return w == 1920 && h == 1080 && !untested ? &it : NULL;
@@ -672,6 +674,18 @@ int main(int argc, char **argv)
             answer(1);
             for (t = CFAbsoluteTimeGetCurrent(); closed() < 2 && since(t) < 10;) usleep(1000);
             is(closed() == 2, rsnet::text("both are closed in the end, the one that came too late as well: %d", closed()));
+            // The glue does not even open it where a switch keeps every picture off it (Apple family 10 alone). Its library lies beside this program, as beside the bridge.
+            const auto opened = reinterpret_cast<int (*)()>(dlsym(engine, "opened"));
+            for (const int family : { 9, 10, 11 }) for (const char *clean : { (const char *)nullptr, "0", "1" }) {
+                if (clean) setenv("WINMAC_REDSTONE_CLEAN", clean, 1); else unsetenv("WINMAC_REDSTONE_CLEAN");
+                gpu = (id<MTLDevice>)chip(family);
+                Pictures p; p.config = { MTLPixelFormatBGRA8Unorm, 1920, 1080, 1280, 720 };
+                const int was = opened();
+                open_engine(p);
+                const bool never = family == 10 && clean && !strcmp(clean, "1");
+                is(opened() - was == !never, rsnet::text("family %d, WINMAC_REDSTONE_CLEAN=%s: opened %d times", family, clean ? clean : "", opened() - was));
+            }
+            unsetenv("WINMAC_REDSTONE_CLEAN");
         }
         printf(bad ? "redstone-net: %d of %d wrong\n" : "redstone-net: ok (%2$d checks, %3$d twisted plans)\n", bad, checked, twisted);
     }
