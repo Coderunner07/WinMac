@@ -801,7 +801,7 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
-static CGSize hud_window_points;
+static _Atomic CGSize hud_window_points; // written on the main thread, read by the presenting one
 static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);

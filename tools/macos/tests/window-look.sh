@@ -33,8 +33,8 @@ int main(void)
         assert(first > 0.09 && first < 1 && more < 0.05);
         atomic_store(&step, 1);
         // It is free again: the late look is done, and the next one is waited for.
-        while (atomic_load(&looks) < 1) usleep(100);
-        usleep(20000);
+        dispatch_sync(dispatch_get_main_queue(), ^{});
+        assert(atomic_load(&looks) == 1);
         refit_layer();
         assert(atomic_load(&looks) == 2);
         printf("window-look: PASS (busy main thread: %.0f ms, then %.3f ms for 100 more)\n", first * 1e3, more * 1e3);
