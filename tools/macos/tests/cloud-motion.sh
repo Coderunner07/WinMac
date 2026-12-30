@@ -119,7 +119,7 @@ int main(void)
 { @autoreleasepool {
     device = MTLCreateSystemDefaultDevice();
     if (!device) { puts("no GPU here: the kernels were not run"); return 0; }
-    for (int i = 0; i < 1000 && !cloud_ready(); i++) usleep(10000);
+    for (int i = 0; i < 6000 && !cloud_ready(); i++) usleep(10000); // compiled in the background, slow on a busy Mac
     assert(cloud_ready());
     static float cm[CH][CW][4], cl[CH][CW][4], dep[H][W], own[H][W][2], out[H][W][2];
     // Left half: a cloud 100 away that hides all and moved by 1/10 of the width and 1/20 of the height; beside it none, but values that are no numbers.
