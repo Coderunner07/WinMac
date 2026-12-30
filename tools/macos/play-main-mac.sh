@@ -347,13 +347,14 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
   # AMD Redstone, a second maker of generated frames beside MetalFX (WINMAC_REDSTONE_FG=1; tools/macos/redstone/README.md).
   # MetalFX stays the default on every Apple family. The folder is named whenever it is there, so that F10 can choose it.
-  # Where it was chosen, its two networks run on the Neural Engine on Apple family 9 and later if they were made for that
-  # (install.sh --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU. Only under native
-  # ARM64 Wine: macOS gives the Neural Engine to no program under Rosetta.
+  # Its two networks may run on the Neural Engine on Apple family 9 and later if they were made for that (install.sh
+  # --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU. Only under native ARM64 Wine:
+  # macOS gives the Neural Engine to no program under Rosetta. This only allows it: the networks are opened when Redstone is
+  # chosen, here or in F10. WINMAC_REDSTONE_NEURAL=0 keeps them on the GPU.
   redstone_dir="${WINMAC_REDSTONE_ROOT:-${HOME:-}/Library/Application Support/WinMac/redstone}"
   if [ -f "$redstone_dir/redstone.json" ]; then
     d WINMAC_REDSTONE_ROOT "$redstone_dir"
-    if [ "${WINMAC_REDSTONE_FG:-0}" = 1 ] && [ "$fg_family" -ge 1009 ] && [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ -d "$redstone_dir/neural" ]; then
+    if [ "$fg_family" -ge 1009 ] && [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ -d "$redstone_dir/neural" ]; then
       d WINMAC_REDSTONE_NEURAL 1
     fi
   elif [ "${WINMAC_REDSTONE_FG:-0}" = 1 ]; then

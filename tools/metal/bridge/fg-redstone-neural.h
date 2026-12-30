@@ -47,7 +47,7 @@ static double rn_shows;                     // when the last picture is to show 
 static int rn_ever;                         // a picture went this way
 
 // Every order of the title's that the GPU is done with: from when to when it was at it.
-static void rn_works(double from, double to) { if (rn_on()) rt_works(&rn_work, from, to); }
+static void rn_works(double from, double to) { if (rs_choice.wanted && rn_on()) rt_works(&rn_work, from, to); }
 
 // ---- The hands ----
 static int rn_reached(void *who, int act, double until)
