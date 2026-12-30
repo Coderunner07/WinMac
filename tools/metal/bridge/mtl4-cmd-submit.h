@@ -190,6 +190,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
         }
         fg_ui_note_stream(w, a->words);
+        rq_tend();
         m4q_tend();
 
         if (atomic_load(&mtl4_gpu_halted)) {
@@ -201,6 +202,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
         m4q_note_begin(last_serial + 1);
+        // The queue for ray tracing structures (ray-queue.h). Everything it does here hangs on `rq_sub`.
+        struct rq_turn *const rq = &rq_now;
+        rq_begin_turn(rq);
+        WinMacRaySub *rq_sub = rq_ready ? rq_sub_new() : nil;
+        if (rq->lost) rq_join(RQ_JOIN_OTHER);
         id<MTL4ArgumentTable> at_c = (id<MTL4ArgumentTable>)mtl4_at_c;
         id<MTL4ArgumentTable> at_r0 = (id<MTL4ArgumentTable>)mtl4_at_r[0];
         id<MTL4ArgumentTable> at_r1 = (id<MTL4ArgumentTable>)mtl4_at_r[1];
@@ -282,6 +288,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 need = (w[i + 3] + 255) & ~255ull;
                 rt_scratch_bytes += need;
                 if (need > rt_scratch_one) rt_scratch_one = need;
+            } else if (k == K_RT_SIZE && rq_sub) {
+                rt_scratch_bytes += 256; // where a block puts the size first
             }
             i += l;
         }
@@ -340,6 +348,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         u64 rt_scratch_used = 0;
         int rt_used_slot = -1;
         if (rt_scratch_bytes > 0) {
+            // Built from the copies of their positions, bottom levels can take more than the title's side asked for.
+            if (rq->runs) { rt_scratch_bytes += rt_scratch_bytes / 4; rt_scratch_one += rt_scratch_one / 4; }
+            if (rq->lost) rq_forget_scratch(m4_rt_buf, 8);
             u64 want = rt_scratch_bytes < RT_SCRATCH_MOST ? rt_scratch_bytes : (rt_scratch_one > RT_SCRATCH_MOST ? rt_scratch_one : RT_SCRATCH_MOST);
             want = (want + 65535ull) & ~65535ull;
             int picked = -1;
@@ -370,13 +381,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         NSMutableArray *cb_retain = nil;
         NSMutableArray *unres_list = nil;
         NSMutableArray<void (^)(int)> *cb_post_done = nil;
-        if (scratch && scratch_used_slot < 0) {
+        // With blocks a submission has more than one command buffer, and these are for all of them.
+        if (rq_sub && scratch && scratch_used_slot < 0) rq_sub_keep(rq_sub, scratch);
+        else if (scratch && scratch_used_slot < 0) {
             if (!cb_retain) cb_retain = [NSMutableArray new];
             [cb_retain addObject:scratch];
             if (!unres_list) unres_list = [NSMutableArray new];
             [unres_list addObject:scratch];
         }
-        if (rt_scratch && rt_used_slot < 0) {
+        if (rq_sub && rt_scratch && rt_used_slot < 0) rq_sub_keep(rq_sub, rt_scratch);
+        else if (rt_scratch && rt_used_slot < 0) {
             if (!cb_retain) cb_retain = [NSMutableArray new];
             [cb_retain addObject:rt_scratch];
             if (!unres_list) unres_list = [NSMutableArray new];
@@ -477,6 +491,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
         struct rt_write_run rt_run = {0};
+        const int ray_marks = rs_way();
+        int ray_next = 0, rs_flushed = 0; // the program in work traces rays; its last barrier wrote the caches back
+        rs_good = 0;                      // the presenter's encoders may have come between
         u64 indirect_seen = 0;
         int ok = 1;
         u64 at = 0;
@@ -521,6 +538,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             fg_draw_writes = 0; fg_draw_rev_z = -1; \
         } \
         mtl4_last_was_render = 1; \
+        rs_good = 0; \
         if (gt4_heap && gt_cur) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
@@ -538,6 +556,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         mtl4_alias_due = mtl4_alias_due_cpass = 1; \
         mtl4_rfence_armed = 0; \
         mtl4_last_was_render = 0; \
+        rs_good = rs_own; rs_own = 0; \
         if (gt4_heap && gt_cur) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
@@ -562,6 +581,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (!ce4) { ok = 0; break; } \
         barrier_chains_reset(); \
         alias_opened_at = at; \
+        rs_own = 0; rs_flushed = 0; \
         [ce4 setArgumentTable:at_c]; \
         [ce4 waitForFence:mtl4_fence beforeEncoderStages:M4_CE_ALL3]; \
         if (mtl4_rfence_armed) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
@@ -589,6 +609,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [ce4 barrierAfterEncoderStages:_w \
                    beforeEncoderStages:MTLStageDispatch \
                      visibilityOptions:_v]; \
+        rs_flushed = (_v & MTL4VisibilityOptionResourceAlias) != 0; \
         if (ce4_bar_disp && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
         ce4_bar_disp = 0; ce4_vis_disp = 0; \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
@@ -701,12 +722,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     }]; \
     atomic_fetch_add(&cb_inflight, 1); \
     atomic_store(&cb_last_commit_ns, now_ns()); \
-    [q4 commit:&cb4 count:1 options:_mopts]; \
+    qg_hand_main(q4, cb4, _mopts); \
     mid_committed = 1; \
     mtl4_last_on_m3 = 0; \
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
-        [q4 signalEvent:mtl4_xev value:_wv]; \
+        qg_tell(QG_MAIN, q4, mtl4_xev, _wv); \
         [mtl4_xev waitUntilSignaledValue:_wv timeoutMS:(u64)mtl4_wait_secs() * 1000ull]; \
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
@@ -730,6 +751,46 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     gt4_heap = mtl4_gt_acquire(a->words - at); \
     blas_cb_count = 0; \
 } while (0)
+// The main queue goes on behind the blocks of structures.
+#define M4_RAY_JOIN() do { \
+    if (rq_out.open) { \
+        if (rq->dirty) { M4_FLUSH_MID_CB(0); if (!ok) break; rq->dirty = 0; } \
+        rq_join(rq->why); \
+    } \
+} while (0)
+// ray-start.h, in front of a program: with rays the open encoder must have begun with rays too. What is encoded next opens one.
+#define M4_RAY_PART(pipe) do { \
+    ray_next = 0; \
+    if ((ray_marks || qg_turns() == 2) && !rq_is_plain(pipe)) { \
+        qg_traces = 1; \
+        ray_next = ray_marks; \
+        if (ray_marks >= 6 && !(ce4 && rs_own)) { \
+            if (ray_marks == 8 && (ce4 || !rs_good)) { \
+                M4_OPEN_CE4(); \
+                if (!ok) break; \
+                const int _long = rs_step(ce4, at_c, 1); \
+                ce4_stages_dirty |= MTLStageDispatch; \
+                M4_END_CE4(); \
+                rs_good = _long; \
+            } else if (ce4) { \
+                M4_END_CE4(); \
+            } \
+        } \
+    } \
+} while (0)
+// The same, behind all barriers of the program and before its pipeline is set.
+#define M4_RAY_START() do { \
+    if (ray_next) { \
+        const int _first = alias_opened_at == at; \
+        if ((_first || rs_flushed) && rs_step(ce4, at_c, 0)) { \
+            [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch \
+                         visibilityOptions:MTL4VisibilityOptionDevice]; \
+            cur_cpipe = 0; \
+        } \
+        if (_first) rs_own = 1; \
+    } \
+    ray_next = 0; rs_flushed = 0; \
+} while (0)
 
         // WINMAC_MTL4_EARLY_COMMIT: after so long of encoding, the part so far is committed at the next render pass or
         // barrier (or where no encoder is open) and the rest goes on in the next ring slot, so the GPU starts while the
@@ -752,6 +813,41 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
             }
             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
+            const u64 *rq_words = NULL; // a bottom level built from the copy of its positions: its geometry and its scratch
+            u64 rq_need = 0;
+            if (rq_sub) {
+                int where = rq_judge(rq, w, a->words, at, kind, len, rt_scratch ? rt_scratch.length : 0, &rq_words, &rq_need);
+                if (where == RQ_BLOCK && !rq->ce) {
+                    if (!rq_room(rq)) where = RQ_SETTLE;
+                    else {
+                        if (rq->dirty) { M4_FLUSH_MID_CB(0); if (!ok) break; rq->dirty = 0; }
+                        if (!rq_open_block(rq)) where = RQ_SETTLE;
+                    }
+                }
+                if (where == RQ_SETTLE) { // it goes to the main queue once no block can be lost any more
+                    rq_settle();
+                    rq->here = 1;
+                    where = rq_judge(rq, w, a->words, at, kind, len, rt_scratch ? rt_scratch.length : 0, &rq_words, &rq_need);
+                    rq->here = 0;
+                    if (where == RQ_SETTLE) { ok = 0; break; } // halted meanwhile
+                }
+                if (where == RQ_SKIP) { at += len; continue; }
+                if (where == RQ_BLOCK) {
+                    rq_encode(rq, w, at, kind, rq_words, rq_need, rt_scratch, &rt_scratch_used);
+                    mid_committed = 1; // from here on something of this submission runs, whatever comes
+                    at += len;
+                    if (rq->builds >= RQ_BUILDS) rq_close_block(rq, rq_sub);
+                    continue;
+                }
+                if (kind == K_BARRIER) {
+                    rq->bar = 1;
+                } else {
+                    rq_close_block(rq, rq_sub);
+                    if (where == RQ_JOIN) M4_RAY_JOIN();
+                    if (!ok) break;
+                    rq->dirty = 1;
+                }
+            }
             if (profile_cpu && kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
                 else { adj = 0; adj_bar = 0; }
@@ -767,6 +863,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
                 M4_GT_OWN(o[0]);
+                M4_RAY_PART(o[0]);
+                if (!ok) break;
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
@@ -790,6 +888,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     gt_cur->calls++;
                 }
+                M4_RAY_START();
                 M4_ALIAS_BEFORE(o[0]);
                 if (cur_cpipe != o[0]) {
                     [ce4 setComputePipelineState:OBJ(o[0])];
@@ -1120,6 +1219,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     M4_GT_OWN(o[8]);
+                    M4_RAY_PART(o[8]);
+                    if (!ok) break;
                     M4_PREP_DISPATCH();
                     if (!ok) break;
                     int drained = just_drained;
@@ -1250,6 +1351,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (profile_cpu && serial_compute == 2) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
+                    M4_RAY_START();
                     M4_ALIAS_BEFORE(o[8]);
                     if (cur_cpipe != o[8]) {
                         [ce4 setComputePipelineState:OBJ(o[8])];
@@ -2332,7 +2434,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
                 m4q_note_work(M4Q_RT, 0);
-                u64 rt_need = (o[2] + 255ull) & ~255ull;
+                u64 rt_need = ((rq_words ? rq_need : o[2]) + 255ull) & ~255ull;
                 if (rt_scratch_used + rt_need > rt_scratch.length) {
                     M4_END_CE4();
                     rt_scratch_used = 0;
@@ -2357,7 +2459,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     acc_has_blas = 0;
                     acc_has_tlas = 0;
                 }
-                MTL4PrimitiveAccelerationStructureDescriptor *desc = rt_bottom4(o + 5, o[3], o[1], o[4]);
+                MTL4PrimitiveAccelerationStructureDescriptor *desc = rt_bottom4(rq_words ? rq_words : o + 5, o[3], o[1], rq_words ? 0 : o[4]);
                 MTL4BufferRange srange = MTL4BufferRangeMake(rt_scratch.gpuAddress + rt_at, rt_need);
                 if (o[1] & 0x100) {
                     [ce4 refitAccelerationStructure:OBJ(o[0]) descriptor:desc destination:nil
@@ -2405,8 +2507,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     acc_has_blas = 0;
                     acc_has_tlas = 0;
                 }
-                MTL4IndirectInstanceAccelerationStructureDescriptor *tdesc =
-                    rt_top4(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff);
+                // Once a block of structures was lost there is nothing sound to name: no instances (ray-queue.h).
+                MTL4IndirectInstanceAccelerationStructureDescriptor *tdesc = rq->lost
+                    ? rt_top4(o[3], o[4], (u64)(uintptr_t)(__bridge void *)rq_zeros, 0, o[7], o[1] & 0xff)
+                    : rt_top4(o[3], o[4], o[5], o[6], o[7], o[1] & 0xff);
+                if (rq_sub) rq_top_note(o[0], o[7], o[1] & 0xff);
                 MTL4BufferRange tscratch = MTL4BufferRangeMake(rt_scratch.gpuAddress + rt_at, rt_need);
                 // RT_REFIT, as for a bottom level: as many entries as it was built with, read again; the tree keeps its shape.
                 if (o[1] & 0x100) {
@@ -3715,6 +3820,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             at += len;
         }
 
+        if (rq_sub) rq_close_block(rq, rq_sub);
         int noted = 0;
         if (ok && m4q_notes_on()) {
             // The note is written behind all of the submission's compute and copy work.
@@ -3744,7 +3850,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 atomic_store_explicit(&mtl4_last_serial_pub, err_serial, memory_order_release);
                 if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = err_serial;
                 if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
-                if (event) [q4 signalEvent:event value:err_serial];
+                rq_tell_serial(event, err_serial);
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
@@ -3804,14 +3910,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
             defer_unresident_drain(sub4_defer_unres);
             (void)cb_retain;
-            mtl4_comp_mark(serial);
+            if (rq_sub) rq_sub_part_done(rq_sub, 1);
+            else mtl4_comp_mark(serial);
             dispatch_semaphore_signal(done_sem);
         }];
 
         atomic_fetch_add(&cb_inflight, 1);
         atomic_store(&cb_last_commit_ns, now_ns());
-        [q4 commit:&cb4 count:1 options:opts];
-        [q4 signalEvent:event value:serial];
+        if (rq_sub) rq_sub->serial = serial;
+        qg_hand_main(q4, cb4, opts);
+        rq_tell_serial(event, serial);
         if (noted) m4q_note_sent(serial);
         mtl4_last_on_m3 = 0;
 
@@ -3837,6 +3945,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_GT_OWNED
 #undef M4_MESH_DIRTY_WAR
 #undef M4_FLUSH_MID_CB
+#undef M4_RAY_JOIN
+#undef M4_RAY_PART
+#undef M4_RAY_START
 }
 
 static NTSTATUS submit_mtl4(struct submit_args *a)

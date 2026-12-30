@@ -21,6 +21,7 @@ static _Atomic int mtl4_gpu_halted = 0;
 static _Atomic int mtl4_post_fault_bar = 0;
 
 static __strong id mtl4_queue;
+static __strong id mtl4_ray_queue; // ray-queue.h, nil without it
 static id<MTLSharedEvent> mtl4_xev;
 static _Atomic u64 mtl4_xval = 0;
 // Counts the presents that are done. An event of its own: the main queue signals `mtl4_xev` too, and a present handed over
@@ -240,6 +241,7 @@ static void mtl4_release_residency_on_halt(void)
     if (residency) {
         if (@available(macOS 26.0, *)) {
             if (mtl4_queue && !detach_on()) [(id<MTL4CommandQueue>)mtl4_queue removeResidencySet:residency];
+            if (mtl4_ray_queue && !detach_on()) [(id<MTL4CommandQueue>)mtl4_ray_queue removeResidencySet:residency];
         }
         if (mtl4_detach_disp_residency_fn) mtl4_detach_disp_residency_fn();
         if (@available(macOS 15.0, *)) {
@@ -306,6 +308,7 @@ static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26
     mtl4_rfence_armed = 0;
 }
 
+#include "queue-gate.h"
 #include "mtl4-lifeline.h"
 
 // Keep the first diagnostic for each replacement even if the old queue exhausted
@@ -322,6 +325,8 @@ static int mtl4_first_replacement_fault(int is_disp, uint32_t gen)
     return 0;
 }
 
+static void rs_note_error(void); // ray-start.h
+
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
@@ -335,6 +340,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
     if (iogpu == 5) return 0;
+    rs_note_error();
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     int first = cur_gen > 1 && m4q_notes_on() && mtl4_first_replacement_fault(is_disp, cur_gen);
@@ -399,7 +405,7 @@ static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
         if (atomic_load(&mtl4_gpu_halted)) return 0;
         int slice = (limit_s - waited < 5) ? (limit_s - waited) : 5;
         dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)slice * NSEC_PER_SEC);
-        if (dispatch_semaphore_wait(sem, dl) == 0) return 1;
+        if (dispatch_semaphore_wait(sem, dl) == 0) { qg_settled(); return 1; }
         waited += slice;
     }
     if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
@@ -473,7 +479,7 @@ static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
         if (!mtl4_last_on_m3) {
             id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
             u64 v = ++mtl4_xval;
-            [q4 signalEvent:mtl4_xev value:v];
+            qg_tell(QG_MAIN, q4, mtl4_xev, v);
             [m3_cb encodeWaitForEvent:mtl4_xev value:v];
             mtl4_last_on_m3 = 1;
         }
@@ -487,7 +493,7 @@ static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
         u64 v = ++mtl4_xval;
         [m3_cb encodeSignalEvent:mtl4_xev value:v];
-        [q4 waitForEvent:mtl4_xev value:v];
+        qg_wait(QG_MAIN, q4, mtl4_xev, v);
         mtl4_last_on_m3 = 0;
         mtl4_need_queue_bar = 1;
         return v;
@@ -850,6 +856,10 @@ static int mtl4_rt_sizes_try(
     return 0;
 }
 
+static id mtl4_make_arg_table(NSUInteger bufs, NSUInteger texs, NSUInteger samps, BOOL strides) API_AVAILABLE(macos(26.0));
+#include "ray-start.h"
+#include "ray-queue.h"
+
 // --- MTL4CounterHeap pool (feeds WINMAC_METAL_GPU_TIMES=1..4) ---
 
 static os_unfair_lock gt4_pool_lock = OS_UNFAIR_LOCK_INIT;
@@ -1016,6 +1026,7 @@ static void mtl4_cmd_init(void)
         mtl4_fence = f4;
         mtl4_rfence = rf4;
         mtl4_bootstrap_fence(q4, f4);
+        rq_start();
         m4q_start();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
@@ -1032,6 +1043,9 @@ static void mtl4_cmd_init(void)
 
 static int mtl4_cmd_active(void) { return 0; }
 static void mtl4_cmd_init(void) {}
+static void rq_program(NSString *json) { (void)json; }
+static void rq_pipeline(id pipeline) { (void)pipeline; }
+static void rq_top_forget(u64 handle) { (void)handle; }
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; }
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; return 0; }
 static NTSTATUS wait_mtl4(struct wait_args *a) { (void)a; return 0; }

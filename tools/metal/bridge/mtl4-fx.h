@@ -592,7 +592,7 @@ static int fg_pass_capture_mtl4(
         }
         dispatch_semaphore_signal(csem);
     }];
-    [q4 commit:&cb_cap4 count:1 options:copts];
+    qg_hand_main(q4, cb_cap4, copts);
     mtl4_last_on_m3 = 0;
 
     fg_pass_populate_snap_meta(t, rev);
@@ -1129,7 +1129,7 @@ static BOOL present_mtl4_body_impl(
                         }
                         if (slots_ok) {
                             if (mtl4_disp_done_val > 0) {
-                                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                                qg_wait(QG_MAIN, q4, mtl4_disp_ev, mtl4_disp_done_val);
                                 mtl4_disp_done_val = 0;
                             }
                             os_unfair_lock_lock(&residency_lock);
@@ -1341,7 +1341,7 @@ static BOOL present_mtl4_body_impl(
                                 free(fg_gtr_copy);
                                 dispatch_semaphore_signal(fgsem);
                             }];
-                            [q4 commit:&cb_fg4 count:1 options:fgopts];
+                            qg_hand_main(q4, cb_fg4, fgopts);
                             mtl4_last_on_m3 = 0;
 
                             u64 fg_seq = ++fg_interp_count;
@@ -1421,7 +1421,7 @@ static BOOL present_mtl4_body_impl(
         int seed_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
         if (mtl4_wait_sem(mtl4_pres_sem[seed_slot], "present_fg_seed")) {
             if (mtl4_disp_done_val > 0) {
-                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                qg_wait(QG_MAIN, q4, mtl4_disp_ev, mtl4_disp_done_val);
                 mtl4_disp_done_val = 0;
             }
             os_unfair_lock_lock(&residency_lock);
@@ -1469,7 +1469,7 @@ static BOOL present_mtl4_body_impl(
                 }
                 dispatch_semaphore_signal(ssem);
             }];
-            [q4 commit:&cb_seed4 count:1 options:sopts];
+            qg_hand_main(q4, cb_seed4, sopts);
             mtl4_last_on_m3 = 0;
         }
     }
@@ -1478,7 +1478,7 @@ static BOOL present_mtl4_body_impl(
 
     // Stage 2: cross-queue handoff from q4 (render + FG compute) to dq4 (display queue).
     u64 handoff_val = ++mtl4_xval;
-    [q4 signalEvent:mtl4_xev value:handoff_val];
+    qg_tell(QG_MAIN, q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
     const int in_turn = present_when_done();
     void (^show_made)(id<MTL4CommandQueue>) = nil;
