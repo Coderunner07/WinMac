@@ -1518,7 +1518,7 @@ static BOOL present_mtl4_body_impl(
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^leave_made)(void) = nil; // or this, when it is not shown after all
     if (rs.ours) {
-        rs_order(&rs, handoff_val, itex != nil, frame_id);
+        rs_order(&rs, handoff_val, itex != nil, frame_id, rs_called);
         if (rs.made) {
             disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
             if (mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_redstone_disp")) {
@@ -1541,6 +1541,7 @@ static BOOL present_mtl4_body_impl(
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
     int made_shown = 0;
+    __block double made_when = 0;
     if (fg_disp_ready && itex) for (int made_i = 0; made_i < (disp_out2 ? 2 : 1); made_i++) {
         if (made_i) {
             disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -1684,7 +1685,7 @@ static BOOL present_mtl4_body_impl(
             }
             dispatch_semaphore_signal(isem);
         }];
-        if (set3 < 0 && !disp_bail_hold && spacing_enabled()) {
+        if (set3 < 0 && !disp_bail_hold && spacing_enabled() && !rs.ahead) {
             static BOOL was_spaced;
             if (disp_reset_fg) spacing_state = (SpacingGate){0};
             spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
@@ -1699,6 +1700,7 @@ static BOOL present_mtl4_body_impl(
         if (before_fg && set3 < 0) pace_display(drawable_interp, frame_id, 1);
         id<CAMetalDrawable> made = drawable_interp;
         const u64 made_number = rs.job ? rs.number : 0;
+        const BOOL timed = rs.ahead != nil;
         void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
             interp_commit_ns = now_ns();
             idisp_gen = m4q_epoch(M4Q_SCREEN);
@@ -1708,7 +1710,7 @@ static BOOL present_mtl4_body_impl(
             if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
             [to commit:&cb_i4 count:1 options:iopts];
             if (made) [to signalDrawable:made];
-            const double when = made && in_turn ? on_step_show(made, frame_id) : 0;
+            const double when = made_when > 0 ? made_when : made && in_turn && !timed ? on_step_show(made, frame_id) : 0;
             if (when > 0) [made presentAtTime:when];
             else [made present];
         };
@@ -1728,7 +1730,10 @@ static BOOL present_mtl4_body_impl(
     // Stage 3b: real frame drawable blit on dedicated display queue dq4.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
-        if (rs.job) {
+        if (rs.ahead) {
+            rn_times(rs.ahead, rs_called, 0.004);
+            rn_send(present_line(), rs.ahead, leave_made, leave_made, ^(BOOL behind) { (void)behind; });
+        } else if (rs.job) {
             rs.job->made = ^{ leave_made(); };
             rs.job->left = leave_made;
             rs.job->real = ^(BOOL behind) { (void)behind; };
@@ -1886,6 +1891,14 @@ static BOOL present_mtl4_body_impl(
     u64 disp_done = ++mtl4_disp_val;
     // The next picture of Redstone's has places of its own that nobody reads any more, so the title's queue waits for nothing (redstone-line.h).
     if (!rs.ours) mtl4_disp_done_val = disp_done;
+    // Pictures that went over the Neural Engine have their times, and what comes behind one may not overtake it (fg-redstone-neural.h).
+    __block double real_when = 0;
+    if (rs.ahead) {
+        rn_times(rs.ahead, rs_called, fg_pace_dt);
+        made_when = rs.ahead->made_at;
+        real_when = rs.ahead->real_at;
+    } else if (rs.job && fg_paced_real) made_when = rn_after(0, fg_pace_dt);
+    else if (!fg_paced_real && set3 < 0) real_when = rn_after(0, 0.004);
     __block BOOL alone = NO; // the made picture that was to go ahead of it did not
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
         if (drawable) [to waitForDrawable:drawable];
@@ -1894,7 +1907,8 @@ static BOOL present_mtl4_body_impl(
         [to commit:&cb_r4 count:1 options:ropts];
         if (drawable) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
-        if (alone) [drawable present];
+        if (real_when > 0) [drawable presentAtTime:real_when];
+        else if (alone) [drawable present];
         else if (show_real) show_real();
         else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
         else [drawable present];
@@ -1908,15 +1922,20 @@ static BOOL present_mtl4_body_impl(
             what(to);
             pthread_mutex_unlock(&m4q_screen_commit);
         };
-        rs.job->made = ^{ on_screen(show_made); atomic_fetch_add(&rs_seen, 1); };
-        rs.job->left = leave_made;
-        rs.job->real = ^(BOOL behind) {
+        void (^made)(void) = ^{ on_screen(show_made); atomic_fetch_add(&rs_seen, 1); };
+        void (^real)(BOOL) = ^(BOOL behind) {
             alone = !behind;
             rdisp_gen = m4q_epoch(M4Q_SCREEN);
             real_commit_ns = now_ns();
             on_screen(show);
         };
-        rl_send(present_line(), rs.job);
+        if (rs.ahead) rn_send(present_line(), rs.ahead, made, leave_made, real);
+        else {
+            rs.job->made = made;
+            rs.job->left = leave_made;
+            rs.job->real = real;
+            rl_send(present_line(), rs.job);
+        }
     } else if (in_turn) {
         present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
             // The queue as it is now: a fault may have replaced it since.
@@ -1964,7 +1983,8 @@ static BOOL present_mtl4_body(
 static int mtl4_fx_enabled(void) { return 0; }
 static id mtl4_make_temporal_scaler(struct mfx_temporal_key key) { (void)key; return nil; }
 static void mtl4_fx_init(void) {}
-static void rs_presenting(void) {}
+static int rs_presenting(void) { return 1; }
+static void rs_got_drawables(u64 called, u64 held) { (void)called; (void)held; }
 static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,

@@ -15,6 +15,7 @@ static struct {
     int ready;                  // what redstone_ready says
     int neural;                 // redstone_neural
     int network_us;             // what a network takes
+    int slow_us;                // what it takes when that is not what redstone_neural_takes says, 0: it is
     int breaks;                 // from this network call on it fails, 0: never
     _Atomic int wrong;          // rules that were broken
     int asked, networks;
@@ -116,7 +117,7 @@ int redstone_network(struct redstone_ahead *a, int which, char *why, size_t room
 {
     (void)a; (void)which;
     if (stub.breaks && ++stub.networks >= stub.breaks) { snprintf(why, room, "the test wants it"); return 0; }
-    usleep((useconds_t)stub.network_us);
+    usleep((useconds_t)(stub.slow_us ?: stub.network_us));
     return 1;
 }
 void redstone_let_go(struct redstone_ahead *a) { free(a); }

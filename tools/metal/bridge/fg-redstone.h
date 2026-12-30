@@ -43,12 +43,14 @@ static u64 rs_number;
 static _Atomic int rs_queue_lost;           // the GPU lost an order of it: macOS may run nothing more of that queue
 static _Atomic int rs_seen;                 // made pictures that went to the window since the last present, for the counter
 
+@class WinMacRedAhead;
 struct rs_turn {
     BOOL ours;                              // Redstone's depth and motion are there for this picture
     int place, out;
     BOOL apart, covered;                    // the network sees no HUD; and its cover is known
     WinMacRedHold *hold;                    // whoever draws from these textures keeps it
     WinMacRedJob *job;                      // nil: no order goes to the network, and the title's own is shown alone
+    WinMacRedAhead *ahead;                  // or the picture goes over the Neural Engine, with `job` as its first act
     id<MTLTexture> made, real, overlay;     // to be shown
     u64 number;
 };
@@ -58,6 +60,22 @@ static id<MTLTexture> rs_ensure(struct rs_texture *x, NSUInteger w, NSUInteger h
     return mfx_ensure_private_tex(&x->t, &x->is[0], &x->is[1], &x->is[2], &x->is[3], w, h, format, usage, keep);
 }
 static void rs_say(const char *line) { if (line[0]) fprintf(stderr, "winmac_metal: %s\n", line); }
+
+// An order of the network's is over: what it cost, or what is told of an error. On a thread of Metal's.
+static void rs_spent(id<MTLCommandBuffer> done)
+{
+    const BOOL well = done.status == MTLCommandBufferStatusCompleted;
+    const double from = done.GPUStartTime, to = done.GPUEndTime;
+    if (well) { if (gpu_word && to > from && to - from < 60) atomic_fetch_add(gpu_word, (u64)((to - from) * 1e9)); return; }
+    if (error_word) atomic_fetch_add(error_word, 1);
+    note_present_error(done.error);
+    atomic_store(&rs_queue_lost, 1);
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 4)
+        fprintf(stderr, "winmac_metal: an order of AMD Redstone failed (code %ld): %s\n", (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+}
+
+#include "fg-redstone-neural.h"
 
 // The title's HUD on top of the made picture, for one whose network only saw the scene. With its cover: what of the scene shines through a
 // pixel is taken from the made picture. Without: a little of the HUD (film grain, the soft edge of a letter) is added, much of it (the
@@ -232,20 +250,21 @@ static void rs_lay(id<MTLCommandBuffer> cb, id<MTLFence> fence_, const struct rs
 }
 
 // What the log is told: the first picture, then every 600 of them how they went. From the line, one at a time.
-static void rs_tell(int how, double took, NSUInteger w, NSUInteger h, unsigned long format, NSUInteger in_w, NSUInteger in_h, float near_plane, float far_plane, float fov)
+static void rs_tell(int neural, int how, double took, NSUInteger w, NSUInteger h, unsigned long format, NSUInteger in_w, NSUInteger in_h, float near_plane, float far_plane, float fov)
 {
     static struct { int n[RL_NEVER + 1], all; double took, most; } sum;
     static BOOL first;
     char line[400];
-    if (how != RL_BEGINS && how != RL_NEVER) {
+    // One that was late over the Neural Engine goes to the GPU the next time, not to MetalFX (redstone-turn.h).
+    if (how != RL_BEGINS && how != RL_NEVER && !(neural && how == RL_LATE)) {
         rs_went(&rs_choice, rl_now(), how == RL_SHOWN ? RS_WELL : how == RL_LATE ? RS_TOO_LATE : RS_WAS_LOST, line, sizeof line);
         rs_say(line);
     }
     if (how == RL_SHOWN && !first) {
         first = YES;
-        fprintf(stderr, "winmac_metal: first Redstone picture made: %lux%lu format %lu from %lux%lu, near=%.3f far=%.1f fov=%.1f (%s), the camera fits %.0f %%\n",
+        fprintf(stderr, "winmac_metal: first Redstone picture made: %lux%lu format %lu from %lux%lu, near=%.3f far=%.1f fov=%.1f (%s%s), the camera fits %.0f %%\n",
                 (unsigned long)w, (unsigned long)h, format, (unsigned long)in_w, (unsigned long)in_h, near_plane, far_plane, fov,
-                redstone_way(), redstone_camera_share() * 100);
+                redstone_way(), neural ? ", both networks on the Neural Engine" : "", redstone_camera_share() * 100);
     }
     sum.n[how]++;
     if (how == RL_SHOWN) { sum.took += took; sum.most = fmax(sum.most, took); }
@@ -272,25 +291,10 @@ static BOOL rs_alike(const struct rs_place *p, const struct rs_place *b)
     return p->color.t.width == b->color.t.width && p->color.t.height == b->color.t.height && p->color.t.pixelFormat == b->color.t.pixelFormat
         && p->depth.t.width == b->depth.t.width && p->depth.t.height == b->depth.t.height;
 }
-// An order of the network's that failed: what it costs and what is told. On a thread of Metal's.
-static void rs_order_over(id<MTLCommandBuffer> done, u64 frame_id)
-{
-    const BOOL well = done.status == MTLCommandBufferStatusCompleted;
-    const double from = done.GPUStartTime, to = done.GPUEndTime;
-    al_pair_over(1, frame_id, from, to, well);
-    if (well) { if (gpu_word && to > from && to - from < 60) atomic_fetch_add(gpu_word, (u64)((to - from) * 1e9)); return; }
-    if (error_word) atomic_fetch_add(error_word, 1);
-    note_present_error(done.error);
-    atomic_store(&rs_queue_lost, 1);
-    static _Atomic int said;
-    if (atomic_fetch_add(&said, 1) < 4)
-        fprintf(stderr, "winmac_metal: an order of AMD Redstone failed (code %ld): %s\n", (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
-}
-
 // Encodes the network's order for this picture. `drawn`: mtl4_xev has that when the picture is kept; it was given to the title's queue
 // already. `shown`: there is a drawable for a made one. Afterwards t->job is what goes into the line, nil: nothing does; and t->made what
 // is to be shown ahead of the title's own, nil: nothing.
-static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id)
+static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id, u64 called)
 {
     const struct rs_place *p = &rs_places[t->place];
     const int before = rs_before;
@@ -303,7 +307,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id)
     fg_prev_time_ns = now;
     if (since > 0.25) { rs_anew = 1; fg_ema_dt = 1.0 / 30.0; }
     else fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * fmin(fmax(since, 0.008), 0.125);
-    if (fg_snap_reset || atomic_load(&rl_broken_told) >= rs_chain) rs_anew = 1;
+    if (fg_snap_reset || atomic_load(&rl_broken) >= rs_chain) rs_anew = 1;
     if (atomic_exchange(&rs_queue_lost, 0)) rs_queue = nil;
     if (!rs_queue) { rs_queue = [device newCommandQueueWithMaxCommandBufferCount:16]; rs_queue.label = @"winmac.redstone"; }
     if (!rs_event) rs_event = [device newSharedEvent];
@@ -325,7 +329,19 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id)
     const int fresh = rs_anew;
     const struct redstone_picture r = rs_picture(t, before, fresh, own);
     char why[300] = "", line[400];
-    const int made = redstone_make(cb, &r, why, sizeof why);
+    WinMacRedAhead *a = rn_takes() ? [WinMacRedAhead new] : nil;
+    int made = a ? redstone_ahead(cb, &r, &a->way, why, sizeof why) : redstone_make(cb, &r, why, sizeof why);
+    if (made < 1) a = nil;
+    id<MTLFence> last = own;                            // behind the network's last step
+    if (a) {
+        for (int i = 0; i < 2; i++) a->acts[i] = [rs_queue commandBuffer];
+        last = [device newFence];
+        if (!redstone_act(a->way, 1, a->acts[0], nil, why, sizeof why) || !redstone_act(a->way, 2, a->acts[1], last, why, sizeof why)) {
+            redstone_let_go(a->way);
+            a = nil;
+            made = -1;
+        }
+    }
     if (made < 0) {
         fg_idle(13, why);
         rs_went(&rs_choice, rl_now(), RS_WAS_LOST, line, sizeof line);
@@ -333,13 +349,29 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id)
         rs_anew = 1;
         return;
     }
-    if (fresh) { const unsigned broken = atomic_load(&rl_broken_told); rs_chain = (rs_chain > broken ? rs_chain : broken) + 1; }
+    if (fresh) { const unsigned broken = atomic_load(&rl_broken); rs_chain = (rs_chain > broken ? rs_chain : broken) + 1; }
     rs_anew = 0;
-    if (made && laid) rs_lay(cb, own, p, out, laid, t->covered);
+    id<MTLCommandBuffer> const end = a ? a->acts[1] : cb;
+    if (made && laid) rs_lay(end, last, p, out, laid, t->covered);
     t->number = ++rs_number;
-    [cb encodeSignalEvent:rs_event value:t->number];
+    [end encodeSignalEvent:rs_event value:t->number];
     WinMacRedHold *hold = t->hold = [WinMacRedHold now:t->place before:before out:t->out];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)hold; (void)keep; (void)own; rs_order_over(done, frame_id); }];
+    if (a) for (int i = 0; i < 2; i++) [a->acts[i] addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; (void)hold; (void)keep; (void)last; }];
+    const double asked = called * 1e-9, given = rl_now();
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)hold; (void)keep; (void)own;
+        // Metal calls this too for an order that is thrown away without having been handed over.
+        if (done.status < MTLCommandBufferStatusCommitted) return;
+        const BOOL well = done.status == MTLCommandBufferStatusCompleted;
+        al_pair_over(1, frame_id, done.GPUStartTime, done.GPUEndTime, well);
+        rs_spent(done);
+        if (a) {
+            a->from[0] = done.GPUStartTime;
+            a->to[0] = done.GPUEndTime;
+            atomic_store(&a->back[0], well ? 1 : -1);
+            rn_part(a);
+        } else if (well && rn_on() && done.GPUStartTime > 0) rt_chip(&rn_turn, asked, given, done.GPUStartTime);     // what is known of the title's own work has to be of now
+    }];
 
     WinMacRedJob *j = t->job = [WinMacRedJob new];
     j->after = mtl4_xev;
@@ -355,12 +387,25 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id)
     j->sends = ^{ al_sends(frame_id, 0); };
     const NSUInteger in_w = r.depth.width, in_h = r.depth.height;
     const float near_plane = fg_snap_near, far_plane = fg_snap_far, fov = fg_snap_fov;
-    j->told = ^(int how, double took) { rs_tell(how, took, w, h, (unsigned long)format, in_w, in_h, near_plane, far_plane, fov); };
+    void (^told)(int, double) = ^(int how, double took) { rs_tell(a != nil, how, took, w, h, (unsigned long)format, in_w, in_h, near_plane, far_plane, fov); };
     t->made = made > 0 ? laid ?: out : nil;
+    if (!a) { j->told = told; return; }
+    a->first = j;
+    a->hold = hold;
+    a->told = told;
+    t->ahead = a;
 }
 
-// With every present: the made ones the line has shown since the last, for the counter of the presenting thread.
-static void rs_presenting(void)
+// With every present, ahead of asking the window for drawables: the made ones the line has shown since the last, for the counter of this
+// thread. 0: no picture can be made ahead of this one, for the last is still on its way over the Neural Engine.
+static int rs_presenting(void)
 {
     for (int n = atomic_exchange(&rs_seen, 0); n > 0; n--) fg_note_shown();
+    return !rs_choice.wanted || rn_free();
+}
+static u64 rs_called;                       // when the title called the present at work
+static void rs_got_drawables(u64 called, u64 held)
+{
+    rs_called = called;
+    if (rs_choice.wanted) rn_paced(called, held);
 }

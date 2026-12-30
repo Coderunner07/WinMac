@@ -701,7 +701,8 @@ static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
 static void mtl4_fg_project_release(void);
-static void rs_presenting(void); // fg-redstone.h
+static int rs_presenting(void); // fg-redstone.h
+static void rs_got_drawables(u64 called, u64 held);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
@@ -2432,7 +2433,7 @@ static NTSTATUS present(void *p)
         BOOL triple = fg3_on() && !rs_choice.wanted && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
-        rs_presenting();
+        if (!rs_presenting()) want_fg = 0;
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
         id<CAMetalDrawable> drawable_interp = want_fg && !triple ? [layer nextDrawable] : nil;
@@ -2441,6 +2442,7 @@ static NTSTATUS present(void *p)
         a->waited_ns = now_ns() - asked;
         u64 real_ns = asked + a->waited_ns - before_real;
         al_got(a->frame, asked, asked + a->waited_ns);
+        rs_got_drawables(asked, a->waited_ns);
         if (!drawable && drawable_interp && fg_drawable_fallback()) {
             drawable = drawable_interp;
             drawable_interp = nil;

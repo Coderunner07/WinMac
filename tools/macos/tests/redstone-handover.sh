@@ -99,7 +99,7 @@ static void run(const char *name, int pictures, double most, int slow, int lose_
         const int to = rl_out_free();
         id<MTLCommandBuffer> act = nil;
         int made = -1;
-        const unsigned broken = atomic_load(&rl_broken_told);
+        const unsigned broken = atomic_load(&rl_broken);
         if (chain <= broken) fresh = 1;
         if (before >= 0 && to >= 0) {
             act = [network commandBuffer];

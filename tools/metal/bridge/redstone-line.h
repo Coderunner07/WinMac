@@ -91,8 +91,7 @@ enum { RL_SHOWN, RL_BEGINS, RL_LATE, RL_LOST, RL_NEVER };   // what became of a 
 @end
 
 static __strong WinMacRedJob *rl_last;      // the last one whose order was handed over. The line's, like the next one, and that of fg-redstone-neural.h while that has the turn
-static unsigned rl_broken;                  // pictures of this chain and those before it go on from an order that never ran
-static _Atomic unsigned rl_broken_told;     // the same for present(): the network has to start afresh
+static _Atomic unsigned rl_broken;          // pictures of this chain and those before it go on from an order that never ran: the network has to start afresh
 static _Atomic int rl_under_way;            // pictures in the line
 
 static int rl_wait(WinMacRedJob *a, double until)
@@ -107,7 +106,7 @@ static int rl_wait(WinMacRedJob *a, double until)
 }
 static void rl_breaks(unsigned chain)
 {
-    if (chain > rl_broken) { rl_broken = chain; atomic_store(&rl_broken_told, chain); }
+    if (chain > atomic_load(&rl_broken)) atomic_store(&rl_broken, chain);     // whoever has the turn alone
 }
 static void rl_goes(WinMacRedJob *a, id<MTLCommandBuffer> act)
 {
@@ -129,7 +128,7 @@ static void rl_run(WinMacRedJob *a)
     if (a->act && there && a->good()) {
         const int before = rl_last ? rl_wait(rl_last, until) : 1;
         if (before < 0) rl_breaks(rl_last->chain);
-        if (before && a->chain > rl_broken) {
+        if (before && a->chain > atomic_load(&rl_broken)) {
             rl_last = a;
             const double from = rl_now();
             if (a->sends) a->sends();

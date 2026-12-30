@@ -66,11 +66,11 @@ static u64 texture_(MTLPixelFormat format, u64 w, u64 h)
     CHECK(a.ok);
     return a.handle;
 }
-static u64 color, depth_, motion, scaled, pictures[2], hud;
+static u64 color, depth_, motion, scaled, pictures[3], hud, last_serials[3];
 static struct new_buffer_args up;
 static int nr;                              // of the title's picture; its colour is level(nr)
 static int level(int n) { return 40 + n * 20 % 160; }
-static int first_of_run, seen_before;
+static int first_of_run, seen_before, title_us = 6000;
 enum { NO_HUD, OWN_PLANE, IN_PICTURE };         // the HUD: none, in a plane of its own, or drawn into the picture behind a copy of the scene (fg-ui-split.h)
 static void picture_(int with_hud)
 {
@@ -83,7 +83,10 @@ static void picture_(int with_hud)
         const u64 whole = at + 65536 * 4 * 8;
         uint32_t *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
         if (with_hud == IN_PICTURE) for (int i = 0; i < W * H; i++) l[i] = i % W < 32 && i / W < 32 ? 0xfffa140au : c[i];
-        const u64 to = pictures[n & 1];
+        const u64 to = pictures[n % 3];
+        // As a title does with its swap chain: it draws there again when the GPU is through with what it drew there last.
+        struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
+        call(8, &before);
         words_n = 0;
         PUT(K_TEMPORAL_UPSCALE, color, depth_, motion, 0, 0, scaled, (u64)IW | (u64)IH << 32, (u64)W | (u64)H << 32, (u64)IW | (u64)IH << 32, 0,
             bits(1, 1), bits(1, 0), 0x8ull, bits(0.1f, 1000), bits(60, 1.0f / 30));
@@ -98,13 +101,14 @@ static void picture_(int with_hud)
         struct submit_args s = { .stream = (u64)(uintptr_t)words, .words = words_n };
         call(7, &s);
         CHECK(s.ok, "stopped at word %llu", s.bad);
+        last_serials[n % 3] = s.serial;
         if (with_hud == IN_PICTURE) fg_composite_target = OBJ(to);
         struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0 };
         const u64 from = now_ns();
         present(&p);
         CHECK(p.ok, "picture %d was not presented", n);
         CHECK(n < 12 || now_ns() - from < 500000000ull, "the title stood for %.0f ms at picture %d", (now_ns() - from) * 1e-6, n);
-        usleep(6000);
+        usleep((useconds_t)title_us);
     }
 }
 static void begins(void) { first_of_run = nr + 1; }
@@ -176,7 +180,7 @@ int main(void)
         depth_ = texture_(MTLPixelFormatR32Float, IW, IH);
         motion = texture_(MTLPixelFormatRG16Float, IW, IH);
         scaled = texture_(MTLPixelFormatRGBA16Float, W, H);
-        for (int i = 0; i < 2; i++) pictures[i] = texture_(MTLPixelFormatBGRA8Unorm, W, H);
+        for (int i = 0; i < 3; i++) pictures[i] = texture_(MTLPixelFormatBGRA8Unorm, W, H);
         hud = texture_(MTLPixelFormatBGRA8Unorm, W, H);
         // The HUD: a square in the corner, and nothing else.
         uint32_t *c = (uint32_t *)(uintptr_t)up.cpu;
@@ -199,6 +203,34 @@ int main(void)
         begins(); for (int i = 0; i < 150; i++) picture_(0);
         int made = looks("AMD Redstone", 0, 1);
         CHECK(made > 120, "%d made", made);
+        if (redstone_neural_asked()) {
+            // Both networks on the Neural Engine, played by the stand-in's sleep.
+            stub.neural = 1;
+            stub.network_us = 1000;
+            title_us = 25000;
+            begins(); for (int i = 0; i < 100; i++) picture_(1);
+            made = looks("over the Neural Engine", 1, 1);
+            CHECK(made > 70 && rn_ever, "%d made", made);
+            // Networks that take far longer than there is time for, without having said so: made ones are left out, the title's own never wait, and the
+            // GPU has the next ones.
+            stub.slow_us = 40000;
+            begins(); for (int i = 0; i < 40; i++) picture_(1);
+            looks("networks that take 80 ms", 1, 1);
+            stub.slow_us = 0;
+            begins(); for (int i = 0; i < 60; i++) picture_(1);
+            made = looks("the GPU behind that", 1, 1);
+            CHECK(made > 40, "%d made", made);
+            usleep(5000000);
+            begins(); for (int i = 0; i < 40; i++) picture_(1);
+            looks("tried again behind a break", 1, 1);
+            stub.breaks = 1;
+            begins(); for (int i = 0; i < 40; i++) picture_(1);
+            made = looks("the Neural Engine refuses", 1, 1);
+            CHECK(made > 30 && rn_turn.never, "%d made", made);
+            puts("redstone-present: PASS over the Neural Engine");
+            fflush(NULL);
+            _exit(0);
+        }
         begins(); for (int i = 0; i < 100; i++) picture_(1);
         made = looks("with a HUD of its own", 1, 1);
         CHECK(made > 90, "%d made", made);
@@ -256,5 +288,11 @@ OBJC
     -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$ROOT/tools/macos/tests" -I"$ROOT" \
     -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
     -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/test"
-WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_REDSTONE_FG=1 WINMAC_METAL_FPS_OVERLAY=0 WINMAC_METAL_PRESENT_FILTER=metalfx WINMAC_METALFX_FG_UI_SPLIT=1 WINMAC_METAL_NO_APP_NAP=0 "$TMP/test" 2> "$TMP/log" || { tail -40 "$TMP/log"; exit 1; }
-grep -E 'Redstone|MetalFX makes' "$TMP/log" || true
+run() {
+    env WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_REDSTONE_FG=1 WINMAC_METAL_FPS_OVERLAY=0 WINMAC_METAL_PRESENT_FILTER=metalfx WINMAC_METALFX_FG_UI_SPLIT=1 WINMAC_METAL_NO_APP_NAP=0 "$@" "$TMP/test" 2> "$TMP/log" || { tail -40 "$TMP/log"; exit 1; }
+    [ -z "${SHOW_LOG:-}" ] || grep -E 'Redstone|MetalFX makes|Validation' "$TMP/log" || true
+}
+run
+run WINMAC_REDSTONE_NEURAL=1
+grep -q 'computes on the graphics chip again, for 5 s' "$TMP/log" || { echo "late networks kept the pictures"; exit 1; }
+grep -q 'for good: the Neural Engine says: the test wants it' "$TMP/log" || { echo "a network that failed kept the pictures"; exit 1; }
