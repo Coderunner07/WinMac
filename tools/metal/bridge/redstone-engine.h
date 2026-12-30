@@ -16,7 +16,7 @@
 
 namespace rsengine {
 
-enum { VERSION = 1 };
+enum { VERSION = 2 };
 
 class Engine {
 public:
@@ -25,13 +25,14 @@ public:
     Engine &operator=(const Engine &) = delete;
     // After the graphics chip has let go of the surfaces. The library itself stays: macOS does not unload Objective-C.
     ~Engine() { if (it) close(it); }
+    bool share = false;             // to be said before open: two models use the same memory, one after the other. For Apple family 10 (M5) alone. The pictures are the same
 
     // library: the whole path. folder: neural/WIDTHxHEIGHT in Redstone's folder. Takes seconds the first time, so never where somebody waits. untested: for the tests alone, a
     // title only takes models that passed Setup's test on this chip and this macOS.
     bool open(const char *library, const char *folder, unsigned w, unsigned h, bool untested, std::string &why)
     {
 #ifndef __arm64__
-        (void)library; (void)folder; (void)w; (void)h; (void)untested;
+        (void)library; (void)folder; (void)w; (void)h; (void)untested; (void)share;
         why = "under Rosetta macOS gives the Neural Engine to nobody";
         return false;
 #else
@@ -39,13 +40,13 @@ public:
         void *from = library && library[0] == '/' ? dlopen(library, RTLD_NOW | RTLD_LOCAL) : nullptr;
         if (!from) { const char *e = library && library[0] == '/' ? dlerror() : nullptr; why = std::string("its library is not there: ") + (e ? e : "no path"); return false; }
         const auto version = reinterpret_cast<int (*)()>(dlsym(from, "rs_engine_version"));
-        const auto make = reinterpret_cast<void *(*)(const char *, unsigned, unsigned, int, char *, size_t)>(dlsym(from, "rs_engine_open"));
+        const auto make = reinterpret_cast<void *(*)(const char *, unsigned, unsigned, int, int, char *, size_t)>(dlsym(from, "rs_engine_open"));
         close = reinterpret_cast<void (*)(void *)>(dlsym(from, "rs_engine_close"));
         look = reinterpret_cast<IOSurfaceRef (*)(void *, int, unsigned *, unsigned *)>(dlsym(from, "rs_engine_surface"));
         go = reinterpret_cast<int (*)(void *, int, char *, size_t)>(dlsym(from, "rs_engine_run"));
         if (!version || version() != VERSION || !make || !close || !look || !go) { why = "its library is of another version"; return false; }
         char said[400] = "no reason given";
-        it = make(folder, w, h, untested, said, sizeof said);
+        it = make(folder, w, h, untested, share, said, sizeof said);
         if (!it) why = said;
         return it;
 #endif
@@ -75,7 +76,7 @@ private:
 // One that is opened, for whoever shares it, or nothing and `why`. Core ML asks another program of macOS for that, and nobody can take a question back. So a thread of its own asks. Is there no answer
 // after `seconds`, it goes on without the Neural Engine, and should the answer come after all, that thread closes what it got. To close one is a question as well, and the last to let go of it may be
 // the title itself, or who hears that the graphics chip is through: so nobody who lets go waits for it either.
-inline std::shared_ptr<Engine> opened(const char *library, const char *folder, unsigned w, unsigned h, bool untested, double seconds, std::string &why)
+inline std::shared_ptr<Engine> opened(const char *library, const char *folder, unsigned w, unsigned h, bool untested, double seconds, std::string &why, bool share = false)
 {
     struct Opening {
         std::string library, folder, why;
@@ -92,6 +93,7 @@ inline std::shared_ptr<Engine> opened(const char *library, const char *folder, u
     it->w = w;
     it->h = h;
     it->untested = untested;
+    it->engine.share = share;
     it->there = it->over = false;
     pthread_t asks;
     Shared *const its = new Shared(it);

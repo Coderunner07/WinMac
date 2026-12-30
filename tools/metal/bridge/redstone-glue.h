@@ -358,7 +358,7 @@ void open_engine(Pictures &with)
     const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size;
     std::string why;
     // Until this is back there are no made pictures at all, so it has an end. Setup's test opened the same files on this Mac before.
-    with.engine = rsengine::opened(engine_library().c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why);
+    with.engine = rsengine::opened(engine_library().c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why, on_m5());
     if (with.engine) {
         RSSurface surfaces[rsnet::SURFACES];
         for (int i = 0; i < rsnet::SURFACES; i++) surfaces[i].surface = with.engine->surface(i, surfaces[i].w, surfaces[i].h);

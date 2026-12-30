@@ -67,6 +67,15 @@ struct Field {
         memset(CVPixelBufferGetBaseAddress(pixels), 0, bytes());
         return !CVPixelBufferUnlockBaseAddress(pixels, 0);
     }
+    // The memory of another field, which has to be of this shape
+    bool same(const Field &of, const Shape &s)
+    {
+        if (!of.pixels || of.shape.channels != s.channels || of.shape.height != s.height || of.shape.width != s.width) return false;
+        pixels = CVPixelBufferRetain(of.pixels);
+        numbers = of.numbers;
+        shape = s;
+        return true;
+    }
 };
 
 // A field while the processor reads or writes it
@@ -125,12 +134,12 @@ inline std::string refused(double square, double ms, double processor, double pa
 class Networks {
 public:
     // folder: where neural.py wrote the packages of this size. The first time macOS compiles them, and they stay beside the packages as .mlmodelc. Takes a second or two: not
-    // on a thread somebody waits for. on_processor: for tests alone.
-    bool open(NSString *folder, unsigned w, unsigned h, std::string &why, bool on_processor = false)
+    // on a thread somebody waits for. on_processor: for tests alone. share: Flow4 works in the fields of Flow3, which nobody needs any more by then. They hold 32 and 13 channels at the finest size.
+    bool open(NSString *folder, unsigned w, unsigned h, std::string &why, bool on_processor = false, bool share = false)
     {
         for (int p = 0; p < PARTS; p++) {
             @autoreleasepool {
-                if (!one(p, folder, w, h, on_processor, why)) { why = std::string(told(p).name) + ": " + why; return false; }
+                if (!one(p, folder, w, h, on_processor, share && p == Flow4 ? &model[Flow3] : nullptr, why)) { why = std::string(told(p).name) + ": " + why; return false; }
             }
         }
         const Shape s = shape(Look, 0, w, h);
@@ -195,7 +204,7 @@ private:
         return false;
     }
 
-    bool one(int p, NSString *folder, unsigned w, unsigned h, bool on_processor, std::string &why)
+    bool one(int p, NSString *folder, unsigned w, unsigned h, bool on_processor, One *beside, std::string &why)
     {
         NSError *e = nil;
         NSFileManager *files = NSFileManager.defaultManager;
@@ -213,12 +222,12 @@ private:
         NSString *in = @(told(p).in);
         const Shape s = shape(p, 0, w, h);
         if (!fits(m.net.modelDescription.inputDescriptionsByName[in], s, why)) return false;
-        if (!m.in.make(s)) { why = "no memory"; return false; }
+        if (!(beside ? m.in.same(beside->in, s) : m.in.make(s))) { why = "no memory"; return false; }
         NSMutableDictionary *back = [NSMutableDictionary dictionary];
         for (int i = 0; i < 2 && told(p).out[i]; i++) {
             const Shape o = shape(p, p == Look ? i + 1 : 1, w, h);
             if (!fits(m.net.modelDescription.outputDescriptionsByName[@(told(p).out[i])], o, why)) return false;
-            if (!m.out[i].make(o)) { why = "no memory"; return false; }
+            if (!(beside ? m.out[i].same(beside->out[i], o) : m.out[i].make(o))) { why = "no memory"; return false; }
             back[@(told(p).out[i])] = m.out[i].numbers;
         }
         m.how = [MLPredictionOptions new];
@@ -235,12 +244,12 @@ private:
 // The library: nothing in here throws, and every pointer it takes was checked by redstone-engine.h.
 #define RS_ENGINE_API extern "C" __attribute__((visibility("default")))
 RS_ENGINE_API int rs_engine_version(void) { return rsengine::VERSION; }
-RS_ENGINE_API void *rs_engine_open(const char *folder, unsigned w, unsigned h, int untested, char *why, size_t n)
+RS_ENGINE_API void *rs_engine_open(const char *folder, unsigned w, unsigned h, int untested, int share, char *why, size_t n)
 {
     @autoreleasepool {
         std::string wrong;
         auto made = std::make_unique<rsneural::Networks>();
-        if ((untested || rsneural::proven(@(folder), wrong)) && made->open(@(folder), w, h, wrong)) return made.release();
+        if ((untested || rsneural::proven(@(folder), wrong)) && made->open(@(folder), w, h, wrong, false, share)) return made.release();
         snprintf(why, n, "%s", wrong.c_str());
         return nullptr;
     }
