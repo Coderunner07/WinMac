@@ -1,6 +1,7 @@
 #!/bin/sh
 # Synthetic, windowless GPU functional check with independent input and output.
 # 0: FSR 4 works here. Anything else: it does not, and the line "FSR 4 does not work here: ..." says where and why.
+# WINMAC_FSR4_BACKEND=simd checks the path of the M1 to M4 on an M5, WINMAC_FSR4_WAYS the ways through it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)

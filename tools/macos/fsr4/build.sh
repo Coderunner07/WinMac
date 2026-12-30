@@ -31,6 +31,7 @@ fi
 python3 - "$root" "$tmp" "$here" <<'PY'
 import hashlib
 from pathlib import Path
+import re
 import sys
 
 root = Path(sys.argv[1])
@@ -162,10 +163,10 @@ for old, new in [
     if source.count(old) != 1:
         sys.exit("WinMac FSR4 encountered an incompatible runtime layout")
     source = source.replace(old, new)
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[3])
 if v5:
     # WinMac's version of the simdgroup kernels (M1 to M4): the same output byte for byte in less time.
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, sys.argv[3])
     from simd_kernels import patch
     source = patch(source, Path(sys.argv[3]).parents[1] / "metal/fsr4", out)
 start = source.index("    bool run(NSArray<NSString *> *args,")
@@ -175,7 +176,18 @@ source = source[:start] + """    bool run(NSArray<NSString *> *, std::string &er
         return false;""" + source[end:]
 if "NSTask" in source or "executableURL" in source:
     sys.exit("Unexpected external task runner in native FSR runtime")
-path.write_text(source)
+# One place decides which GPUs compute like an M5 (winmac_apple10 below), so that WINMAC_FSR4_BACKEND=simd changes the whole path, not a part of it.
+path.write_text(re.sub(r"\[(\w+) supportsFamily:static_cast<MTLGPUFamily>\(1010\)\]", r"winmac_apple10(\1)", source))
+# WinMac's other forms of the port's steps, each behind a name (WINMAC_FSR4_WAYS). What does not fit this version of the port is left out.
+import inline_steps
+import net
+import ways
+inlined = inline_steps.apply(out, root)
+ways.apply(out, net.apply(out) + (["kernels"] if v5 else []) + [n for n in inlined if n != "wide"])
+with (out / "winmac_ways.h").open("a") as header:
+    header.write(f"#define WINMAC_FSR4_KNOWN_M5 \"{'wide' if 'wide' in inlined else ''}\"\n")
+    if inlined:
+        header.write('#define WINMAC_FSR4_INLINE 1\n#include "inline_steps.h"\n')
 PY
 [ "$check" = 0 ] || exit 0
 
@@ -220,6 +232,9 @@ void winmac_fsr4_prepare(id<MTLDevice> device, NSString *path);
 // innocent victim of another queue's recovery (scheduling history reset), 1 when
 // FSR 4 is disabled for the session.
 int winmac_fsr4_note_cb_error(NSError *error);
+// For tune.sh: from now on these ways (a list of names, "" = the port's own steps). Each list keeps its own history; NULL forgets them all and goes back
+// to the environment. Returns the names that can be tried on this GPU.
+const char *winmac_fsr4_try(const char *ways);
 
 #ifdef __cplusplus
 }
@@ -236,6 +251,61 @@ esac
     -O2 -fvisibility=hidden -I"$tmp" -c -x objective-c++ - -o "$tmp/adapter.o" <<'SOURCE'
 #include "winmac_fsr4.h"
 #include "winmac_version.h"
+#include "winmac_ways.h"
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+
+// Apple family 10 (M5) has INT8 tensor instructions, families 7 to 9 do not: there the port's simdgroup kernels compute the same numbers and take longer.
+// WINMAC_FSR4_BACKEND=simd takes that path on an M5 too, to test it. It is read once: a running game never changes the path.
+static bool winmac_apple10(id<MTLDevice> device) {
+    static const bool simd = [] { const char *e = getenv("WINMAC_FSR4_BACKEND"); return e && !strcmp(e, "simd"); }();
+    return !simd && [device supportsFamily:static_cast<MTLGPUFamily>(1010)];
+}
+
+// WINMAC_FSR4_WAYS=name,name: which of WinMac's own ways through the port's steps to take on families 7 to 9 (ways.py). All of them compute the same
+// picture, and which one is faster only the chip itself can say: tune.sh asks it. `port` takes none. Without the switch the port's own steps run, on
+// family 9 with WinMac's kernels (simd_kernels.py).
+namespace {
+struct WinmacWays {
+    bool given = false, tried = false;      // tried: tune.sh chose the list, not the environment
+    std::string list;
+};
+}
+static WinmacWays winmac_ways_from_environment() {
+    const char *e = getenv("WINMAC_FSR4_WAYS");
+    WinmacWays w;
+    if (e && *e) w.given = true, w.list = e;
+    return w;
+}
+static WinmacWays &winmac_ways() {
+    static WinmacWays ways = winmac_ways_from_environment();
+    return ways;
+}
+static bool winmac_named(const char *list, const char *name) {
+    return ("," + std::string(list) + ",").find("," + std::string(name) + ",") != std::string::npos;
+}
+[[maybe_unused]] static bool winmac_way(const char *name) {
+    static const bool before_m5 = !winmac_apple10(MTLCreateSystemDefaultDevice());
+    return before_m5 && winmac_named(WINMAC_FSR4_KNOWN, name) && winmac_named(winmac_ways().list.c_str(), name);
+}
+// Whose simdgroup kernels (simd_kernels.py): WINMAC_FSR4_KERNELS=winmac or =port, then the list of ways for the Lite model, which is the one tune.sh
+// measures, then the family. The network kernels of net.py take the place of either in the steps they have.
+[[maybe_unused]] static bool winmac_own_kernels(id<MTLDevice> device, bool lite) {
+    const char *whose = getenv("WINMAC_FSR4_KERNELS");
+    if (whose && *whose) return !strcmp(whose, "winmac");
+    // Measured on an M4 Pro (family 9) only: families 7 and 8 keep the port's until asked, or until tune.sh finds these faster there.
+    return lite && winmac_ways().given ? winmac_way("kernels") : [device supportsFamily:MTLGPUFamilyApple9];
+}
+// WINMAC_FSR4_WIDE_POST (on unless 0), family 10: the wide last step (inline_steps.py).
+[[maybe_unused]] static bool winmac_wide_on() {
+    if (winmac_ways().tried) return winmac_named(winmac_ways().list.c_str(), "wide");
+    const char *e = getenv("WINMAC_FSR4_WIDE_POST");
+    return !e || strcmp(e, "0");
+}
+
 #include "fsr411_runtime.h"
 #include <atomic>
 #include <mutex>
@@ -271,8 +341,7 @@ struct State {
             : mode == "full-lossy" ? fsr411::Profile::Lossy : fsr411::Profile::Int8Lite;
         // Apple GPU family 10 (M5) has INT8 tensor instructions. M1 to M4 run the same model through the port's
         // simdgroup kernels. Never Auto: it can fall through to the scalar kernels, far too slow for play.
-        options.backend = [device supportsFamily:static_cast<MTLGPUFamily>(1010)]
-            ? fsr411::Backend::Native : fsr411::Backend::Simd;
+        options.backend = winmac_apple10(device) ? fsr411::Backend::Native : fsr411::Backend::Simd;
     }
 };
 
@@ -498,6 +567,13 @@ int encode(id anycb, id key, id<MTLDevice> device, bool m4, const WinMacFSR4Fram
 #else
         fprintf(stderr, "winmac_fsr4: encoded %s (%s)\n", last.c_str(), s.view.backendLabel.c_str());
 #endif
+        const WinmacWays &ways = winmac_ways();
+        if (ways.given && !ways.tried && s.options.backend == fsr411::Backend::Simd)
+            fprintf(stderr, "winmac_fsr4: ways asked for: %s (this bridge has %s)\n", ways.list.c_str(), WINMAC_FSR4_KNOWN);
+#ifdef WINMAC_FSR4_INLINE
+        if (s.view.winmacInline)
+            fprintf(stderr, "winmac_fsr4: both ends read the color itself%s\n", s.view.winmacWide ? ", wide last step (WINMAC_FSR4_WIDE_POST)" : "");
+#endif
     }
     // A Metal 4 buffer reports through its commit's feedback, which is the caller's.
     if (!m4) [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -511,6 +587,21 @@ int encode(id anycb, id key, id<MTLDevice> device, bool m4, const WinMacFSR4Fram
 void winmac_fsr4_invalidate(void) {
     std::lock_guard<std::mutex> lock(gate);
     if (active) active->view.invalidate();
+}
+
+const char *winmac_fsr4_try(const char *ways) {
+    std::lock_guard<std::mutex> lock(gate);
+    static std::map<std::string, std::unique_ptr<State>> resting;
+    if (ways) {
+        resting[winmac_ways().list] = std::move(active);
+        winmac_ways() = {true, true, ways};
+        active = std::move(resting[ways]);
+    } else {
+        resting.clear();
+        active.reset();
+        winmac_ways() = winmac_ways_from_environment();
+    }
+    return winmac_apple10(MTLCreateSystemDefaultDevice()) ? WINMAC_FSR4_KNOWN_M5 : WINMAC_FSR4_KNOWN;
 }
 
 int winmac_fsr4_note_cb_error(NSError *error) {
