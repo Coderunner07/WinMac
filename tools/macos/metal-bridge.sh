@@ -850,6 +850,23 @@ static CGSize fit_layer(void)
     return size;
 }
 
+// The look at the window's size every 30 pictures waits 100 ms for the main thread at most. With no end to the wait the
+// title stood still for good after a return to its full-screen window (M5 Pro, ARM64 Wine): its presenting thread was in
+// `present` with `refit` set. One look at a time is asked for; a late one is done when the main thread gets to it.
+static void refit_layer(void)
+{
+    static _Atomic int asked;
+    if (atomic_exchange(&asked, 1)) return;
+    dispatch_semaphore_t fitted = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        fit_layer_main();
+        atomic_store(&asked, 0);
+        dispatch_semaphore_signal(fitted);
+    });
+    if (dispatch_semaphore_wait(fitted, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)))
+        fprintf(stderr, "winmac_metal: the main thread did not look at the window's size within 100 ms; going on without it\n");
+}
+
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
 // frees it from the pointer
 // (CGAssociateMouseAndMouseCursorPosition), so event.deltaX/deltaY give relative motion with no screen edge; F6,
@@ -2360,7 +2377,7 @@ static NTSTATUS present(void *p)
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        if (a->refit) refit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
