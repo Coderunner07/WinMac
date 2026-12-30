@@ -717,6 +717,17 @@ struct LauncherTests {
         try fm.removeItem(at: runtime.appendingPathComponent("build"))
         precondition(!Settings.fsrInstalled(root: repo))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        // What the install measured on this chip takes the place of the general hint. Another chip's numbers do not.
+        precondition(Settings.fsrCost(root: repo, chip: "Apple M1") == nil)
+        try #"{"chip": "Apple M1", "metalfx": {"fsr4_ms": 6.04, "metalfx_ms": 1.5}}"#
+            .write(to: repo.appendingPathComponent("target/metal-fsr4/fsr4-ways.json"), atomically: true, encoding: .utf8)
+        precondition(Settings.fsrCost(root: repo, chip: "Apple M2") == nil)
+        let fsrCost = Settings.fsrCost(root: repo, chip: "Apple M1")
+        precondition(fsrCost?.contains("FSR 4 Lite takes 6.0 ms of GPU time a frame, MetalFX temporal 1.5 ms") == true)
+        precondition(settings.upscalerHint(fsrInstalled: true, fsrCost: fsrCost) == upscaler.hint)
+        Settings.fsrNative = false
+        precondition(settings.upscalerHint(fsrInstalled: true, fsrCost: fsrCost) == upscaler.hint + fsrCost!)
+        Settings.fsrNative = true
         // The reduced-grid choices need the port's v4.7 release: an install of v3.2 lists them as needing a reinstall.
         precondition(!Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true, reducedGrid: false).hasSuffix("(reinstall FSR 4)"))

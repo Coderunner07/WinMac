@@ -101,7 +101,7 @@ struct OptionRow: View {
         switch option.id {
         case "RAYS": s.settings.lightingHint
         case "WINMAC_CONSOLE": s.settings.consoleHint
-        case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+        case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled, fsrCost: s.fsrCost)
         case wineRuntime.id: s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, outdated: s.arm64Outdated)
         default: option.hint
         }
@@ -227,7 +227,7 @@ private struct Explanation: View {
         switch option?.id {
         case "RAYS": s.settings.lightingHint
         case "WINMAC_CONSOLE": s.settings.consoleHint
-        case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled)
+        case upscaler.id: s.settings.upscalerHint(fsrInstalled: s.fsrInstalled, fsrCost: s.fsrCost)
         case wineRuntime.id: s.settings.runtimeHint(arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch, outdated: s.arm64Outdated)
         default: option.flatMap { $0.hint.isEmpty ? nil : $0.hint }
         }

@@ -170,10 +170,20 @@ if [ "$cc" = none ] || [ -x "$cc" ]; then
     # The bridge reads this folder at run time: the launchers and the updater take it from here.
     printf '%s\n' "$root" > "$repo/target/metal-fsr4/fsr4-root"
 fi
+# Apple families 7 to 9 (M1 to M4): which of WinMac's own forms of the network's steps are faster on this very chip, and what FSR 4 costs more than
+# MetalFX temporal here. The picture is the same either way, so nothing that goes wrong here stops the installation: FSR 4 then computes as it comes.
+ways="$repo/target/fsr4-ways.json"
+rm -f "$ways" "$repo/target/metal-fsr4/fsr4-ways.json" "$repo/target/metal-arm64-fsr4/fsr4-ways.json"
+echo "fsr4: measuring FSR 4 on this chip (M1 to M4 only, a few seconds)"
+WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$root" sh "$here/tune.sh" "$ways" >"$repo/target/fsr4-tune.log" 2>&1 ||
+    echo "fsr4: that did not work (target/fsr4-tune.log); FSR 4 computes as it comes" >&2
+if [ -s "$ways" ] && [ -d "$repo/target/metal-fsr4" ]; then cp -f "$ways" "$repo/target/metal-fsr4/fsr4-ways.json"; fi
 if [ -x "$arm64_cc" ] && { [ -d "$repo/target/metal-arm64" ] || [ -x "$repo/target/wine-arm64/bin/wine" ] || [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine" ]; }; then
     WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-arm64-fsr4" "$arm64_cc"
     printf '%s\n' "$root" > "$repo/target/metal-arm64-fsr4/fsr4-root"
+    [ ! -s "$ways" ] || cp -f "$ways" "$repo/target/metal-arm64-fsr4/fsr4-ways.json"
 fi
+if [ -s "$ways" ]; then sh "$here/chosen.sh" "$ways" "$root" 1920x1080 2>&1 >/dev/null | sed 's/^WinMac: /fsr4: /'; fi
 case " $modes " in *" lite-rg "*) ;; *) echo "fsr4: this is the port's v3.2 release, without the reduced-grid modes (lite-rg, full-rg) of v4.7" ;; esac
 # A copy from before stays where it is: the other folder may be the port's own app's.
 old="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v3.2"

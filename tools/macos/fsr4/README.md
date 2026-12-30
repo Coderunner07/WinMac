@@ -37,10 +37,16 @@ Rosetta and a finished `./setup.sh`. It
    `WINMAC_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
-3. runs `smoke.sh` for each mode on this Mac's GPU;
+3. runs `smoke.sh` for each mode on this Mac's GPU. Where a model does not work
+   the log's line `FSR 4 does not work here: ...` says at which of the six
+   pictures and why, also when Metal itself ends the test (code 134);
 4. builds the bridge with the adapter into `target/metal-fsr4`
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
-   `target/metal` is not touched and needs none of this.
+   `target/metal` is not touched and needs none of this;
+5. on M1 to M4 (Apple families 7 to 9), measures which forms of FSR 4's steps
+   are faster on this very chip ([below](#our-own-ways-on-m1-to-m4)), and what
+   FSR 4 costs more than MetalFX temporal. An update of WinMac keeps that
+   result; run this script again to measure anew.
 
 If every model fails its check the script stops with the reason and builds
 no bridge, so what was installed before stays as it was.
@@ -162,6 +168,72 @@ took 45.0 ms with the port's kernels and 43.6 ms with these. Families 7 and 8
 `WINMAC_FSR4_KERNELS=winmac` tries these there, `=port` runs the port's own on
 any of them. A run logs
 `FSR simd kernels: WinMac's` with the number of layers that round in float.
+
+### Our own ways on M1 to M4
+
+`net.py`, `ways.py` and `inline_steps.py` put other forms of the port's steps
+into the temporary copy that `build.sh` makes, for the Lite model (`lite`). All
+of them compute the same picture. Each has a name:
+
+| Name | What it does |
+| :-- | :-- |
+| `out_tile` | The last step reads the prepared color once a group, not nine times a pixel. The port has this and uses it on the M5 only |
+| `in_tile` | The same for the first network step |
+| `in_once` | One walk over the picture for the check of the color and the brightness of the tiles, where the port has three; no copy of color and depth |
+| `in_direct` | Both tiled steps prepare the color while they load it, so there is no picture with the prepared color (16 bytes a pixel) |
+| `netfp` | Our own kernels for the network: they round in FP32 and have the power of two of each step in the weights |
+| `net7` | `netfp`, and seven matrix products instead of eight wherever pairs of 8x8 blocks meet (Strassen's way) |
+| `netds` | `netfp`, and step 4 is computed inside step 1. The tensor between them is not read again and one dispatch goes away |
+| `netdirect` | `netfp` without threadgroup memory |
+| `kernels` | WinMac's version of the port's kernels (the section above). Where a `net` name is chosen too, that one computes the steps it has (1, 2, 3 and 13, with `netds` also 4), and `kernels` the rest: no step gets both |
+
+`WINMAC_FSR4_WAYS=in_once,in_direct,net7` takes these three, and `port` none.
+Unset, the port's own steps run, on M3 and M4 with WinMac's kernels. On an M5
+the list does nothing unless `WINMAC_FSR4_BACKEND=simd` is set, which makes it
+compute like an M1 to M4, to test this. `WINMAC_FSR4_KERNELS` still wins over
+the list. With the port's v3.2 release none of the names is there, with v4.8
+`in_direct` is missing (v4.8 is not tested with these names here).
+
+Which names are faster differs from chip to chip: they use more registers or
+more memory of a group. So the Mac measures it. `tune.sh RESULT.json` builds the
+same adapter and computes a made-up scene from 1280 x 720 to 1920 x 1080 through
+the bridge's Metal 4 entry, each name in turns with the port's own way. A name
+is chosen if it is more than 1 % faster and more than twice the spread, on top
+of the names already chosen, and if 36 pictures are the same byte for byte. If
+something else disturbs the GPU, an unclear answer is measured again. The choice
+is then compared once more from 2560 x 1440 to 3840 x 2160, where the port has
+other programs. If it is not faster there, or one of twelve pictures differs,
+the game gets it at outputs up to 1920 x 1080 only.
+
+The result is `target/metal-fsr4/fsr4-ways.json`. `repro-native.sh` reads it
+(`chosen.sh`) and sets `WINMAC_FSR4_WAYS`, unless you did. A result of another
+chip or of another version of the port is ignored. It also holds what MetalFX
+temporal takes on the same pictures; the log of a start and the hint of the
+app's Upscaler menu say both. Which upscaler is the default does not follow
+from it.
+
+The comparison of the pictures is no formality. `in_tile` and `in_direct` do the
+arithmetic of the port in another program with fast math, and the compiler of a
+chip may round it in another way there. The `net` names work with whole numbers,
+so they give the same bytes with every compiler: the adapter proves from the
+weights at hand that no sum leaves the 24 bits FP32 holds exactly. If that
+fails, or a kernel does not compile, the port's own steps stay.
+
+These have been run on an M5 Pro with `WINMAC_FSR4_BACKEND=simd` only, never on
+an M1, M2, M3 or M4.
+
+### The wide last step on M5
+
+On Apple family 10 (M5) FSR 4 Lite computes its last step in pieces of 64 x 16
+pixels on the matrix unit instead of 16 x 16, and neither end of the network
+needs the picture with the prepared color. `inline_steps.py` makes both steps
+from the texts that the port's own tools left in its build folder; it only reads
+them, checks their checksums and puts the result into the adapter. The picture
+is the same byte for byte. It takes a render size of at most two thirds of the
+output (Quality, 67%, and below), an output whose width is a multiple of 64, and the port's v4.7
+release; otherwise the port's own step runs. The GPU is asked once whether it
+lays the product out as the step expects. A run that uses it logs `both ends read the color itself, wide last step`.
+On by default, measured on an M5 Pro only; `WINMAC_FSR4_WIDE_POST=0` turns it off.
 
 The pikandchute crossover-v4.8 port, which `build.sh` also recognises, and a
 Series X route to this path are not set up here.
