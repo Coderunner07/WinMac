@@ -1028,8 +1028,8 @@ static BOOL present_mtl4_body_impl(
         // One without the network behind pictures that are still in the line. It is kept as well: it is shown in its turn, and the title may draw
         // to its own texture again before that. And MetalFX has no turn yet: its way has waits between the queues, which must not meet the line.
         atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
-        rs_taken = rl_place_free(-1, -1);
-        if (src && pipeline) rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, NO, NO, frame_id, q4);
+        rs_taken = src && pipeline ? rs_place_soon() : -1;
+        if (rs_taken >= 0) rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, NO, NO, frame_id, q4);
     }
     if (rs.ours) {
         present_src = rs.real;

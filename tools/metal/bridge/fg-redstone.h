@@ -31,6 +31,7 @@ struct rs_place {
     struct rs_texture overlay;              // the title's HUD where that has a plane of its own. It draws the next one there while this one may still wait for its turn
 };
 // All under submit_lock.
+enum { RS_IN_LINE = 3 };
 static struct rs_place rs_places[RL_PLACES];
 static struct rs_texture rs_out[RL_OUTS], rs_row[RL_OUTS][2];     // the one in the middle; and those beside it, with more than one made picture ahead of a real one
 static struct rs_texture rs_laid[RL_OUTS][PLAN_MOST];              // each of them with the HUD on top
@@ -128,6 +129,8 @@ static id<MTLComputePipelineState> rs_lay_program(void)
 static BOOL rs_take_place(NSUInteger w, NSUInteger h, NSMutableArray *keep, id<MTLTexture> __strong *depth, id<MTLTexture> __strong *motion)
 {
     if (fg_ui_split_enabled) rs_lay_program();
+    // With so many in the line the network is behind: one more would only wait there, and keep two places meanwhile.
+    if (atomic_load(&rl_under_way) >= RS_IN_LINE) return NO;
     if (rs_taken < 0) rs_taken = rl_place_free(rs_before, -1);
     if (rs_taken < 0) return NO;
     struct rs_place *p = &rs_places[rs_taken];
@@ -480,6 +483,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     j->limit = mtl4_wait_secs();
     // So long the title's own is held up at the most: one picture of the title's. An order that takes longer than that never keeps up anyway.
     j->most = fmin(fmax(fg_ema_dt, 1 / 60.0), 0.05);
+    j->due = rs_late && t->real_at > 0 ? t->real_at - 0.002 : 0;
     j->act = cb;
     j->makes = n > 0;
     j->chain = rs_chain;
@@ -521,6 +525,16 @@ static BOOL rs_settled(double seconds)
         if (rl_now() >= until) return NO;
     }
 }
+// A place for a picture that has to wait in the line. It must not wait in the title's own texture: the title draws there again, and then a later
+// picture shows too early. So with all of them taken the title waits for one, for one picture of its own at the most. -1: there is none.
+static int rs_place_soon(void)
+{
+    const double until = rl_now() + fmin(fg_ema_dt, 1 / 30.0);
+    for (;; al_sleep(0.0002)) {
+        const int at = rl_place_free(-1, -1);
+        if (at >= 0 || rl_now() >= until) return at;
+    }
+}
 // With every present, ahead of asking for something to draw to: the made ones that were shown since the last, for the counter of this
 // thread; and how this one goes to the window. Returns whether a made picture can come ahead of it at all: not while the last one is still on
 // its way over the Neural Engine. `mine`: the Metal 4 presenter shows it.
@@ -555,12 +569,13 @@ static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong 
     if (!rs_late) return NO;
     int bare = 0;
     if (want) rs_two = rp_two(asked, &bare);
-    const u64 lets = fl_lets(bare);
+    const double until = fl_until(asked * 1e-9);
+    const u64 lets = fl_lets(bare, until);
     const int made = !want || !rs_two ? 0 : rs_two > 1 ? rs_two : 1, all = made > 1 ? made + 1 : 2;
     NSMutableArray *const onto = [NSMutableArray new];
-    for (int i = 0; i < made; i++) { id<CAMetalDrawable> const d = fl_next(all); if (d) [onto addObject:d]; else break; }
-    if (made > 1 && (int)onto.count < made) [onto removeAllObjects];
-    *real = fl_next(all);
+    // A made one is worth no waiting beyond that, and gives back what it has: the title's own needs it.
+    for (int i = 0; i < made; i++) { id<CAMetalDrawable> const d = fl_next(all, until, 0); if (d) [onto addObject:d]; else { [onto removeAllObjects]; break; } }
+    *real = fl_next(all, until, 1);
     rs_onto = onto;
     rs_held = now_ns() - asked;
     if (rs_choice.wanted) rn_paced(asked, rs_held - lets);

@@ -11,6 +11,7 @@ clang -std=c11 -O1 -Wall -Werror -Wno-unused-function -fsanitize=bounds -fsaniti
 #include <stdlib.h>
 #include "tools/metal/bridge/redstone-pacing.h"
 #include "tools/metal/bridge/anti-lag.h"
+#include "tools/metal/bridge/redstone-choice.h"
 
 // `step`, `least`: what macOS says of a screen. What it does: it changes at multiples of `real` (0: at any time), a picture shows `way` after it is done at
 // the soonest, and is given back `back` before the one after it shows. `later`: a time asked for comes one whole picture later (in a window). `asked`: that long
@@ -138,11 +139,13 @@ typedef struct {
     int spurt;                  // every so many pictures its clock holds one back for half a picture, and the next three each come a sixth of one sooner
     int ramp;                   // it goes from the one rate to the other little by little, and back
     double less;                // the plan is told a pace that is short of the title's by so much of it
+    double lies;                // the network's order lies up to so long behind work of the title's next picture before the GPU has time for it, and nobody knows for how long
+    int line;                   // who makes the next one is up to redstone-choice.h, with what the line gives up (redstone-line.h): 1 with the time the plan has for the real one, 2 without
 } Title;
 // real ones a second, and all; ms from the call to the screen, in the first third of the time and in the last; ms between two pictures at the most, and how uneven; made ones left out a second; how often their number changed
 // how long after the call the first made one shows; how far what is seen on a made one is from where it belongs at that time, on average (nothing, where fewer than half were in a row); and how often the first one did
 // without the networks
-typedef struct { double rate, all, first, last, most, uneven, left; int changes; double soon, beside; int quick; double shift; int late; double jerk, leap, wide; } Row;       // and what the plan takes for the window's doing in the end, ms, and how many made ones were planned for a time at which they were not done
+typedef struct { double rate, all, first, last, most, uneven, left; int changes; double soon, beside; int quick; double shift; int late; double jerk, leap, wide; int gave, swaps; } Row;       // and what the plan takes for the window's doing in the end, ms, and how many made ones were planned for a time at which they were not done
 // `jerk`: from one picture to the next the world goes on by the title's clock and the screen by its own. How far these are apart, on average, ms; `leap`: the same from one real one to the next, at the most. `wide`: how many pictures a
 // second stand for more than one and a half of the screen's.
 static int blindfold;                   // the rule is told that every picture showed when it was to
@@ -174,6 +177,12 @@ static Row row(Title t, Screen s, int most, double seconds)
     static char unknown[ALL];
     memset(unknown, 0, sizeof unknown);
     seed = 7;
+    struct rs_choice choice = RS_CHOICE_INIT;
+    const struct rs_size size = { 80, 2304, 1440, 1536, 960 };
+    char said[400];
+    int gave = 0, swaps = 0;
+    rs_choose(&choice, 1);
+    rs_next(&choice, 0, size, 1, "", said, sizeof said);
     for (int i = 0; i < ALL && tick < 1 + seconds; i++) {
         const double rate = t.ramp ? t.rate + (t.then - t.rate) * fabs(fmod(tick / t.turn, 2) - 1) : t.then > 0 && fmod(tick, 2 * t.turn) > t.turn ? t.then : t.rate;
         tick += 1 / rate + (t.spurt && i % t.spurt < 4 ? (i % t.spurt ? -.5 / 3 : .5) / rate : 0) + (t.hitch && i % t.hitch == t.hitch - 1 ? t.stop > 0 ? t.stop : .040 : 0);
@@ -193,18 +202,30 @@ static Row row(Title t, Screen s, int most, double seconds)
         const double given = returned + .0005, begun = fmax(ready, given);
         if (began > 0 && begun - began < .5) pace = pace > 0 ? pace + .2 * (begun - began - pace) : begun - began;
         began = begun;
-        const double act = begun + .0005, done = t.nets > 0 ? fmax(act, engine) + t.nets * (1.05 + .15 * even()) + .0015 : begun + .002;
+        const double ahead = t.lies > 0 ? t.lies * fabs(even()) : 0;       // (the other cases keep their numbers)
+        const double act = begun + .0005, done = t.nets > 0 ? fmax(act, engine) + t.nets * (1.05 + .15 * even()) + .0015 + ahead : begun + .002 + ahead;
         engine = done;
-        plan.sure = t.nets > 0 ? act + t.nets * 1.05 + .0025 : 0;
+        plan.sure = t.nets > 0 && !(t.lies > 0) ? act + t.nets * 1.05 + .0025 : 0;
         p->early = t.nets > 0 && t.first > 0 ? act + t.first : 0;
         plan.sure_took = (plan.took > 0 ? plan.took : 1 / 30.0) * (1 - t.less);
-        const int planned = !unknown[i] && plan_pair(&plan, p, called, returned - called + (t.amiss && i % t.amiss >= t.amiss - 5 ? .5 / t.rate : 0), !many, !i), row = p->row, made = !many ? 0 : !row ? 1 : t.none && i % t.none == t.none - 1 ? (p->n = 0) : p->n, lost = t.lost && i % t.lost == t.lost - 1;
+        const int planned = !unknown[i] && plan_pair(&plan, p, called, returned - called + (t.amiss && i % t.amiss >= t.amiss - 5 ? .5 / t.rate : 0), !many, !i), row = p->row, made = !many ? 0 : !row ? 1 : t.none && i % t.none == t.none - 1 ? (p->n = 0) : p->n, broken = t.lost && i % t.lost == t.lost - 1;
         p->given = given;
         p->begun = begun;
         p->ready = done;
         if (called > BEGINS && row && p->n && p->at[p->quick ? p->n - 1 : 0] < done) late++;
+        // What the line (redstone-line.h) or the turn on the Neural Engine (redstone-turn.h) gives up, and whose turn it is for that.
+        const double waits = t.nets > 0 ? planned ? plan_last(&plan, p->real) : 1e9
+                                        : fmax(begun + fmin(fmax(1 / t.rate, 1 / 60.0), .05), t.line == 1 && planned ? fmin(plan_ask(p, p->real) - .002, begun + .1) : 0);
+        const int too_late = t.line && made && done > waits, lost = broken || too_late;
+        if (t.line && called > BEGINS) {
+            const int who = choice.makes;
+            gave += too_late;
+            if (made && !(t.nets > 0) && who == RS_REDSTONE) rs_went(&choice, called, too_late ? RS_TOO_LATE : RS_WELL, said, sizeof said);
+            rs_next(&choice, called, size, 1, "", said, sizeof said);
+            swaps += choice.makes != who;
+        }
         p->soon = p->quick ? act + t.first * (1.05 + .1 * even()) : 0;
-        const double own = chip = t.nets > 0 ? fmax(act, p->soon) + .0003 : done + .0003;      // the chip is done with the title's own picture
+        const double own = chip = t.nets > 0 || t.lies > 0 ? fmax(act, p->soon) + .0003 : done + .0003;      // the chip is done with the title's own picture
         chip += t.each * (row ? p->n : made);
         const double was = world, now = world = t.bound ? called : tick;            // where the world is on this one
         if (p->quick && called > BEGINS) quicks++;
@@ -252,7 +273,7 @@ static Row row(Title t, Screen s, int most, double seconds)
         const int third = (int)((called - BEGINS) * 3 / (seconds + 1 - BEGINS));
         if (third != 1) { sum[third > 1] += real - called; n[third > 1]++; }
     }
-    return (Row){ reals / (to - from), all / (to - from), sum[0] / n[0] * 1e3, sum[1] / n[1] * 1e3, longest * 1e3, uneven / reals * 1e3, left / (to - from), changes, soon / fmax(1, firsts) * 1e3, 2 * seen < firsts ? 0 : beside / fmax(1, seen) * 1e3, quicks, plan.shift * 1e3, late, jerk / jerks * 1e3, leap * 1e3, wide / (to - from) };
+    return (Row){ reals / (to - from), all / (to - from), sum[0] / n[0] * 1e3, sum[1] / n[1] * 1e3, longest * 1e3, uneven / reals * 1e3, left / (to - from), changes, soon / fmax(1, firsts) * 1e3, 2 * seen < firsts ? 0 : beside / fmax(1, seen) * 1e3, quicks, plan.shift * 1e3, late, jerk / jerks * 1e3, leap * 1e3, wide / (to - from), gave, swaps };
 }
 
 static int bad;
@@ -537,6 +558,20 @@ static void rows(void)
         holds(r.late <= as_ever.late, "made pictures are planned for a time at which they are not done", between[what], on.name, most, r, as_ever);
         holds(r.shift < 1, "what waits ahead is taken for the window's doing", between[what], on.name, most, r, as_ever);
         holds(r.uneven < .25 && r.last < as_ever.last + 13, "it does not find back", between[what], on.name, most, r, as_ever);
+    }
+    // A heavy scene of a real drive: the title keeps the GPU busy for 40 ms and shows 23 pictures a second, the networks take 6.3 ms on the Neural Engine or 2 on the GPU, and what the GPU has of the title's next picture
+    // may lie ahead of our orders: nothing, a part of it (15 ms), all of it, or that and half of the one behind it. MetalFX may not get the pictures for that and give them back.
+    // How many there are may not go to and fro either, where a part of it lies ahead. With all of it, by chance between 0 and 40 ms, nobody can plan three or four on the Neural Engine's way: that is only shown.
+    for (int s = 0; s < 3; s++) for (int most = 1; most <= 3; most++) for (int nets = 0; nets < 2; nets++) for (int lies = 0; lies < 4; lies++) for (int line = 1; line <= 2; line++) {
+        const Title t = { .bound = 1, .rate = 23, .chip = .0405, .wild = .1, .each = .0012, .nets = nets ? .0063 : 0, .first = nets ? .0015 : 0, .any = 1, .lies = (const double[4]){ 0, .015, .040, .060 }[lies], .line = line };
+        const Row r = row(t, fast[s], most, 60);
+        char title[100];
+        snprintf(title, sizeof title, "23 a second, 40 ms on the GPU, networks on the %s, %.0f ms of the title's ahead%s", nets ? "Neural Engine" : "GPU", t.lies * 1e3, line == 2 ? ", nobody planned" : "");
+        if (getenv("SHOW")) printf("%-28s %-92s %d: %5.1f of %5.2f, real %5.1f, %d changes, %d given up, %d times another maker heavy\n", fast[s].name, title, most + 1, r.all, r.rate, r.last, r.changes, r.gave, r.swaps);
+        if (line == 2) continue;                    // only shown: that is WINMAC_FG_LATE=0
+        if (lies < 2) holds(r.changes <= 1, "it goes to and fro", title, fast[s].name, most, r, r);
+        holds(!r.swaps, "MetalFX gets the pictures without need", title, fast[s].name, most, r, r);
+        if (lies < 2) holds(r.all > (most + 1) * r.rate * .95, "made pictures are missing", title, fast[s].name, most, r, r);
     }
 }
 static void check(int good, const char *what, const char *screen, double rate, Result r, Result other)
