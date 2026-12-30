@@ -118,6 +118,9 @@ struct CatalogueTests {
             s.choose("WINMAC_METALFX_FG", "1"); s.choose("WINMAC_VIGNETTE", "1")
             s.choose("WINMAC_METAL_PRESENT_FILTER", "linear"); s.choose("WINMAC_DRAW_SCALE", "0.5")
             precondition(wins() == ["present_filter", "detail_distance", "mouse_speed"], "\(wins())")
+            // AMD Redstone chosen in the launcher beats it as well.
+            s.choose("WINMAC_METALFX_FG", "3")
+            precondition(!wins().contains("frame_generation"))
             // The same value on both sides is no conflict.
             s.choose("WINMAC_METAL_PRESENT_FILTER", "nearest"); s.choose("WINMAC_DRAW_SCALE", "1.0"); s.choose("WINMAC_MOUSE_SENS", "3")
             precondition(wins().isEmpty, "\(wins())")
@@ -126,6 +129,11 @@ struct CatalogueTests {
             precondition(cleared == text.replacingOccurrences(of: "present_filter = Nearest ;", with: "present_filter = default ;")
                 .replacingOccurrences(of: "= 3x", with: "= default"), cleared)
             precondition(F10.setting(cleared, ["present_filter": "Nearest", "mouse_speed": "3x"]) == text, "Undo gives the same file")
+        }
+        // F10's maker of frames counts while the launcher's is at its default. "on" of an older file is MetalFX.
+        for (word, chosen) in ["Redstone": "AMD Redstone", "off": "Off", "MetalFX": nil, "on": nil] as [String: String?] {
+            let wins = F10.wins(F10.read("frame_generation = \(word)\n"), over: Settings(), in: c)
+            precondition(wins.map(\.chosen) == (chosen.map { [$0] } ?? []) && wins.allSatisfy { $0.asked == "MetalFX (default)" }, "\(word): \(wins)")
         }
         // The frame-rate limit is the title's own unless the launcher asks for one.
         var s = Settings()
@@ -158,7 +166,7 @@ struct CatalogueTests {
         for value in ["0", "1"] { precondition(!asked({ $0.choose("WINMAC_HDR", value) }), "chosen in Settings") }
         for value in ["off", "on"] { precondition(!asked(f10: ["hdr": value]), "chosen in the game") }
         precondition(!asked({ $0.choose("WINMAC_METALFX_FG", "0") }) && !asked(f10: ["frame_generation": "off"]), "no generated frames")
-        precondition(asked({ $0.choose("WINMAC_METALFX_FG", "1") }, f10: ["frame_generation": "off"]), "the launcher's choice wins")
+        for made in ["1", "3"] { precondition(asked({ $0.choose("WINMAC_METALFX_FG", made) }, f10: ["frame_generation": "off"]), "the launcher's choice wins") }
         precondition(!asked({ $0.choose(upscaler.id, "spatial") }), "frame generation needs a temporal upscaler")
         Settings.frameGeneration = false
         precondition(!asked(), "nor before macOS 26")
@@ -256,20 +264,22 @@ struct CatalogueTests {
         // The decided switches are named, and free again once the option that decides them changes.
         own.values = ["RAYS": "1"]
         precondition(own.decider("WINMAC_AMBIENT")?.id == "RAYS" && own.decider("WINMAC_FSR4")?.id == upscaler.id)
+        precondition(own.decider("WINMAC_REDSTONE_FG")?.id == "WINMAC_METALFX_FG")
         own.values = [upscaler.id: "temporal"]
         precondition(own.decider("WINMAC_AMBIENT") == nil && own.decider("WINMAC_FSR4") == nil && own.decider("WINMAC_ARM64_TRANSLATOR") == nil)
     }
 
     /// Every choice of Settings and Controls arrives, or the row says why the option is not used.
     static func optionsReachTheGame() {
-        let before = (Settings.arm64Supported, Settings.frameGeneration)
-        defer { (Settings.arm64Supported, Settings.frameGeneration) = before }
+        let before = (Settings.arm64Supported, Settings.frameGeneration, Settings.neuralEngine)
+        defer { (Settings.arm64Supported, Settings.frameGeneration, Settings.neuralEngine) = before }
         let around: [[String: String]] = [
             [:], ["RAYS": "0"], ["RAYS": "1"], ["RAYS": "compute"], ["RAYS": "hybrid"], ["WINMAC_KEYMAP": "xbox"],
-            [upscaler.id: "temporal"], [upscaler.id: "spatial"], ["WINMAC_METALFX_FG": "0"]
+            [upscaler.id: "temporal"], [upscaler.id: "spatial"], ["WINMAC_METALFX_FG": "0"],
+            ["WINMAC_METALFX_FG": "3"], ["WINMAC_METALFX_FG": "3", wineRuntime.id: "arm64-fex"]
         ]
         for new in [true, false] {
-            (Settings.arm64Supported, Settings.frameGeneration) = (new, new)
+            (Settings.arm64Supported, Settings.frameGeneration, Settings.neuralEngine) = (new, new, new)
             for option in allOptions {
                 for values in around where values[option.id] == nil {
                     for (value, _) in option.choices {
@@ -287,6 +297,8 @@ struct CatalogueTests {
                             precondition(env["WINMAC_FSR4_MODE"] == String(value.dropFirst(5)) && env[upscaler.id] == "temporal")
                         case "WINMAC_CONSOLE" where value == "ps5-pro":
                             precondition(env[option.id] == "series-x" && env["WINMAC_PRO_LOOK"] == (Settings.proLook ? "1" : nil))
+                        case "WINMAC_METALFX_FG" where value == "3":
+                            precondition(env[option.id] == "1" && env["WINMAC_REDSTONE_FG"] == "1")
                         case "WINMAC_KEYMAP" where value == "playstation":
                             precondition(env[option.id] == "pc" && env["WINMAC_PROMPTS"] == "playstation")
                         case wineRuntime.id:
@@ -313,6 +325,17 @@ struct CatalogueTests {
         precondition(list[0].from == "2304 × 1440 (16:10)" && list[0].to == "1280 × 720" && list[1].to == "20%" && list[1].from == "50% (default)")
         precondition(list[2].to == "Off" && list[3].from == "On" && list[3].to == "Off (default)" && list[3].name == "Smoother contact shadows")
         precondition(ConfigFacts.difference(from: mine, to: mine, in: c).isEmpty)
+
+        // AMD Redstone in a shared config is one choice, there and back.
+        let macOS26 = Settings.frameGeneration
+        Settings.frameGeneration = true
+        var redstone = Settings()
+        redstone.values["WINMAC_METALFX_FG"] = "3"
+        let sent = ConfigMapping.switches(from: redstone)
+        precondition(sent["WINMAC_METALFX_FG"] == "1" && sent["WINMAC_REDSTONE_FG"] == "1")
+        let change = ConfigFacts.changes(applying: sent.merging(["WINMAC_REDSTONE_NEURAL": "1"]) { a, _ in a }, to: Settings(), in: c)
+        precondition(change.map { "\($0.name): \($0.from) -> \($0.to)" } == ["Frame generation: MetalFX (default) -> AMD Redstone"], "\(change)")
+        Settings.frameGeneration = macOS26
 
         // The Play page names what is the player's own, and leaves the controls out of it.
         let own = ConfigFacts.own(mine, in: c)

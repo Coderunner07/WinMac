@@ -297,6 +297,10 @@ enum ConfigMapping {
             if Settings.proLook { rest["WINMAC_CONSOLE"] = "ps5-pro" }
         }
 
+        // AMD Redstone is one choice of Frame generation. Its Neural Engine is automatic here, or off.
+        if rest.removeValue(forKey: "WINMAC_REDSTONE_FG") == "1" { rest[generatedFrames.id] = "3" }
+        if rest[redstoneNeural.id] != "0" { rest.removeValue(forKey: redstoneNeural.id) }
+
         let options = Set(allOptions.map(\.id))
         for (key, value) in rest {
             if options.contains(key) { out.values[key] = value } else { out.extra[key] = value }
@@ -340,6 +344,7 @@ struct SavedConfig: Codable, Identifiable, Equatable {
         out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
         out.migrateGameApp() // one saved while the switch was a custom value
+        out.migrateRedstone()
         return out
     }
 
