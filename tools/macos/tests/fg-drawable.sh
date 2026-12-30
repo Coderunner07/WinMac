@@ -24,6 +24,7 @@ static uint64_t now_ns(void) { return 42; }
 OBJC
     sed -n '/^static BOOL fg_drawable_fallback(void)/,/^}/p' tools/macos/metal-bridge.sh
     cat <<'OBJC'
+static void rs_got_drawables(id made, uint64_t held) { (void)made; assert(held == 32); }
 static void al_got(uint64_t frame, uint64_t called, uint64_t got) { assert(got == called + 32); } // anti-lag-glue.h
 int main(int argc, char **argv) {
     @autoreleasepool {
@@ -35,6 +36,8 @@ int main(int argc, char **argv) {
             layer.first = mask & 1 ? (id)[NSObject new] : nil;
             layer.second = mask & 2 ? (id)[NSObject new] : nil;
             BOOL want_fg = (mask & 4) != 0;
+            BOOL late = NO; // AMD Redstone's way (fg-late.h) asks the window later
+            id<CAMetalDrawable> late_real = nil;
             BOOL triple = (mask & 8) != 0; // three pictures a frame: none is taken here (fg-triple.h)
             struct { uint64_t frame, waited_ns; } args = {0}, *a = &args;
             uint64_t asked = 10, before_fg = 0;

@@ -701,8 +701,9 @@ static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
 static void mtl4_fg_project_release(void);
-static int rs_presenting(void); // fg-redstone.h
-static void rs_got_drawables(u64 called, u64 held);
+static int rs_presenting(int mine, int want); // fg-redstone.h, like these
+static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real);
+static void rs_got_drawables(id<CAMetalDrawable> made, u64 held);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
@@ -2433,16 +2434,19 @@ static NTSTATUS present(void *p)
         BOOL triple = fg3_on() && !rs_choice.wanted && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
-        if (!rs_presenting()) want_fg = 0;
+        if (!rs_presenting(mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on(), want_fg)) want_fg = 0;
+        // With AMD Redstone the window is asked when there is something to show in it; until then something else is drawn to (fg-late.h).
+        id<CAMetalDrawable> late_real = nil;
+        const BOOL late = !triple && rs_late_drawables(asked, want_fg, &late_real);
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
-        id<CAMetalDrawable> drawable_interp = want_fg && !triple ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> drawable_interp = want_fg && !triple && !late ? [layer nextDrawable] : nil;
         u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
-        id<CAMetalDrawable> drawable = triple ? nil : [layer nextDrawable];
+        id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         u64 real_ns = asked + a->waited_ns - before_real;
         al_got(a->frame, asked, asked + a->waited_ns);
-        rs_got_drawables(asked, a->waited_ns);
+        if (!late) rs_got_drawables(drawable_interp, a->waited_ns);
         if (!drawable && drawable_interp && fg_drawable_fallback()) {
             drawable = drawable_interp;
             drawable_interp = nil;
@@ -2511,6 +2515,11 @@ static NTSTATUS present(void *p)
             && !replay_request(a->frame) && !frame_levels_on()) {
             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
                                   pipeline, start, before_fg, before_real, real_ns)) {
+                return 0;
+            }
+            if (late) { // what it was to be drawn to is not one of the window's: this one is not shown
+                pthread_mutex_unlock(&submit_lock);
+                a->cpu_ns = now_ns() - start;
                 return 0;
             }
         }

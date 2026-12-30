@@ -29,8 +29,10 @@ static int rn_on(void)
     WinMacRedHold *hold;
     void (^told)(int how, double took);
     dispatch_semaphore_t came, named;   // an act is over; the title's own picture may go
+    dispatch_semaphore_t front;         // the first act is over, or never will be: for a made picture that is done with it already
+    rp_end ends;                        // tells the plan (fg-redstone-plan.h). nil: there is none
     dispatch_source_t clock;
-    double made_at, real_at;            // when they are to show; 0: at once
+    double made_at[PLAN_MOST], real_at; // when they are to show; 0: at once
     double from[3], to[3];              // of the acts, on the GPU
     _Atomic int back[3], shows, parts;  // back: 1 an act is over, -1 it was lost. parts: who still has to do with it
 }
@@ -45,6 +47,8 @@ static struct rt_work rn_work = { .lock = OS_UNFAIR_LOCK_INIT };
 static double rn_pace = 1 / 30.0;           // what the title takes for a picture of its own (s). The presenting thread's, like these two
 static double rn_shows;                     // when the last picture is to show that had a time of its own; 0: none
 static int rn_ever;                         // a picture went this way
+static double rn_front;                     // what the first act takes of late with a picture behind it that waits for no network (s). Under rp_lock
+static BOOL rs_late;                        // this picture is drawn to textures of our own, and the window is asked when it is (fg-late.h). The presenting thread's
 
 // Every order of the title's that the GPU is done with: from when to when it was at it.
 static void rn_works(double from, double to) { if (rs_choice.wanted && rn_on()) rt_works(&rn_work, from, to); }
@@ -103,6 +107,14 @@ static void rn_part(WinMacRedAhead *a)
     char line[900];
     rt_told(&rn_turn, &a->job, a->from[0], act, rl_now(), line, sizeof line);
     rs_say(line);
+    if (act[0] > 0 && act[0] < 0.05) {
+        os_unfair_lock_lock(&rp_lock);
+        rn_front += rn_front > 0 ? 0.1 * (act[0] - rn_front) : act[0] + 0.001;      // the first time that was without a picture behind it
+        os_unfair_lock_unlock(&rp_lock);
+    }
+    // Only one that was shown tells the plan when it was done: it takes that for the GPU's own timetable.
+    if (a->ends) a->ends(a->from[0], atomic_load(&a->job.is) == RT_SHOWN ? a->job.at : 0);
+    a->ends = nil;
 }
 static void *rn_thread(void *none)
 {
@@ -135,6 +147,7 @@ static void *rn_thread(void *none)
             a->first->after = nil; a->first->good = nil; a->first->sends = nil;
             const BOOL never = a->first->act != nil;    // then nobody reports the first act
             a->first->act = nil;
+            if (never) dispatch_semaphore_signal(a->front);
             if (never) rn_part(a);
             rn_part(a);
         }
@@ -170,6 +183,7 @@ static int rn_takes(void)
     if (!rn_on()) return 0;
     char line[400];
     line[0] = 0;
+    rn_turn.late = rs_late;
     const int takes = redstone_neural() && rt_takes(&rn_turn, rl_now(), rn_on() == 2 ? 0 : redstone_neural_takes(), rn_pace, line, sizeof line);
     rs_say(line);
     if (!takes) return 0;
@@ -192,26 +206,109 @@ static double rn_after(double at, double gap)
     if (rn_ever && at < rn_shows + (at > 0 ? 0.002 : 0) && now < rn_shows) at = rn_shows + gap;
     return rn_shows = at;
 }
-// When both are to show. `gap`: the least between them. The made one at once, the title's own when it is surely there and a little later.
-static void rn_times(WinMacRedAhead *a, u64 called, double gap)
+// One of the title's without a made one ahead of it, as when the Neural Engine is still at the one before. Where the window holds nobody up those around it wait for theirs: at once it would show long before its time, and
+// the next one long after it. So it goes a little sooner than a picture of the title's behind the one before, and nobody waits who has nothing ahead of him.
+static double rn_alone(double gap)
+{
+    if (!rs_late || !rn_ever || rn_shows < rl_now()) return rn_after(0, gap);
+    return rn_shows += 0.85 * rn_pace;
+}
+// The plan of a pair that goes this way. What it knows is until when a picture is done; and one that is later than that is still in time until the title's own is due.
+static int rn_plan(FGPair *pair, u64 frame, u64 called, u64 held, int fresh)
+{
+    os_unfair_lock_lock(&rp_lock);
+    const int row = pair->many > 1;
+    const double half = rn_pace / (row ? pair->many + 1 : 2), room = fmax(0, half - rp_plan.least) + (row ? 0.5 * PLAN_OWN : 0), first = row ? rn_front : 0;
+    os_unfair_lock_unlock(&rp_lock);
+    const double most = 0.9 * rn_pace;              // of the time behind the first act. The window holds nobody up, so it is only to be over before the next one
+    const struct rp_elsewhere by = { rt_behind(&rn_turn, room, most), rt_done(&rn_turn, called * 1e-9, rl_now(), room, most), rt_front(&rn_turn), rn_pace, first };
+    return rp_pair(pair, frame, called, held, 0, fresh, &by);
+}
+// From here on the pictures come to the window in another way: what is known of the times, and of late ones, is that of the one before.
+static void rn_anew(void)
+{
+    os_unfair_lock_lock(&rn_turn.lock);
+    rn_turn.fronts = rn_turn.behinds = rn_turn.seen = 0;
+    rn_turn.looks = 0;
+    rn_turn.row = 0;
+    rn_turn.rests = rn_turn.again = 0;
+    rn_turn.tight = 0;
+    rn_turn.stay = rn_turn.stays = rn_turn.back = 0;
+    os_unfair_lock_unlock(&rn_turn.lock);
+}
+// The GPU makes this one: what the plan knows of its pace is that of pictures it did not make.
+static int rn_went;
+static void rn_left(void)
+{
+    if (!rn_went) return;
+    rn_went = 0;
+    os_unfair_lock_lock(&rp_lock);
+    rp_plan.chip = rp_plan.need = 0;
+    rp_plan.chip_n = 0;
+    os_unfair_lock_unlock(&rp_lock);
+}
+// When the window is asked to show those of a row (`made_at`) and the real one behind them, none ahead of the one before it; and until when each made one has to be there (`last`). Returns until when all of it is.
+static double rn_row(const FGPair *pair, double *made_at, double *last, double *real_at)
+{
+    os_unfair_lock_lock(&rp_lock);
+    const double least = rp_plan.least;
+    for (int i = 0; i < pair->n; i++) last[i] = plan_last(&rp_plan, i + 1 < pair->n ? pair->at[i + 1] : pair->real);
+    const double all = plan_last(&rp_plan, pair->real) + (pair->n ? 0 : least);        // with none of them to show the real one has the screen for itself
+    os_unfair_lock_unlock(&rp_lock);
+    double at = 0;
+    for (int i = 0; i < pair->n; i++) {
+        const double ask = plan_ask(pair, pair->at[i]);
+        made_at[i] = at = i ? fmax(ask, at + 0.7 * least) : rn_after(ask, 0.7 * least);
+    }
+    *real_at = pair->n ? fmax(plan_ask(pair, pair->real), at + 0.7 * least) : rn_after(plan_ask(pair, pair->real), 0.7 * least);
+    return all;
+}
+// When all of it is to show. `last`: as for rn_row. `gap`: the least between them where there is no plan.
+static void rn_times(WinMacRedAhead *a, u64 called, const FGPair *pair, double *last, double gap)
 {
     const double now = rl_now();
-    rn_ever = 1;
     a->job.asked = called * 1e-9;
     a->job.given = now;
-    a->made_at = rn_after(0, gap);
-    a->real_at = fmax(rt_done(&rn_turn, a->job.asked, now, 0, fmax(0.004, rn_pace - 2 * gap)), a->made_at) + gap;
-    a->job.last = a->real_at - 0.5 * gap;
+    const double before = rn_ever && rn_shows > now - 0.1 ? rn_shows : 0;
+    rn_ever = rn_went = 1;
+    if (pair->planned && pair->row) {
+        // The picture is worth while for as long as the last of its made ones is.
+        const double all = rn_row(pair, a->made_at, last, &a->real_at);
+        a->job.last = fmin(all, a->real_at - 0.001);
+        a->job.unseen = !pair->n;
+    } else if (pair->planned) {
+        os_unfair_lock_lock(&rp_lock);
+        const double least = rp_plan.least, way = rp_plan.way;
+        os_unfair_lock_unlock(&rp_lock);
+        a->made_at[0] = rn_after(plan_ask(pair, pair->made), 0.7 * least);
+        a->real_at = fmax(plan_ask(pair, pair->real), a->made_at[0] + 0.7 * least);
+        a->job.last = fmin(pair->real - pair->shift - least - way, a->real_at - 0.001);         // from done to the screen, and a picture of the screen's for itself
+    } else if (rs_late) {
+        // Nobody knows the screen, or there is nothing to choose: half a picture between them. And nothing brings them back to their time by itself, so behind a long one they follow each other a little faster than the
+        // title makes them.
+        gap = fmax(gap, 0.5 * rn_pace);
+        const double done = pair->guess_chip > 0 ? pair->guess_chip : rt_done(&rn_turn, a->job.asked, now, 0, 0.9 * rn_pace);
+        a->real_at = fmax(done + gap, before > 0 ? before + 1.7 * gap : 0);
+        const double middle = before > 0 ? 0.5 * (before + a->real_at) : 0;
+        a->made_at[0] = done < middle ? middle : 0;
+        a->job.last = a->real_at - 0.5 * gap;
+    } else {
+        // The made one at once, the title's own when it is surely there and a little later.
+        a->made_at[0] = rn_after(0, gap);
+        a->real_at = fmax(rt_done(&rn_turn, a->job.asked, now, 0, fmax(0.004, rn_pace - 2 * gap)), a->made_at[0]) + gap;
+        a->job.last = a->real_at - 0.5 * gap;
+    }
     rn_shows = a->real_at;
 }
-// From here on it goes by itself. `made`, `left`, `real`: as those of a WinMacRedJob.
-static void rn_send(dispatch_queue_t line, WinMacRedAhead *a, void (^made)(void), void (^left)(void), void (^real)(BOOL behind))
+// From here on it goes by itself. `made`, `left`, `real`: as those of a WinMacRedJob. `soon`, may be nil: what is to be done with a picture that the first act made, once that is over.
+static void rn_send(dispatch_queue_t line, WinMacRedAhead *a, void (^soon)(BOOL well),
+                    void (^made)(void), void (^left)(void), void (^real)(BOOL behind))
 {
     WinMacRedJob *const first = a->first;
     id<MTLSharedEvent> const after = first->after;
     const uint64_t value = first->value;
     const double limit = first->limit;
-    a->came = dispatch_semaphore_create(0);
+    a->came = dispatch_semaphore_create(0);     // (`front` is there since the first act was written down)
     a->named = dispatch_semaphore_create(0);
     atomic_store(&a->parts, 2);                 // the first act, and the thread
     rt_begins(&rn_turn, &a->job);
@@ -227,6 +324,11 @@ static void rn_send(dispatch_queue_t line, WinMacRedAhead *a, void (^made)(void)
     atomic_fetch_add(&rl_under_way, 1);
     dispatch_async(line, ^{
         @autoreleasepool {
+            if (soon) {
+                const double wait = a->job.last - rl_now();
+                const BOOL over = !dispatch_semaphore_wait(a->front, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(0, wait) * 1e9)));
+                soon(over && atomic_load(&a->back[0]) > 0);
+            }
             // With too much to do for the processor the clock may be late itself: then the line does it.
             const double left_ = a->job.last + 0.002 - rl_now();
             if (dispatch_semaphore_wait(a->named, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(0, left_) * 1e9)))) {

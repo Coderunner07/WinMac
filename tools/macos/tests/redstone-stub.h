@@ -16,6 +16,8 @@ static struct {
     int neural;                 // redstone_neural
     int network_us;             // what a network takes
     int slow_us;                // what it takes when that is not what redstone_neural_takes says, 0: it is
+    int times;                  // pictures at other times than the middle: what redstone_times_ready says
+    int beside;                 // how many of those were made
     int breaks;                 // from this network call on it fails, 0: never
     _Atomic int wrong;          // rules that were broken
     int asked, networks;
@@ -24,14 +26,14 @@ static const void *stub_last;
 static id<MTLComputePipelineState> stub_mix;
 struct redstone_ahead { __unsafe_unretained id<MTLTexture> now, before, out; int next; };
 
-static int stub_encode(id<MTLCommandBuffer> cb, id<MTLTexture> now, id<MTLTexture> before, id<MTLTexture> out, id<MTLFence> wait, id<MTLFence> tell)
+static int stub_encode_at(id<MTLCommandBuffer> cb, float t, id<MTLTexture> now, id<MTLTexture> before, id<MTLTexture> out, id<MTLFence> wait, id<MTLFence> tell)
 {
     if (!stub_mix) {
         NSError *e = nil;
         id<MTLLibrary> lib = [cb.device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
             "kernel void mix_two(texture2d<float, access::read> a [[texture(0)]], texture2d<float, access::read> b [[texture(1)]],\n"
-            "    texture2d<float, access::write> o [[texture(2)]], constant uint &rounds [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
-            "    float4 c = (a.read(p) + b.read(p)) * 0.5f; float x = c.r;\n"
+            "    texture2d<float, access::write> o [[texture(2)]], constant uint &rounds [[buffer(0)]], constant float &t [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
+            "    float4 c = mix(b.read(p), a.read(p), t); float x = c.r;\n"
             "    for (uint i = 0; i < rounds; i++) x = fract(sin(x + float(i)) * 43758.5f);\n"
             "    o.write(x > 2 ? float4(x) : c, p); }" options:nil error:&e];
         stub_mix = lib ? [cb.device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mix_two"] error:&e] : nil;
@@ -45,10 +47,15 @@ static int stub_encode(id<MTLCommandBuffer> cb, id<MTLTexture> now, id<MTLTextur
     [e setTexture:out atIndex:2];
     uint32_t rounds = (uint32_t)stub.rounds;
     [e setBytes:&rounds length:sizeof rounds atIndex:0];
+    [e setBytes:&t length:sizeof t atIndex:1];
     [e dispatchThreads:MTLSizeMake(out.width, out.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     if (tell) [e updateFence:tell];
     [e endEncoding];
     return 1;
+}
+static int stub_encode(id<MTLCommandBuffer> cb, id<MTLTexture> now, id<MTLTexture> before, id<MTLTexture> out, id<MTLFence> wait, id<MTLFence> tell)
+{
+    return stub_encode_at(cb, 0.5f, now, before, out, wait, tell);
 }
 // 1, 0 or -1 as the real one, before anything is encoded.
 static int stub_takes(const struct redstone_picture *p, char *why, size_t room)
@@ -121,12 +128,14 @@ int redstone_network(struct redstone_ahead *a, int which, char *why, size_t room
     return 1;
 }
 void redstone_let_go(struct redstone_ahead *a) { free(a); }
-int redstone_times_ready(MTLPixelFormat f, uint64_t w, uint64_t h) { (void)f; (void)w; (void)h; return -1; }
+int redstone_times_ready(MTLPixelFormat f, uint64_t w, uint64_t h) { (void)f; (void)w; (void)h; return stub.times; }
 int redstone_times(id<MTLCommandBuffer> cb, struct redstone_ahead *a, float t, id<MTLTexture> b, id<MTLTexture> n, id<MTLTexture> m, id<MTLTexture> o, id<MTLFence> f, char *why, size_t room)
 {
-    (void)cb; (void)a; (void)t; (void)b; (void)n; (void)m; (void)o; (void)f;
-    snprintf(why, room, "the stand-in makes none");
-    return 0;
+    // Without the middle it stands behind the first act, else behind the last one.
+    if (a && a->next != (m ? 2 : 0) && m) { atomic_fetch_add(&stub.wrong, 1); printf("stub: a picture at %.2f behind act %d\n", t, a->next); }
+    if (!stub.times || !b || !n || !o || o == m) { snprintf(why, room, "the stand-in was not ready"); atomic_fetch_add(&stub.wrong, 1); return 0; }
+    stub.beside++;
+    return stub_encode_at(cb, t, n, b, o, f, f);
 }
 float redstone_camera_share(void) { return 1; }
 const char *redstone_way(void) { return "the stand-in"; }
