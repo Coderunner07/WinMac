@@ -857,6 +857,7 @@ impl Metal {
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    #[cfg(test)]
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
         self.submit_words_waited(words, 0)
     }
