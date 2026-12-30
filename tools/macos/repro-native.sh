@@ -12,7 +12,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 fsr_stale() {
     local input
     for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
-                 "$REPO/tools/macos/fsr4/simd_kernels.py" "$REPO/tools/metal/fsr4"/* \
+                 "$REPO/tools/macos/fsr4"/*.py "$REPO/tools/metal/fsr4"/* \
                  "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
                  "$REPO/tools/metal/bridge/msc-worker.c" \
                  "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
@@ -211,6 +211,17 @@ if [ "${WINMAC_PRO_LOOK:-0}" = 1 ]; then
         echo "WinMac: the PS5 Pro look (WINMAC_PRO_LOOK) is meant for Macs with 24 GB of memory or more" >&2
     fi
 fi
+# FSR 4 on Apple families 7 to 9 (M1 to M4): the forms of its steps that install.sh found faster on this Mac, with the same picture
+# (tools/macos/fsr4/tune.sh). Measured with the Lite model, so only that one takes them. A WINMAC_FSR4_WAYS of your own wins.
+case "$BRIDGE_DIR/${WINMAC_FSR4_MODE:-lite}" in
+    metal-fsr4/lite|metal-arm64-fsr4/lite)
+        if [ -z "${WINMAC_FSR4_WAYS+x}" ] && [ -f "$REPO/target/$BRIDGE_DIR/fsr4-ways.json" ]; then
+            # Without an output size the Series X profile has its own, which is larger than 1920x1080.
+            case "${WINMAC_OUTPUT:-}/${WINMAC_CONSOLE:-series-s} $*" in /*series-x*|/*pro*) fsr_size=3840x2160 ;; /*) fsr_size=1920x1080 ;; *) fsr_size=$WINMAC_OUTPUT ;; esac
+            fsr_ways=$(sh "$REPO/tools/macos/fsr4/chosen.sh" "$REPO/target/$BRIDGE_DIR/fsr4-ways.json" "${WINMAC_FSR4_ROOT:-}" "$fsr_size")
+            [ -z "$fsr_ways" ] || export WINMAC_FSR4_WAYS="$fsr_ways"
+        fi ;;
+esac
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
 exec bash tools/macos/play-main-mac.sh "$exe" --console "${WINMAC_CONSOLE:-series-s}" "$@"
