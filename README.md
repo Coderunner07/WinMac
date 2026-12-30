@@ -203,6 +203,8 @@ RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title
 
 Frame generation is the F10 menu's row (MetalFX, macOS 26 or newer); `WINMAC_METALFX_FG=0` in front of a launcher turns it off, whatever that row says.
 
+**AMD Redstone (optional).** AMD's network can make the generated frames instead of MetalFX, which stays the default. In WinMac.app, **Setup → AMD Redstone** installs it (a 37 MB download from AMD, after a question; it needs Apple's command line tools), and **Settings → Picture → Frame generation** chooses it. MetalFX steps in where it cannot. Not measured on any Mac with WinMac yet ([docs/tuning.md](docs/tuning.md)).
+
 **Compute lighting** changes translation settings and may trigger a separate shader preparation pass.
 
 ### Which to choose

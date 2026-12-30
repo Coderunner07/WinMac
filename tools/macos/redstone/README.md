@@ -8,6 +8,10 @@ Nothing of AMD's is in this repository. `install.sh` takes what it needs from AM
 
 ## Install
 
+In WinMac.app: **Setup → AMD Redstone → Install AMD Redstone**, then **Settings → Picture → Frame generation → AMD
+Redstone**. The panel names what it downloads and asks first, and says when a new version of WinMac needs the files
+prepared again. From a terminal:
+
 ```sh
 sh tools/macos/redstone/install.sh
 ```
