@@ -22,7 +22,12 @@ static _Atomic int mtl4_post_fault_bar = 0;
 
 static __strong id mtl4_queue;
 static id<MTLSharedEvent> mtl4_xev;
-static u64 mtl4_xval = 0;
+static _Atomic u64 mtl4_xval = 0;
+// Counts the presents that are done. An event of its own: the main queue signals `mtl4_xev` too, and a present handed over
+// late (present_when_done, mtl4-fx.h) would signal a lower value there after a higher one.
+static id<MTLSharedEvent> mtl4_disp_ev;
+static _Atomic u64 mtl4_disp_val = 0;
+static _Atomic u64 mtl4_last_serial_pub = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
 
@@ -79,6 +84,20 @@ static int mtl4_tbdr_pipe_on(void)
     return on;
 }
 
+// WINMAC_MTL4_EARLY_COMMIT=<ms> (off unless set): a submission that has been encoded for <ms> is committed in parts
+// (mtl4-cmd-submit.h). For Macs where the GPU waits for the submit thread; one the GPU holds back gains nothing.
+static _Atomic u64 mtl4_early_parts;
+static u64 mtl4_early_commit_ns(void)
+{
+    static long long ns = -1;
+    if (ns < 0) {
+        const char *e = getenv("WINMAC_MTL4_EARLY_COMMIT");
+        double ms = e ? atof(e) : 0;
+        ns = ms > 0 && ms < 1000 ? (long long)(ms * 1e6) : 0;
+        if (ns) fprintf(stderr, "winmac_metal: submissions are committed in parts every %.2f ms of encoding (WINMAC_MTL4_EARLY_COMMIT)\n", ms);
+    }
+    return (u64)ns;
+}
 static int mtl4_blit_coalesce_mode(void)
 {
     static int mode = -1;
@@ -208,25 +227,108 @@ static long mtl4_iogpu_err_code(NSError *err, int depth)
     return 0;
 }
 
-static void mtl4_wake_all_waiters(void)
+static void (*mtl4_detach_disp_residency_fn)(void) = NULL;
+static _Atomic int mtl4_residency_released = 0;
+
+static void mtl4_release_residency_on_halt(void)
 {
-    if (event && last_serial > event.signaledValue) event.signaledValue = last_serial;
-    if (mtl4_xev && mtl4_xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = mtl4_xval;
-    if (completion_word && last_serial > 0) {
-        u64 seen = atomic_load(completion_word);
-        while (seen < last_serial && !atomic_compare_exchange_weak(completion_word, &seen, last_serial)) {}
+    if (atomic_exchange(&mtl4_residency_released, 1)) return;
+    if (!os_unfair_lock_trylock(&residency_lock)) {
+        atomic_store(&mtl4_residency_released, 0);
+        return;
     }
+    if (residency) {
+        if (@available(macOS 26.0, *)) {
+            if (mtl4_queue && !detach_on()) [(id<MTL4CommandQueue>)mtl4_queue removeResidencySet:residency];
+        }
+        if (mtl4_detach_disp_residency_fn) mtl4_detach_disp_residency_fn();
+        if (@available(macOS 15.0, *)) {
+            if (queue && !detach_on()) [queue removeResidencySet:residency];
+            [residency endResidency];
+            [residency removeAllAllocations];
+            [residency commit];
+        }
+    }
+    os_unfair_lock_unlock(&residency_lock);
 }
 
-#include "mtl4-queue-recovery.h"
+static void mtl4_wake_all_waiters(void)
+{
+    u64 serial = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
+    u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
+    if (event && serial > event.signaledValue) event.signaledValue = serial;
+    if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    u64 shown = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
+    if (mtl4_disp_ev && shown > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = shown;
+    if (completion_word && serial > 0) {
+        u64 seen = atomic_load(completion_word);
+        while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+    }
+    if (atomic_load(&mtl4_gpu_halted)) mtl4_release_residency_on_halt();
+}
+
+static void mtl4_bootstrap_fence(id<MTL4CommandQueue> q, id<MTLFence> f) API_AVAILABLE(macos(26.0))
+{
+    if (!device || !q || !f) return;
+    id<MTL4CommandAllocator> alloc = [device newCommandAllocator];
+    id<MTL4CommandBuffer> cb = [device newCommandBuffer];
+    if (!alloc || !cb) return;
+    [cb beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (ce) {
+        [ce updateFence:f afterEncoderStages:(MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)];
+        [ce endEncoding];
+    }
+    [cb endCommandBuffer];
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)fb; (void)alloc; (void)cb;
+    }];
+    [q commit:&cb count:1 options:opts];
+}
+
+static void mtl4_sync_before_fx(id<MTL4CommandBuffer> cb) API_AVAILABLE(macos(26.0))
+{
+    if (!cb || !mtl4_fence) return;
+    if (!mtl4_rfence_armed && !mtl4_need_queue_bar && !atomic_load(&mtl4_post_fault_bar)) return;
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    if (!ce) return;
+    const MTLStages ce_all = MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure;
+    [ce waitForFence:mtl4_fence beforeEncoderStages:ce_all];
+    if (mtl4_rfence_armed && mtl4_rfence) [ce waitForFence:mtl4_rfence beforeEncoderStages:ce_all];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:ce_all
+                  visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [ce updateFence:mtl4_fence afterEncoderStages:ce_all];
+    [ce endEncoding];
+    mtl4_rfence_armed = 0;
+}
+
+#include "mtl4-lifeline.h"
+
+// Keep the first diagnostic for each replacement even if the old queue exhausted
+// the shared limit. A late callback must never roll the generation back.
+static int mtl4_first_replacement_fault(int is_disp, uint32_t gen)
+{
+    static _Atomic uint32_t newest[2] = {1, 1};
+    _Atomic uint32_t *seen = &newest[is_disp];
+    uint32_t prev = atomic_load_explicit(seen, memory_order_relaxed);
+    while (gen > prev) {
+        if (atomic_compare_exchange_weak_explicit(seen, &prev, gen, memory_order_relaxed, memory_order_relaxed))
+            return 1;
+    }
+    return 0;
+}
 
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
     int is_disp = where && (!strcmp(where, "present_fg_disp") || !strcmp(where, "present_real"));
     uint32_t cur_gen = is_disp
-        ? atomic_load_explicit(&mtl4_disp_gen, memory_order_acquire)
-        : atomic_load_explicit(&mtl4_queue_gen, memory_order_acquire);
+        ? m4q_epoch(M4Q_SCREEN)
+        : m4q_epoch(M4Q_MAIN);
     if (qgen != 0 && qgen < cur_gen) return 0;
     uint32_t arm_gen = qgen ? qgen : cur_gen;
     long code = (long)err.code;
@@ -235,12 +337,14 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     if (iogpu == 5) return 0;
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
-    if (logged < 16) {
+    int first = cur_gen > 1 && m4q_notes_on() && mtl4_first_replacement_fault(is_disp, cur_gen);
+    if (logged < 16 || first) {
         say_memory("a Metal 4 GPU error");
         fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,
                 err.localizedDescription.UTF8String ?: "?");
-        if (mtl4_gpu_trail_on()) mtl4_log_trail(where, serial);
+        // Presents count frames and the cuts within a submission pass 0: only "submit" names a submission.
+        m4q_note_print(where, where && !strcmp(where, "submit") ? serial : 0);
     }
 
     if (!mtl4_halt_on_fault()) {
@@ -248,7 +352,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
         return 0;
     }
 
-    int fatal = (code == (long)MTL4CommandQueueErrorAccessRevoked || iogpu == 4 || iogpu == 11);
+    // iogpu == 14 is an Apple GPU fault that otherwise matches neither fatal nor timeout,
+    // leaving a faulted queue unreplaced until submissions stall.
+    int fatal = (code == (long)MTL4CommandQueueErrorAccessRevoked || iogpu == 4 || iogpu == 11 || iogpu == 14);
     int is_timeout = (code == (long)MTL4CommandQueueErrorTimeout || iogpu == 2 || iogpu == 3);
     int halt_now = fatal;
 
@@ -269,17 +375,9 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     }
 
     if (halt_now) {
-        if (mtl4_queue_recovery_on()) {
-            if (is_disp && mtl4_disp_replaces < MTL4_MAX_QUEUE_REPLACES) {
-                mtl4_arm_recover(&mtl4_disp_recover_pending, arm_gen, fatal ? 2u : 1u);
-                atomic_store(&mtl4_post_fault_bar, 1);
-                return 0;
-            }
-            if (!is_disp && mtl4_queue_replaces < MTL4_MAX_QUEUE_REPLACES) {
-                mtl4_arm_recover(&mtl4_recover_pending, arm_gen, fatal ? 2u : 1u);
-                atomic_store(&mtl4_post_fault_bar, 1);
-                return 0;
-            }
+        if (m4q_lost(is_disp ? M4Q_SCREEN : M4Q_MAIN, arm_gen, fatal)) {
+            atomic_store(&mtl4_post_fault_bar, 1);
+            return 0;
         }
         if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
             fprintf(stderr, "winmac_metal: mtl4 halting further submissions after %s (code=%ld iogpu=%ld)\n",
@@ -330,7 +428,12 @@ static uint64_t mtl4_tlab_push(
     size_t alloc_len = aligned < 256u ? 256u : aligned;
     id<MTLBuffer> tmp = [device newBufferWithLength:alloc_len
                                             options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    if (!tmp) return tlab_gpu;
+    if (!tmp) {
+        static _Atomic int tlab_oom_logged = 0;
+        if (!atomic_exchange(&tlab_oom_logged, 1))
+            fprintf(stderr, "winmac_metal: mtl4_tlab_push fallback allocation failed (%zu bytes)\n", alloc_len);
+        return 0;
+    }
     memcpy(tmp.contents, bytes, len);
     make_resident(tmp);
     if (!*cb_retain) *cb_retain = [NSMutableArray new];
@@ -345,6 +448,8 @@ static uint64_t mtl4_tlab_push(
 // once on stderr with where its time went: before the GPU started it (queued or waiting for an event) or on the GPU.
 static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge)
 {
+    // Only the Metal 3 queue's buffers bring kernel times, and commit_timed counts those.
+    if (ct_on() && ks <= 0 && gs > 0 && ge > gs) gap_note((double)commit_ns / 1e9, gs, ge);
     static int lim = -1;
     if (lim < 0) { const char *e = getenv("WINMAC_MTL4_SLOW_MS"); lim = (e && e[0]) ? atoi(e) : 500; }
     if (lim <= 0) return;
@@ -375,9 +480,9 @@ static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
     }
 }
 
-static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
+static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
 {
-    if (!mtl4_cmd_is_active || !m3_cb || !mtl4_xev) return;
+    if (!mtl4_cmd_is_active || !m3_cb || !mtl4_xev) return 0;
     if (@available(macOS 26.0, *)) {
         id<MTL4CommandQueue> q4 = (id<MTL4CommandQueue>)mtl4_queue;
         u64 v = ++mtl4_xval;
@@ -385,7 +490,9 @@ static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb)
         [q4 waitForEvent:mtl4_xev value:v];
         mtl4_last_on_m3 = 0;
         mtl4_need_queue_bar = 1;
+        return v;
     }
+    return 0;
 }
 
 // --- Wait handler ---
@@ -676,10 +783,12 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
         }
         d.vertexStride = (NSUInteger)g[2];
         d.vertexFormat = (MTLAttributeFormat)g[3];
-        if (g[6] && ib && g[5] < ib.length) {
-            u64 ilen = g[12] ? g[12] : (ib.length - g[5]);
-            if (g[5] + ilen > ib.length) ilen = ib.length - g[5];
-            d.indexBuffer = MTL4BufferRangeMake(ib.gpuAddress + g[5], ilen);
+        if (g[6]) {
+            if (ib && g[5] < ib.length) {
+                u64 ilen = g[12] ? g[12] : (ib.length - g[5]);
+                if (g[5] + ilen > ib.length) ilen = ib.length - g[5];
+                d.indexBuffer = MTL4BufferRangeMake(ib.gpuAddress + g[5], ilen);
+            }
             d.indexType = g[6] == 2 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
         }
         d.triangleCount = (NSUInteger)triangles;
@@ -688,8 +797,8 @@ static MTL4PrimitiveAccelerationStructureDescriptor *rt_bottom4(
             __unsafe_unretained id<MTLBuffer> xb = OBJ(g[9]);
             if (xb && g[10] + 48 <= xb.length) {
                 d.transformationMatrixBuffer = MTL4BufferRangeMake(xb.gpuAddress + g[10], 48);
-                d.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
             }
+            d.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
         }
         [list addObject:d];
     }
@@ -720,6 +829,25 @@ static MTL4IndirectInstanceAccelerationStructureDescriptor *rt_top4(
     d.instanceTransformationMatrixLayout = MTLMatrixLayoutRowMajor;
     d.usage = (MTLAccelerationStructureUsage)usage;
     return d;
+}
+
+static int mtl4_rt_sizes_try(
+    u64 top, u64 count, const u64 *geometries, u64 usage,
+    MTLAccelerationStructureSizes *out)
+{
+    if (!mtl4_cmd_active()) return 0;
+    // On M2 the software BVH builder asks the Metal 4 instance descriptor
+    // for motionKeyframeCount and raises an unrecognized selector. Use
+    // structure()'s existing indirect descriptor for TLAS sizing there.
+    if (top && gpu_family < 1009) return 0;
+    if (@available(macOS 26.0, *)) {
+        MTL4AccelerationStructureDescriptor *desc = top
+            ? (MTL4AccelerationStructureDescriptor *)rt_top4(0, 0, 0, 0, count, usage)
+            : (MTL4AccelerationStructureDescriptor *)rt_bottom4(geometries, count, usage | 0x200, 0);
+        *out = [device accelerationStructureSizesWithDescriptor:desc];
+        return 1;
+    }
+    return 0;
 }
 
 // --- MTL4CounterHeap pool (feeds WINMAC_METAL_GPU_TIMES=1..4) ---
@@ -812,6 +940,12 @@ static id mtl4_make_arg_table(NSUInteger bufs, NSUInteger texs, NSUInteger samps
 
 static void mtl4_fx_init(void);
 
+static void mtl4_atexit_cleanup(void)
+{
+    if (atomic_load(&mtl4_gpu_halted)) mtl4_wake_all_waiters();
+    mtl4_release_residency_on_halt();
+}
+
 static void mtl4_cmd_init(void)
 {
     if (!mtl4_cmd_enabled() || !device) return;
@@ -855,7 +989,7 @@ static void mtl4_cmd_init(void)
             }
         }
 
-        mtl4_at_c = mtl4_make_arg_table(8, 8, 4, NO);
+        mtl4_at_c = mtl4_make_arg_table(8, 9, 4, NO); // nine: the search of mfx-calm.h
         mtl4_at_r[0] = mtl4_make_arg_table(31, 0, 0, YES);
         mtl4_at_r[1] = mtl4_make_arg_table(8, 0, 0, NO);
         mtl4_at_r[2] = mtl4_make_arg_table(31, 0, 0, NO);
@@ -881,12 +1015,14 @@ static void mtl4_cmd_init(void)
         mtl4_xev = xev;
         mtl4_fence = f4;
         mtl4_rfence = rf4;
-        mtl4_recovery_init();
+        mtl4_bootstrap_fence(q4, f4);
+        m4q_start();
         mtl4_fx_init();
         mtl4_cmd_is_active = 1;
+        atexit(mtl4_atexit_cleanup);
         fprintf(stderr, "winmac_metal: Metal 4 command path active (WINMAC_METAL4_CMD=1, ring=%d, tbdr=%d, coalesce=%d, gpu_times=%d, fx4=%d, recovery=%d, trail=%d)\n",
                 MTL4_CMD_RING, mtl4_tbdr_pipe_on(), mtl4_blit_coalesce_mode(), gt_env_level(), mtl4_fx_enabled(),
-                mtl4_queue_recovery_on(), mtl4_gpu_trail_on());
+                m4q_revive_on(), m4q_notes_on());
     } else {
         fprintf(stderr, "winmac_metal: WINMAC_METAL4_CMD=1 requires macOS 26+; using Metal 3\n");
     }
@@ -897,7 +1033,7 @@ static void mtl4_cmd_init(void)
 static int mtl4_cmd_active(void) { return 0; }
 static void mtl4_cmd_init(void) {}
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; }
-static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; }
+static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb) { (void)m3_cb; return 0; }
 static NTSTATUS wait_mtl4(struct wait_args *a) { (void)a; return 0; }
 
 #endif

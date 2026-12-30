@@ -90,6 +90,14 @@ pub(crate) enum Kind {
     Resolve = 43,
     /// `ClearRenderTargetView` of a rectangle, drawn ([`Stream::clear_rect`]).
     ClearRect = 44,
+    /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
+    WireResolve = 45,
+    /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaled output ([`Stream::rain_resolve`]).
+    RainResolve = 48,
+    /// `WINMAC_CONES_SMOOTH`: smooths the contact darkening right after its pass ([`Stream::smooth_cones`]).
+    SmoothCones = 49,
+    /// `WINMAC_CHARACTER_GRAPH`: the main characters' network in two programs ([`Stream::character_graph`]).
+    CharacterGraph = 51,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -124,6 +132,7 @@ pub(crate) const RT_REFIT: u64 = 0x100;
 pub(crate) const RT_GEOMETRY: usize = 13;
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
+#[derive(Clone, Copy)]
 pub(crate) enum Indirect<'a> {
     Draw { primitive: u64 },
     Indexed { primitive: u64, wide: bool, index: (Handle, u64) },
@@ -151,6 +160,45 @@ impl Attachment {
     fn actions(&self) -> u64 {
         u64::from(self.load) | u64::from(self.store) << 8
     }
+}
+
+/// [`Stream::rain_resolve`]: `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of `size`) times the alpha
+/// of `layer` (what lets the picture through) plus its colour. An output pixel is at `(p + 0.5) * scale + jitter` in it.
+pub(crate) struct RainResolve {
+    pub(crate) layer: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    /// The upscaler's jitter (pixels of the layer).
+    pub(crate) jitter: [f32; 2],
+    /// The layer's size over the output's.
+    pub(crate) scale: [f32; 2],
+    /// The near plane and where the layer grows faint, in metres (0: nowhere), by the scene depth.
+    pub(crate) near: f32,
+    pub(crate) edge: f32,
+    pub(crate) depth_resource_id: u64,
+    /// How much of what the layer makes brighter, and of what it makes darker, counts (1: all).
+    pub(crate) look: [f32; 2],
+}
+
+/// [`Stream::wire_resolve`]: what darkens `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of
+/// `size`) toward `color` (linear) by the `R16Float` `coverage` times `gain`, where the wire at `wire_depth`
+/// (`R32Float`; 1 - depth unless `reversed`) is not behind the scene depth, `bias` allowed.
+pub(crate) struct WireResolve {
+    pub(crate) coverage: Handle,
+    pub(crate) wire_depth: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    pub(crate) gain: f32,
+    pub(crate) bias: f32,
+    pub(crate) color: [f32; 3],
+    pub(crate) reversed: bool,
+    /// Where an output pixel is in the coverage, in output pixels from itself.
+    pub(crate) shift: [f32; 2],
+    /// Where it is in the scene depth, likewise.
+    pub(crate) look: [f32; 2],
+    /// Scene depth texels per output pixel.
+    pub(crate) scale: [f32; 2],
+    pub(crate) depth_resource_id: u64,
 }
 
 /// A Metal shader stage of a render pipeline.
@@ -235,6 +283,9 @@ pub(crate) struct Stream {
     /// other data: the GPU wrote into it and the title crashed, and
     /// released ones faulted the GPU).
     fixups: Vec<Fixup>,
+    /// `WINMAC_WIRE_OVERLAY`: the wire draws' viewports (their first word, how many, and the output pixels they were
+    /// moved by), whose place is settled at submission ([`Stream::move_wires`]).
+    wires: Vec<(usize, usize, [f32; 2])>,
     /// The first operand word of the last command recorded.
     last_op: usize,
     /// The argument unit the last command kept.
@@ -713,6 +764,12 @@ impl Stream {
         self.push(Kind::EndPass, &[]);
     }
 
+    /// Ends a pass whose programs may have written title memory (buffers, unordered access views): what they wrote
+    /// is made visible at its other GPU addresses for the compute work behind it.
+    pub(crate) fn end_pass_written(&mut self) {
+        self.push(Kind::EndPass, &[1]);
+    }
+
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {
         self.push(Kind::RenderPipeline, &[pipeline, depth_stencil]);
     }
@@ -732,6 +789,29 @@ impl Stream {
             o.extend([pair(v[0], v[1]), pair(v[2], v[3]), pair(v[4], v[5])]);
         }
         self.push(Kind::Viewports, &o);
+    }
+
+    /// [`Stream::viewports`] of a wire draw, which are moved by `-moved` already.
+    pub(crate) fn wire_viewports(&mut self, viewports: &[[f32; 6]], moved: [f32; 2]) {
+        self.viewports(viewports);
+        self.wires.push((self.last_op + 1, viewports.len(), moved));
+    }
+
+    /// Whether a wire draw was moved by other than `moved`.
+    pub(crate) fn wires_elsewhere(&self, moved: [f32; 2]) -> bool {
+        self.wires.iter().any(|w| w.2 != moved)
+    }
+
+    /// Moves the wire draws in `words` (this stream's, or its copy with the addresses of now) by `-moved` instead of
+    /// by what they were recorded with.
+    pub(crate) fn move_wires(&self, words: &mut [u64], moved: [f32; 2]) {
+        for &(at, n, was) in &self.wires {
+            for v in 0..n {
+                let word = &mut words[at + 3 * v];
+                let (x, y) = (f32::from_bits(*word as u32), f32::from_bits((*word >> 32) as u32));
+                *word = pair(x + was[0] - moved[0], y + was[1] - moved[1]);
+            }
+        }
     }
 
     /// Scissor rectangles: x, y, width, height each.
@@ -782,6 +862,87 @@ impl Stream {
                 pair(values[2], values[3]),
             ],
         );
+    }
+
+    /// `WINMAC_WIRE_OVERLAY`: darkens an upscaler's output by a wire coverage target ([`WireResolve`]).
+    /// Outside a render pass.
+    pub(crate) fn wire_resolve(&mut self, r: &WireResolve) {
+        self.push(
+            Kind::WireResolve,
+            &[
+                r.coverage,
+                r.wire_depth,
+                r.dst,
+                u64::from(r.size[0]) | u64::from(r.size[1]) << 32,
+                pair(r.gain, r.bias),
+                pair(r.color[0], r.color[1]),
+                u64::from(r.color[2].to_bits()) | u64::from(r.reversed) << 32,
+                pair(r.shift[0], r.shift[1]),
+                pair(r.scale[0], r.scale[1]),
+                r.depth_resource_id,
+                pair(r.look[0], r.look[1]),
+            ],
+        );
+    }
+
+    /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaler's output ([`RainResolve`]). Outside a render pass.
+    pub(crate) fn rain_resolve(&mut self, r: &RainResolve) {
+        let size = u64::from(r.size[0]) | u64::from(r.size[1]) << 32;
+        self.push(Kind::RainResolve, &[r.layer, r.dst, size, pair(r.jitter[0], r.jitter[1]), pair(r.scale[0], r.scale[1]), pair(r.near, r.edge), r.depth_resource_id, pair(r.look[0], r.look[1])]);
+    }
+
+    /// `WINMAC_CONES_SMOOTH`: smooths `cones` over neighbours whose `depth` lies on one plane with a pixel's, to
+    /// `tolerance` of it, in twice `rounds` steps of 3 x 3; `swap`: 8 s in 16 only. Outside a render pass.
+    pub(crate) fn smooth_cones(&mut self, cones: Handle, depth: Handle, size: [u32; 2], tolerance: f32, rounds: u32, swap: bool) {
+        self.push(
+            Kind::SmoothCones,
+            &[
+                cones,
+                depth,
+                u64::from(size[0]) | u64::from(size[1]) << 32,
+                u64::from(tolerance.to_bits()) | u64::from(rounds) << 32,
+                u64::from(swap),
+            ],
+        );
+    }
+
+    /// `WINMAC_CHARACTER_GRAPH`: our two programs for 1 to 32 jobs (tools/metal/bridge/character-graph.h). Six words a job:
+    /// the GPU addresses of the plan, the weights, the input, the memory between the programs and the result, and the
+    /// count of results. `titles`: the words that are title addresses, and what is there. Outside a render pass.
+    pub(crate) fn character_graph(&mut self, jobs: &[u64], titles: &[(usize, crate::character_graph::Range)]) {
+        debug_assert!(jobs.len() % 6 == 0 && (1..=crate::character_graph::JOBS).contains(&(jobs.len() / 6)));
+        self.push(Kind::CharacterGraph, jobs);
+        for (word, range) in titles {
+            self.fix_gpu(*word, range.address, range.bytes);
+        }
+    }
+
+    /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
+    pub(crate) fn append(&mut self, other: &Stream) {
+        if other.commands == 0 {
+            return;
+        }
+        let (w, u) = (self.words.len(), self.bytes.len());
+        self.words.extend_from_slice(&other.words);
+        self.bytes.extend_from_slice(&other.bytes);
+        self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
+        self.fixups.extend(other.fixups.iter().map(|f| Fixup {
+            fix: match f.fix {
+                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Gpu { word } => Fix::Gpu { word: word + w },
+                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
+                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
+                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
+            },
+            ..*f
+        }));
+        self.wires.extend(other.wires.iter().map(|&(at, n, moved)| (at + w, n, moved)));
+        self.commands += other.commands;
+        self.last_op = other.last_op + w;
+        self.last_kept = other.last_kept + u;
+        self.last_barrier = other.last_barrier;
+        self.held = None;
+        self.run_known = false;
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
@@ -1051,38 +1212,39 @@ impl Stream {
             unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
         };
         let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
-            .fixups
-            .iter()
-            .map(|f| {
+        let mut out: Option<(Vec<u64>, Vec<u128>)> = None;
+        for f in &self.fixups {
+            let (handle, offset, wrap_offset, gpu, id) =
                 if matches!(f.fix, Fix::PairIndex { .. } | Fix::WrapOffset { .. }) {
                     if let Some((va, res)) = last_root
                         && va == f.va
                     {
-                        return res;
+                        res
+                    } else {
+                        let res = resolve(f.va, f.len, true);
+                        last_root = Some((f.va, res));
+                        res
                     }
-                    let res = resolve(f.va, f.len, true);
-                    last_root = Some((f.va, res));
-                    res
                 } else {
                     resolve(f.va, f.len, false)
+                };
+            let (cur_words, cur_bytes): (&[u64], &[u128]) = match out.as_ref() {
+                Some((w, b)) => (w, b),
+                None => (&self.words, &self.bytes),
+            };
+            let differs = match f.fix {
+                Fix::Place { handle: h, offset: o } => cur_words[h] != handle || cur_words[o] != offset,
+                Fix::Gpu { word } => cur_words[word] != gpu,
+                Fix::Bytes { unit, byte } => read_u64(cur_bytes, unit, byte) != gpu,
+                Fix::PairIndex { unit, byte, first, uav } => {
+                    read_u32(cur_bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
                 }
-            })
-            .collect();
-        let moved = self.fixups.iter().zip(&now).any(|(f, &(handle, offset, wrap_offset, gpu, id))| match f.fix {
-            Fix::Place { handle: h, offset: o } => self.words[h] != handle || self.words[o] != offset,
-            Fix::Gpu { word } => self.words[word] != gpu,
-            Fix::Bytes { unit, byte } => read_u64(&self.bytes, unit, byte) != gpu,
-            Fix::PairIndex { unit, byte, first, uav } => {
-                read_u32(&self.bytes, unit, byte) != super::pages::pair_index_of(first, id) + u32::from(uav)
+                Fix::WrapOffset { unit, byte } => read_u32(cur_bytes, unit, byte) != wrap_offset as u32,
+            };
+            if !differs {
+                continue;
             }
-            Fix::WrapOffset { unit, byte } => read_u32(&self.bytes, unit, byte) != wrap_offset as u32,
-        });
-        if !moved {
-            return None;
-        }
-        let (mut words, mut bytes) = (self.words.clone(), self.bytes.clone());
-        for (f, &(handle, offset, wrap_offset, gpu, id)) in self.fixups.iter().zip(&now) {
+            let (words, bytes) = out.get_or_insert_with(|| (self.words.clone(), self.bytes.clone()));
             match f.fix {
                 Fix::Place { handle: h, offset: o } => (words[h], words[o]) = (handle, offset),
                 Fix::Gpu { word } => words[word] = gpu,
@@ -1101,6 +1263,7 @@ impl Stream {
                 },
             }
         }
+        let (mut words, bytes) = out?;
         let base = bytes.as_ptr() as u64;
         for &(word, at) in &self.patches {
             words[word] = base + at as u64 * 16;
@@ -1148,6 +1311,20 @@ mod tests {
             }
             assert_eq!(stream.bytes, expected);
         }
+    }
+
+    #[test]
+    fn a_characters_job_is_six_words_with_its_title_addresses_resolved_again() {
+        let range = |address| crate::character_graph::Range { address, bytes: 64 };
+        let mut s = Stream::default();
+        s.barrier();
+        let from = s.words().len();
+        s.character_graph(&(1..=12).collect::<Vec<u64>>(), &[(1, range(0x1000)), (2, range(0x2000)), (10, range(0x3000))]);
+        assert_eq!(s.words()[from], 51 | 13 << 16);
+        assert_eq!(s.words()[from + 1..], (1..=12).collect::<Vec<u64>>());
+        let now = |va: u64, len: u64, _root: bool| (0, 0, 0, va * 16 + len, None);
+        let (words, _) = s.resolved(now).expect("moved");
+        assert_eq!(words[from + 1..], [1, 0x1_0040, 0x2_0040, 4, 5, 6, 7, 8, 9, 10, 0x3_0040, 12]);
     }
 
     #[test]
@@ -1253,6 +1430,78 @@ mod tests {
         assert_eq!(w[49], 32 | 10 << 16);
         assert_eq!(&w[50..59], &[1, 7, 48, 60, 256, 100, 8, 0, 77]);
         assert_eq!(s.fixups[1].fix, Fix::Place { handle: 51, offset: 52 }, "the pass's source");
+    }
+
+    #[test]
+    fn wire_draws_are_moved_again_at_submission_and_no_others() {
+        let port = |x: f32, y: f32| [x, y, 2304.0, 1440.0, 0.0, 1.0];
+        let build = |moved: [f32; 2]| {
+            let mut draw = Stream::default();
+            draw.copy((10, 20), (30, 40), 16);
+            let mut s = Stream::default();
+            s.viewports(&[port(5.0, 6.0)]);
+            for at in [-0.25f32, 0.25] {
+                s.wire_viewports(&[port(at - moved[0], at - moved[1]), port(1.0 - moved[0], 2.0 - moved[1])], moved);
+                s.append(&draw);
+            }
+            // Joined to what a list recorded before.
+            let mut whole = Stream::default();
+            whole.barrier();
+            whole.append(&s);
+            whole
+        };
+        let (was, now) = ([0.5, -0.25], [-0.125, 0.75]);
+        let s = build(was);
+        assert!(!s.wires_elsewhere(was) && s.wires_elsewhere(now));
+        let mut words = s.words().to_vec();
+        s.move_wires(&mut words, now);
+        assert_eq!(words, build(now).words());
+        assert_ne!(words, s.words());
+    }
+
+    #[test]
+    fn resolved_returns_none_when_unmoved_and_patches_only_moved_fixups() {
+        let mut s = Stream::default();
+        s.copy((10, 20), (30, 40), 16);
+        s.fix_place(0, 1, 0x1000, 16);
+        s.words.push(0xAAAA);
+        s.fixups.push(Fixup { fix: Fix::Gpu { word: s.words.len() - 1 }, va: 0x2000, len: 16 });
+        let unit = s.keep(&[0u8; 16]);
+        unsafe {
+            s.bytes.as_mut_ptr().cast::<u8>().add(unit * 16).cast::<u64>().write_unaligned(0xBBBB);
+            s.bytes.as_mut_ptr().cast::<u8>().add(unit * 16 + 8).cast::<u32>().write_unaligned(12);
+        }
+        s.fixups.push(Fixup { fix: Fix::Bytes { unit, byte: 0 }, va: 0x3000, len: 16 });
+        s.fixups.push(Fixup { fix: Fix::WrapOffset { unit, byte: 8 }, va: 0x4000, len: 16 });
+
+        let calls = std::cell::Cell::new(0usize);
+        let unmoved = s.resolved(|va, _, _| {
+            calls.set(calls.get() + 1);
+            match va {
+                0x1000 => (10, 20, 0, 0, None),
+                0x2000 => (0, 0, 0, 0xAAAA, None),
+                0x3000 => (0, 0, 0, 0xBBBB, None),
+                0x4000 => (0, 0, 12, 0, None),
+                _ => unreachable!(),
+            }
+        });
+        assert!(unmoved.is_none());
+        assert_eq!(calls.get(), 4);
+
+        let (words, bytes) = s
+            .resolved(|va, _, _| match va {
+                0x1000 => (10, 20, 0, 0, None),
+                0x2000 => (0, 0, 0, 0xCCCC, None),
+                0x3000 => (0, 0, 0, 0xDDDD, None),
+                0x4000 => (0, 0, 28, 0, None),
+                _ => unreachable!(),
+            })
+            .expect("late fixups moved");
+        assert_eq!((words[1], words[2]), (10, 20));
+        assert_eq!(words[words.len() - 1], 0xCCCC);
+        let got_gpu = unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16).cast::<u64>().read_unaligned() };
+        let got_off = unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + 8).cast::<u32>().read_unaligned() };
+        assert_eq!((got_gpu, got_off), (0xDDDD, 28));
     }
 }
 

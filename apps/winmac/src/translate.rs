@@ -289,11 +289,8 @@ pub fn run(
     let total = Mutex::new(Tally::default());
     let started = std::time::Instant::now();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -434,6 +431,17 @@ pub fn run(
     Ok(())
 }
 
+/// What a completion marker holds. Up to v0.1.16 it was `ok`, also where no Metal device was made and every pipeline had
+/// failed (#664): those markers count no more.
+#[cfg(any(windows, target_os = "macos"))]
+const WARM_DONE: &[u8] = b"ok 2";
+
+/// Whether the Metal stage of a warm-up did anything: with failures only (no device, a library of another version) the
+/// pack is not done, and the next start tries again. Single programs that fail do so every time and do not count.
+fn metal_stage_ran(done: usize, failed: usize) -> bool {
+    done > 0 || failed == 0
+}
+
 /// The cache folder already identifies the translator. Include the pack
 /// revision and runtime variants so switching settings can warm another set.
 #[cfg(any(windows, target_os = "macos"))]
@@ -453,11 +461,17 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
         "WINMAC_OUTPUT",
         "WINMAC_CONSOLE",
         "WINMAC_CONSERVATIVE_HIZ",
+        "WINMAC_MAKEUP_FIX",
+        "WINMAC_CUBE_ARRAYS",
+        "WINMAC_KEEP_LEGACY_ZERO",
+        "WINMAC_LIGHT_LIMITS",
+        "WINMAC_LANE_BRANCHES",
         "WINMAC_GPU",
         "WINMAC_PREWARM_METAL",
         "WINMAC_METAL_MTL4_COMPILER",
         "WINMAC_METAL_IR_FLAGS",
         "WINMAC_METAL_BOUNDS",
+        "WINMAC_METAL_BOUNDS_FOR",
         "WINMAC_METAL_NATIVE_SAMPLES",
         "WINMAC_METAL_F16_RNE",
         "WINMAC_METAL_REQ_TPG",
@@ -475,6 +489,13 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
                 key.update(value.as_encoded_bytes());
             }
         }
+    }
+    if winmac_gpu::full_reflections::on() {
+        key.update(b"full reflections");
+    }
+    // The default list of the programs that keep their bounds checks: a longer one makes other pipelines.
+    if let Some(list) = winmac_gpu::title_defaults::built_in().bounds_for {
+        key.update(list.as_bytes());
     }
     if let Some(m) = winmac_gpu::pipeline::msc_lib_metadata() {
         key.update(&m.len().to_le_bytes());
@@ -515,7 +536,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         }
         _ => None,
     };
-    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(b"ok")) {
+    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(WARM_DONE)) {
         println!("Shader pack scan skipped (previously processed). Metal pipelines are built during play.");
         return Ok(());
     }
@@ -548,12 +569,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let counts = [const { AtomicUsize::new(0) }; 3];
     // Metal Stage-2 IR warmed, compute PSOs built, compute PSOs already cached, Metal failures.
     let metal_counts = [const { AtomicUsize::new(0) }; 4];
+    // A file that could not be read through must not be stamped as warmed.
+    let read_failed = std::sync::atomic::AtomicBool::new(false);
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        for entry in crate::discovery::files(root) {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);
@@ -563,9 +583,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             let discovered = AtomicUsize::new(0);
             let path = entry.path();
             std::thread::scope(|s| {
+                // No messages per container. The last sender drops when discovery
+                // and all workers finish, waking the reporter even for empty files.
+                let (running, finished) = std::sync::mpsc::channel();
                 let workers: Vec<_> = (0..threads.max(1))
                     .map(|_| {
+                        let worker = running.clone();
                         s.spawn(|| {
+                            let _running = worker;
                             loop {
                                 let bytes = match lock(&rx).recv() {
                                     Ok(bytes) => bytes,
@@ -639,15 +664,19 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let producer = s.spawn(|| {
-                    let _ = crate::discovery::visit_with_total(
+                s.spawn(|| {
+                    let _running = running;
+                    if let Err(e) = crate::discovery::visit_with_total(
                         path,
                         |est| total.store(est, Ordering::Release),
                         |bytes| {
                             discovered.fetch_add(1, Ordering::Relaxed);
                             tx.send(bytes.into_owned()).is_ok()
                         },
-                    );
+                    ) {
+                        tracing::warn!("{}: read failed: {e}", path.display());
+                        read_failed.store(true, Ordering::Relaxed);
+                    }
                     drop(tx);
                 });
                 let [c, t, r] = &counts;
@@ -658,7 +687,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     "containers",
                     &taken,
                     started,
-                    &producer,
+                    &finished,
                     &workers,
                     || {
                         let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
@@ -703,18 +732,21 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             println!("  skipped    {count:>5}  {reason} (e.g. {sample})");
         }
     }
+    let mut metal_ran = true;
     if warm_metal {
         winmac_gpu::pipeline::save_pipeline_cache();
         let [ir_warmed, cs_built, cs_cached, metal_failed] = metal_counts.map(AtomicUsize::into_inner);
         println!(
             "metal        {ir_warmed} graphics IR warmed, {cs_built} compute PSOs built, {cs_cached} compute cached, {metal_failed} failed"
         );
+        metal_ran = metal_stage_ran(ir_warmed + cs_built + cs_cached, metal_failed);
         if let Some(summary) = winmac_gpu::pipeline::metal_archive_summary() {
             println!("metal_archive {summary}");
         }
     }
-    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
-        std::fs::write(path, b"ok")?;
+    let complete = !read_failed.into_inner();
+    if let Some(path) = stamp.filter(|_| complete && cached + translated > 0 && bytes > 0 && metal_ran) {
+        std::fs::write(path, WARM_DONE)?;
     }
     if pipelines {
         crate::prebuild::run(&paths, threads, false)?;
@@ -772,14 +804,14 @@ pub(crate) fn report<T>(
 /// Like [`report`], but runs concurrently with a streaming discovery producer
 /// so progress lines (and the macOS prewarm progress window) update while the
 /// bounded channel is still being fed.
-fn report_streaming<P, T>(
+fn report_streaming<T>(
     file: &Path,
     total: &AtomicUsize,
     discovered: &AtomicUsize,
     what: &str,
     next: &AtomicUsize,
     started: std::time::Instant,
-    producer: &std::thread::ScopedJoinHandle<'_, P>,
+    finished: &std::sync::mpsc::Receiver<()>,
     workers: &[std::thread::ScopedJoinHandle<'_, T>],
     extra: impl Fn() -> String,
 ) {
@@ -824,23 +856,45 @@ fn report_streaming<P, T>(
             extra()
         ))
     };
-    let mut shown = std::time::Instant::now();
-    while !producer.is_finished() || !workers.iter().all(|w| w.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if shown.elapsed() >= every {
-            shown = std::time::Instant::now();
-            if let Some(line) = format_line(false) {
-                if terminal {
-                    eprint!("\r{line}");
-                } else {
-                    eprintln!("{line}");
-                }
+    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(every) {
+        if let Some(line) = format_line(false) {
+            if terminal {
+                eprint!("\r{line}");
+            } else {
+                eprintln!("{line}");
             }
         }
     }
     if let Some(line) = format_line(true) {
         eprintln!("{}{line}", if terminal { "\r" } else { "" });
     }
+}
+
+#[test]
+fn streaming_report_wakes_on_completion_before_threads_exit() {
+    use std::sync::mpsc::channel;
+    let (running, finished) = channel();
+    let (release, wait) = channel();
+    let reports = std::cell::Cell::new(0);
+    let jobs = AtomicUsize::new(1);
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            // Hold the thread open after its work ends. A reporter waiting on
+            // thread exit instead of completion would leave us waiting here.
+            drop(running);
+            wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        });
+        report_streaming(
+            Path::new("fixture"), &jobs, &jobs, "containers", &jobs,
+            std::time::Instant::now(), &finished, &[worker],
+            || {
+                reports.set(reports.get() + 1);
+                String::new()
+            },
+        );
+        release.send(()).unwrap();
+    });
+    assert_eq!(reports.get(), 1);
 }
 
 #[cfg(windows)]
@@ -1274,6 +1328,16 @@ fn thread_count(jobs: Option<usize>) -> usize {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod warm_tests {
+    #[test]
+    fn a_metal_stage_of_failures_only_is_not_done() {
+        assert!(!super::metal_stage_ran(0, 25_693));
+        assert!(super::metal_stage_ran(23_012, 3));
+        assert!(super::metal_stage_ran(0, 0));
+    }
 }
 
 #[cfg(all(test, windows))]

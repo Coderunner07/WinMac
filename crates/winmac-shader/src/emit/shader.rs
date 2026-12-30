@@ -19,7 +19,7 @@ pub(crate) struct CleanScope(u32);
 
 impl CleanScope {
     pub(crate) fn new(passes: u32) -> Self {
-        CleanScope(CLEAN.with(|c| c.replace(passes & opt::MODULE)))
+        CleanScope(CLEAN.with(|c| c.replace(passes & (opt::MODULE | opt::LOWERING))))
     }
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn clean_in_tests() -> u32 {
         };
         match n {
             Some(1) => opt::ALL,
-            Some(n) => n & opt::MODULE,
+            Some(n) => n & (opt::MODULE | opt::LOWERING),
             None => 0,
         }
     })
@@ -98,6 +98,10 @@ pub const HEAP_SAMPLERS: u32 = 2048;
 /// holds no buffer view where a shader reads one at an index it computes
 /// (`emit`, "Buffer views at computed heap indices").
 pub const NULL_BUFFER_VIEW: u32 = HEAP_VIEWS - 2;
+/// The heap index of the host's null ray-tracing acceleration structure
+/// view (pointing at the empty top level), used when a heap-indexed ray
+/// query computes an out-of-bounds heap index.
+pub const NULL_STRUCTURE_VIEW: u32 = HEAP_VIEWS - 4;
 /// The view-mark table's register: `t2` (a raw root SRV) in
 /// [`MEMORY_SPACE`] (`emit`, "Write marks").
 pub const VIEW_MARKS: u32 = 2;
@@ -508,6 +512,19 @@ impl Shader {
         h
     }
 
+    /// The handle of a host ray-tracing structure read from the resource heap
+    /// at `index`, clamped to [`NULL_STRUCTURE_VIEW`] (empty top level) so an
+    /// out-of-bounds index never dereferences a null texture/buffer entry.
+    pub fn heap_structure_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        let limit = self.m.i32(NULL_STRUCTURE_VIEW);
+        let over = self.m.cmp(block, pred::IUGT, index, limit);
+        let clamped = self.m.select(block, over, limit, index);
+        // Resource kind 16: RTAccelerationStructure.
+        let h = self.heap_handle(block, clamped, false, nonuniform, (16, 0));
+        self.flags |= flags::RAY_QUERIES;
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`.
     pub fn root_uav_handle(&mut self, slot: u8, coherent: bool) -> V {
         if let Some(&(_, h, _)) = self
@@ -757,10 +774,12 @@ impl Shader {
         // code; `uses` below then sees
         // what they left. Exact: the module computes the same values and
         // has the same effects for every input. Off by default.
-        let passes = self.clean;
+        let passes = self.clean & opt::MODULE;
+        self.m.lds_shape = self.threads.map(|t| (t, self.lds_dwords));
+        self.m.one_wave = self.threads.is_some_and(|t| t.iter().product::<u32>() <= 64);
         #[cfg(test)]
-        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() != 0))
-            .then(|| opt::check::before(&self.m));
+        let check = (passes != 0 && (opt::check::armed() || clean_in_tests() & opt::MODULE != 0))
+            .then(|| opt::check::before(&mut self.m, passes, self.threads));
         if passes != 0 {
             self.m.optimise(passes);
         }

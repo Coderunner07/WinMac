@@ -271,6 +271,8 @@ mod capture_scan_tests;
 mod bvh_tests;
 mod container;
 #[cfg(test)]
+mod cube_array_tests;
+#[cfg(test)]
 mod code_table_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.
 pub mod root;
@@ -288,6 +290,8 @@ mod flow_tests;
 mod f64_tests;
 #[cfg(test)]
 mod fast_math_tests;
+#[cfg(test)]
+mod f16_const_tests;
 #[cfg(test)]
 mod f16_host_tests;
 #[cfg(test)]
@@ -308,10 +312,16 @@ mod image_store_tests;
 mod lds_order_tests;
 #[cfg(test)]
 mod lds_rounds_tests;
+#[cfg(test)]
+mod lds_waits_tests;
 mod lockstep;
 mod lower;
 #[cfg(test)]
 mod clean_tests;
+#[cfg(test)]
+mod cube_direct_tests;
+#[cfg(test)]
+mod first_active_tests;
 #[cfg(test)]
 mod mac_tests;
 #[cfg(test)]
@@ -324,16 +334,23 @@ mod deltas;
 mod rect;
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
-pub use rect::{rectangle_gs, right_angle};
+pub use rect::{CONSERVATIVE_MARGIN, Culled, conservative_gs, only_flat_inputs, rectangle_gs, right_angle};
 #[cfg(all(test, windows))]
 mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+mod meshexact;
+pub use meshexact::mesh_exact_enabled;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod view_end;
 mod water;
+pub use view_end::{view_ends_for, with_view_ends};
 pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
+pub use lower::reads_cube_array;
+mod full_reflections;
+pub use full_reflections::{full_reflections_for, with_full_reflections};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
@@ -373,7 +390,7 @@ pub use sampler::StaticSampler;
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
+    NULL_STRUCTURE_VIEW, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_GAP_BITS, VIEW_GAP_SHIFT, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
@@ -595,6 +612,14 @@ pub mod host_slot {
 /// The loop limit without an override: 2^14.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Whether the host keeps a top level's instances in places of their own rather than in the title's order, so that it can refit it
+/// (`WINMAC_METAL_RT_TOP_REFIT` above 0): the title's index of an instance, 16 bits, is then in the top bytes of its ID and of
+/// its contribution, which are both 24 bits. Part of the translation: the shader cache keys on it.
+pub fn ray_places() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_METAL_RT_TOP_REFIT").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|n| n > 0)))
+}
+
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
@@ -702,6 +727,21 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// Whether this shader's `SFI0` feature flags include
+    /// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` (`shader::flags::RAY_QUERIES`).
+    pub fn uses_ray_queries(&self) -> bool {
+        const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+        let Ok(c) = Container::parse(&self.dxil) else {
+            return false;
+        };
+        c.part(FourCC::SFI0)
+            .and_then(|p| p.data.get(..8))
+            .is_some_and(|b| {
+                let flags = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                flags & SFI0_RAYTRACING_TIER_1_1 != 0
+            })
+    }
 }
 
 /// [`UserData::dword`] of a root descriptor's entry that takes the heap
@@ -755,6 +795,11 @@ pub struct Options {
     /// stores (module notes, "Atomic locks"), for hosts that claim the
     /// 64-bit atomics and leave the texels untouched (D3DMetal).
     pub atomic_locks: bool,
+    /// With [`Options::atomic_locks`]: a 64-bit image `umax` or `umin` whose old value nothing asks for is the
+    /// host's own atomic all the same; the others (glc, `cmpswap`, `add`) stay under locks. For Metal, whose
+    /// 64-bit texture atomics are those two and give nothing back (Apple family 9 and later). The shader cache
+    /// keys on it. Mac.
+    pub atomic_native: bool,
     /// With [`Options::atomic_locks`]: every lane of a wave first tries its
     /// lock in [`ATOMIC_LOCK_ROUNDS`] rounds, and only lanes still not done
     /// take turns (module notes, "Atomic locks"). The translation differs,
@@ -837,6 +882,13 @@ pub struct Options {
     /// reduction bilinear sampler returns, made by hand where the host
     /// ignores reduction (`lower::Mac::min_gather`). Set per program by the caller; the shader cache keys on it.
     pub min_gather_samples: bool,
+    /// A pixel program's `image_sample_lz` of the console's 2D array
+    /// dimension reads an array of cubes, whose third coordinate is the face
+    /// plus 8 times the cube, not a plain 2D array (`lower::cube_array`;
+    /// `WINMAC_CUBE_ARRAYS=1`). Set per program by the caller
+    /// ([`reads_cube_array`]): the instruction does not say which it is. The
+    /// shader cache keys on it.
+    pub cube_arrays: bool,
     /// With [`Options::halves_exchange`]: a program whose hand-overs sit
     /// in code only some lanes run (behind an early-out, inside `if`
     /// bodies) is translated with those skips left out, every lane walking
@@ -883,6 +935,14 @@ pub struct Options {
     /// round-to-odd sum. Produces the same bits. The shader cache keys on it.
     /// Mac.
     pub f16_lean: bool,
+    /// A built-in fractional constant (0.5, 1.0, 2.0, 4.0, their negatives,
+    /// 1/2pi) in a 16-bit source of `v_pack_b32_f16`, `v_fma_mix_f32`,
+    /// `v_fma_mixlo_f16` or `v_fma_mixhi_f16` is the 16-bit number, as on the
+    /// console and as in every other 16-bit instruction here
+    /// (`lower::Mac::f16_const`; `WINMAC_F16_CONST=1`). Off: the 32-bit
+    /// number, whose low half is 0 for all but 1/2pi. A correction, so it
+    /// changes results. The shader cache keys on it.
+    pub f16_const: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -901,6 +961,11 @@ pub struct Options {
     /// explains in full ([`queries`]; `WINMAC_RAY_QUERIES`). Off by
     /// default. The shader cache keys on it. Mac.
     pub ray_queries: bool,
+    /// With [`Options::ray_queries`]: each lane of a query reads its own
+    /// candidate and hit where the title's walk read once for the wave, and
+    /// nothing of the title's structure (`queries::own_lanes`;
+    /// `WINMAC_RAY_OWN_LANES=1`). The shader cache keys on it. Mac.
+    pub ray_own_lanes: bool,
     /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
     /// `WINMAC_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
     /// and the box bounds decoded per layout. Mode 3 also simplifies
@@ -925,6 +990,12 @@ pub struct Options {
     /// (measured on D3DMetal). Exact for the LDS, or the program stays as
     /// it was. The shader cache keys on it.
     pub lds_rounds: bool,
+    /// The group barriers that order the LDS of a compute group of one
+    /// console wave stand at as few places, and in as few rounds of its
+    /// loops, as keep what the program computes (`lower::lds_waits`): none
+    /// between atomics of one commutative operation that hand nothing back.
+    /// The shader cache keys on it.
+    pub lds_waits: bool,
     /// A compute program for dispatches whose counts are threads, not groups
     /// (the console's `DispatchX` with its thread-dimensions flag): the last
     /// group in a dimension is partial. The host runs whole groups, rounded
@@ -1002,6 +1073,23 @@ pub struct Options {
     /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
     /// it. Mac.
     pub uniform_first: bool,
+    /// A traced ray must also have every component of its origin and
+    /// direction finite and a direction that is not zero, or it is a miss
+    /// (`lower::bvh`'s `ray_valid`; sahib453/WinMac#512). The console's walk of
+    /// such a ray commits nothing; the host's is not defined, and on an M5
+    /// Pro such rays went with 200-680 ms frames in crowds. Off: only NaNs and
+    /// t min above t max are misses, as before. The shader cache keys on it. Mac.
+    pub ray_strict: bool,
+    /// NaN tests on a 32-bit float's bits (`Lower::is_nan`): the compares
+    /// `v_cmp_o`/`v_cmp_u` and the unordered ones (`nge`, `nlg`, `ngt`, `nle`,
+    /// `neq`, `nlt`), and the translator's own NaN checks (median of three,
+    /// sine and cosine, float-to-int conversions, the ray check). A float
+    /// compare of a value with itself may be folded by a compiler that
+    /// assumes no NaNs; the bits may not. With it the Metal shader converter
+    /// can run with its NaN/Inf optimisation on (compatibility flag 0x200
+    /// left out, the bridge's `WINMAC_NAN_BITS`). Off: float compares, as
+    /// before. The shader cache keys on it. Mac.
+    pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1049,6 +1137,11 @@ pub struct Options {
     /// every lane, so narrowed lanes counted as active. The
     /// shader cache keys on it. Mac.
     pub halves_exec_ballot: bool,
+    /// In a compute program of 32-lane console waves, a first-lane read (`v_readfirstlane_b32`) where the
+    /// program has turned lanes off without a branch reads the first lane still on, as the console does
+    /// ([`lower::first_active`]). Off: the first lane that runs the block, which may be one that was turned
+    /// off. The shader cache keys on it. Mac.
+    pub first_active: bool,
     /// The console's flush of 32-bit denormals (`Lower::ftz`, five
     /// instructions) is left out where the value cannot be one
     /// (`lower::fast_math`, "Values known flushed"): the result of a
@@ -1070,6 +1163,10 @@ pub struct Options {
     /// on floating-point DXIL binary ops (`WINMAC_DXIL_FAST_MATH=1`). Off by default;
     /// the shader cache keys on it. Mac.
     pub dxil_fast_math: bool,
+    /// Opt-in bit-exact Apple GPU (family 7–10) DAZ/FTZ float lowering,
+    /// exponent-interval tracking, and `f32` guarded writes
+    /// (`WINMAC_AGX_FAST_VALU=1`). Off by default; the shader cache keys on it.
+    pub agx_fast_valu: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1118,7 +1215,22 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
-    /// Every pass.
+    /// Each lane walks the lights its own mask holds.
+    pub const OWN_LIGHTS: u32 = super::bitcode::opt::OWN_LIGHTS;
+    /// With it: also where the title does not test the lane's own bit.
+    pub const OWN_LIGHTS_ALL: u32 = super::bitcode::opt::OWN_LIGHTS_ALL;
+    /// Integers whose bits nothing reads go, and checks the ranges of values settle.
+    pub const BITS: u32 = super::bitcode::opt::BITS;
+    /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
+    pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
+    /// Typed buffers are read and written through their float view alone.
+    pub const TYPED_ONE: u32 = super::bitcode::opt::TYPED_ONE;
+    /// A read-only buffer's slot is not asked whether it holds a buffer view.
+    pub const SLOT_NULLS: u32 = super::bitcode::opt::SLOT_NULLS;
+    /// Work whose result only some lanes need runs behind their own branch. Not in [`ALL`]: a few programs get it by name
+    /// (`WINMAC_LANE_BRANCHES=1`).
+    pub const LANES: u32 = super::bitcode::opt::LANES;
+    /// Every pass that is on unless named otherwise.
     pub const ALL: u32 = super::bitcode::opt::ALL;
 }
 
@@ -1257,6 +1369,9 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     postfx::apply(&mut native);
     // The water's fixes [`with_water_fixes`] asks for, likewise.
     water::apply(&mut native);
+    // The reflections' programs for the full render size, if [`with_full_reflections`] asks, after
+    // the water's (which know their programs by the code as stored).
+    full_reflections::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1584,22 +1699,68 @@ fn emit_pruned(
     }
     if keep.is_none() {
         HALVES_WHY.with(|r| r.borrow_mut().clear());
-        if let Some(exact) = walk::exact(input, options) {
+        let mut tried = Tried::default();
+        if let Some(exact) = walk::exact(input, options, &mut tried) {
             set_halves_report("walk", &[]);
             return Ok(exact);
         }
-        if let Some(exact) = lockstep::exact(input, options) {
+        if let Some(exact) = lockstep::exact(input, options, &mut tried) {
             set_halves_report("lockstep", &[]);
             return Ok(exact);
         }
-    }
-    HALF_READS.with(|r| r.borrow_mut().clear());
-    let made = emit_form(input, options, keep);
-    if keep.is_none() {
+        let made = tried.lower(input, options);
         let reads = HALF_READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
         set_halves_report("form", &reads);
+        return made;
     }
-    made
+    HALF_READS.with(|r| r.borrow_mut().clear());
+    emit_form(input, options, keep)
+}
+
+/// The lowerings of one program as it stands, kept while [`emit_pruned`]
+/// looks for a form that is exact: the walk, the lockstep plan and the form
+/// kept in the end ask for it with the same options again, and a lowering
+/// depends on nothing but the program and its options.
+#[derive(Default)]
+struct Tried(Vec<Lowering>);
+
+struct Lowering {
+    options: Options,
+    made: Result<HostShader, ShaderError>,
+    /// What [`halves_order_sites`] gives after it.
+    order: Option<[u32; 2]>,
+    /// What [`HALF_READS`] collected while lowering it.
+    half_reads: Vec<&'static str>,
+}
+
+impl Tried {
+    /// [`emit_form`] of `input`, the same program in every call. One made
+    /// before leaves nothing with [`lower::exchanges_wanted`]: under that,
+    /// ask for new options.
+    fn lower(&mut self, input: &EmitInput<'_>, options: Options) -> Result<HostShader, ShaderError> {
+        #[cfg(test)]
+        if FORGET.get() {
+            self.0.clear();
+        }
+        if let Some(kept) = self.0.iter().find(|l| l.options == options) {
+            // Restore side-channel state as if this lowering ran last.
+            lower::set_halves_order(kept.order);
+            HALF_READS.with(|r| *r.borrow_mut() = kept.half_reads.clone());
+            return kept.made.clone();
+        }
+        HALF_READS.with(|r| r.borrow_mut().clear());
+        let made = emit_form(input, options, None);
+        let order = lower::take_halves_order();
+        lower::set_halves_order(order);
+        let half_reads = HALF_READS.with(|r| r.borrow().clone());
+        self.0.push(Lowering {
+            options,
+            made: made.clone(),
+            order,
+            half_reads,
+        });
+        made
+    }
 }
 
 /// [`emit_pruned`] of the program as `input` has it.
@@ -1611,12 +1772,22 @@ fn emit_form(
     emit_form_with(input, options, keep, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the lowerings [`emit_form_with`] made on this thread.
+    static FORMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: a program is lowered again each time it is asked for.
+    static FORGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn emit_form_with(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
     lockstep: Option<&lockstep::Plan>,
 ) -> Result<HostShader, ShaderError> {
+    #[cfg(test)]
+    FORMS.set(FORMS.get() + 1);
     let EmitInput {
         c,
         native,
@@ -1719,6 +1890,7 @@ fn emit_form_with(
             exchange: options.halves_exchange,
             uav_level0: options.uav_size_level0,
             min_gather: options.min_gather_samples,
+            cube_arrays: options.cube_arrays,
             typed_gap: options.typed_gap,
             walk: options.halves_walk,
             across: options.halves_across,
@@ -1727,6 +1899,7 @@ fn emit_form_with(
             native_f16_rne: options.native_f16_rne,
             native_f16: options.native_f16,
             f16_lean: options.f16_lean,
+            f16_const: options.f16_const,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             bvh_branch: options.bvh_branch,
@@ -1735,18 +1908,24 @@ fn emit_form_with(
             cross_page_reads: options.cross_page_reads,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
+            lds_waits: options.lds_waits,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             uniform_first: options.uniform_first,
+            atomic_native: options.atomic_native,
+            ray_strict: options.ray_strict,
+            nan_bits: options.nan_bits,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
+            first_active: options.first_active,
             fast_flush: options.fast_flush,
             fast_minmax: options.fast_minmax,
             fast_legacy_mul: options.fast_legacy_mul,
             dxil_fast_math: options.dxil_fast_math,
+            agx_fast_valu: options.agx_fast_valu,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

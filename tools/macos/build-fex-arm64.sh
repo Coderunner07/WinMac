@@ -116,13 +116,20 @@ FEX_PATCHES=(
     "$PATCH_ROOT/local/optimizations/0003-full-cache-serialization.patch"
     "$ROOT/tools/macos/patches-fex/0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch"
     "$ROOT/tools/macos/patches-fex/0002-fexcore-flush-avx-high-before-side-effects.patch"
+    "$ROOT/tools/macos/patches-fex/0003-fexcore-shorter-immediates-avx-high-stores-fpcr.patch"
 )
 
-# If the last patch is already applied, skip the entire patch loop cleanly
-# (earlier patches share overlapping context with later ones).
-LAST_PATCH="${FEX_PATCHES[-1]}"
-if ! patch -d "$SRC" -p1 -R -f -s --dry-run < "$LAST_PATCH" > /dev/null 2>&1; then
-    for p in "${FEX_PATCHES[@]}"; do
+# Start behind the last patch that is already applied (earlier patches share
+# overlapping context with later ones, so they no longer reverse cleanly).
+FIRST_PATCH=1
+for (( i = ${#FEX_PATCHES}; i >= 1; i-- )); do
+    if patch -d "$SRC" -p1 -R -f -s --dry-run < "${FEX_PATCHES[i]}" > /dev/null 2>&1; then
+        FIRST_PATCH=$((i + 1))
+        break
+    fi
+done
+if (( FIRST_PATCH <= ${#FEX_PATCHES} )); then
+    for p in "${FEX_PATCHES[@]:$((FIRST_PATCH - 1))}"; do
         [[ -f $p ]] || { echo "missing FEX patch: $p" >&2; exit 1; }
         apply_p="$p"
         case "${p:t}" in
@@ -143,8 +150,12 @@ fi
 
 # 4. Configure and build ARM64EC PE translator (`libarm64ecfex.dll`).
 HOST_PAGE_SIZE="$(getconf PAGESIZE)"
-if [[ ! -f $OUT/build-arm64ec/build.ninja ]]; then
+# CMake writes the real path of llvm-mingw into the build folder, also when it is given the one through $ALIAS. Once
+# this checkout is moved or renamed, ninja stops at the old path on every run (#869): start the folder again then.
+if [[ ! -f $OUT/build-arm64ec/build.ninja ]] ||
+   ! grep -qF -- "=${LLVM_MINGW:A}/bin/" "$OUT/build-arm64ec/CMakeCache.txt" 2> /dev/null; then
     echo "configuring FEX ARM64EC translator"
+    rm -rf "${OUT:?}/build-arm64ec"
     cmake -G Ninja -S "$SRC" -B "$OUT/build-arm64ec" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -171,13 +182,14 @@ echo "building FEX ARM64EC translator ($JOBS jobs)"
 ninja -C "$OUT/build-arm64ec" -j"$JOBS" arm64ecfex
 
 # 5. Configure and build native ARM64 macOS Unix helpers (`libarm64ecfex.so`, `libwow64fex.so`).
-if [[ ! -f $OUT/build-unix/build.ninja ]]; then
-    echo "configuring FEX macOS UnixLib"
-    cmake -G Ninja -S "$SRC/Source/Windows/UnixLib" -B "$OUT/build-unix" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
-        -DCMAKE_OSX_ARCHITECTURES=arm64
-fi
+# An SDK may lack thread_set_x86_64_compat (weak_import alone still fails to link), so -U leaves it to the running
+# macOS. Configured every time, so that a build folder left by a failed link gets the flag too.
+echo "configuring FEX macOS UnixLib"
+cmake -G Ninja -S "$SRC/Source/Windows/UnixLib" -B "$OUT/build-unix" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+    -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-U,_thread_set_x86_64_compat
 echo "building FEX macOS UnixLib ($JOBS jobs)"
 ninja -C "$OUT/build-unix" -j"$JOBS" arm64ecfex_unixlib wow64fex_unixlib
 

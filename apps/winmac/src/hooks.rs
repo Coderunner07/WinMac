@@ -276,11 +276,11 @@ pub fn population(base: usize) {
     );
 }
 
-/// `WINMAC_DRAW_SCALE`: holds the title's world detail distance scale at the title's own value times the
-/// switch (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
+/// `WINMAC_DRAW_SCALE` and F10's "Object detail distance": holds the title's world detail distance scale at the
+/// title's own value times the one asked for (`winmac_hle::population::hold_detail`). The global is found from the start-up code that stores
 /// it, and only where that code is what the table names; no title code is changed. Call before the title runs.
 pub fn draw_scale(base: usize) {
-    let Some(scale) = winmac_hle::population::draw_scale() else { return };
+    let scale = winmac_hle::population::draw_scale().unwrap_or(1.0);
     let Some(store) = winmac_game::hooks::hooks().detail_scale.as_ref() else {
         tracing::warn!("hook: none in the table (the world detail scale): WINMAC_DRAW_SCALE does nothing");
         return;
@@ -293,25 +293,37 @@ pub fn draw_scale(base: usize) {
     };
     // SAFETY: the f32 global the title's own start-up code stores, in the image mapped for the process's life.
     unsafe { winmac_hle::population::hold_detail(base + at, scale) };
-    println!("draw distance  the world detail scale is held at {scale} of the title's own (WINMAC_DRAW_SCALE)");
+    println!("draw distance  the world detail scale starts at {scale} of the title's own (WINMAC_DRAW_SCALE; F10 changes it)");
 }
 
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 static RENDER_PERCENT: OnceLock<i32> = OnceLock::new();
 
-// From half size (FSR 4's Performance ratio; FSR 4 Lite's GPU check passes 960x544 -> 1920x1080) up to the title's
-// quality scale. Balanced is 58%; below it the game runs faster on GPU-bound Macs and looks softer.
+// Up to the title's quality scale. Balanced is 58%; below it the game runs faster on GPU-bound Macs and looks softer.
+// Half size is FSR 4's Performance ratio (FSR 4 Lite's GPU check passes 960x544 -> 1920x1080). 44% is for a finer
+// output: 1008x624 -> 2304x1440, about the pixels Balanced renders at 1728x1080.
 fn render_percent(mode: &str) -> Option<i32> {
     match mode.trim() {
         "balanced" => Some(58),
-        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (50..=66).contains(p)),
+        mode => mode.strip_suffix('%')?.parse().ok().filter(|p| (44..=66).contains(p)),
     }
 }
 
 // Round each dimension to the title's 16-pixel grid.
 fn scaled_side(output: i32, percent: i32) -> i32 {
     (((i64::from(output) * i64::from(percent) + 800) / 1600) * 16) as i32
+}
+
+// The height: on the same grid, but never a multiple of 64. The Series X profile's two sizes with such a height went wrong
+// (black skin at 1536x960, coloured water at 1332x832; `winmac_loader::upscaler`); not seen on this profile, not risked.
+fn scaled_height(output: i32, percent: i32) -> i32 {
+    let near = scaled_side(output, percent);
+    if near % 64 != 0 {
+        return near;
+    }
+    let asked = i64::from(output) * i64::from(percent);
+    if asked >= i64::from(near) * 100 { near + 16 } else { near - 16 }
 }
 
 extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32, x: i32, y: i32) -> i32 {
@@ -334,7 +346,7 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     } else {
         percent
     };
-    let (w, h) = (scaled_side(x, percent), scaled_side(y, percent));
+    let (w, h) = (scaled_side(x, percent), scaled_height(y, percent));
     // SAFETY: the verified function writes these two output dimensions and returns the height.
     unsafe {
         if result != height.read() || w > width.read() || h > result {
@@ -491,7 +503,7 @@ pub fn render_mode(base: usize, image_size: usize) {
         return;
     }
     let Some(percent) = render_percent(&mode) else {
-        tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 50% through 66%, keeping the title's size");
+        tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 44% through 66%, keeping the title's size");
         return;
     };
     let size = winmac_game::hooks::Function {
@@ -730,16 +742,174 @@ pub fn aim_vignette(base: usize) {
     }
 }
 
+/// What a title quality switch writes into the title's settings block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleValue {
+    /// A one-byte flag.
+    Flag(bool),
+    /// A 32-bit value, written as given.
+    Exact(u32),
+    /// A quality level (0 low to 3 ultra) raised to at least this, never lowered.
+    AtLeast(u32),
+}
+
+/// A switch that is set: the field's offset in the block and what goes there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TitleField {
+    switch: &'static str,
+    at: usize,
+    value: TitleValue,
+}
+
+/// How a title quality switch's value is read.
+#[derive(Debug, Clone, Copy)]
+enum TitleKind {
+    /// 0 to 30, written as given.
+    Gamma,
+    /// A level 0 to 3, only raised.
+    Level,
+    /// 0 or 1.
+    Flag,
+}
+
+/// The size of the title's settings block.
+const SETTINGS_BLOCK: usize = 0x6F8;
+
+/// The title quality switches: each names one field of the settings block the title is about to
+/// make current (the supported build's offsets, as an earlier GPL-3.0-or-later project maps the
+/// block; see NOTICE). The sun's and the lamps' shadow maps and ray-traced sun shadows have no
+/// switch: raised above Series S's values they stop the start at the title's check of its
+/// render-target pool.
+///
+/// Series S has 15 for the gamma, 1 for the water's waves, the lighting and the parallax
+/// occlusion, and 0 or off for the rest.
+const TITLE_SWITCHES: &[(&str, usize, TitleKind)] = &[
+    // graphics.gamma: the title's default 15 is a gamma of 2.4 (gamma x 0.0533 + 1.6).
+    ("WINMAC_GAMMA", 0x490, TitleKind::Gamma),
+    // Shadows of see-through surfaces: leaves, fences.
+    ("WINMAC_SEE_THROUGH_SHADOWS", 0x59C, TitleKind::Level),
+    ("WINMAC_TREE_QUALITY", 0x5C8, TitleKind::Level),
+    // The water's wave simulation and how finely its surface is divided.
+    ("WINMAC_WATER_WAVES", 0x608, TitleKind::Level),
+    ("WINMAC_WATER_TESSELLATION", 0x60C, TitleKind::Level),
+    ("WINMAC_LIGHTING_QUALITY", 0x4B4, TitleKind::Level),
+    // Time-of-day effects.
+    ("WINMAC_TIMECYCLE_QUALITY", 0x61C, TitleKind::Level),
+    // Parallax occlusion: depth in bricks and road surfaces.
+    ("WINMAC_POM_QUALITY", 0x584, TitleKind::Level),
+    // The flat stand-ins drawn for far trees.
+    ("WINMAC_IMPOSTER_QUALITY", 0x5D0, TitleKind::Level),
+    ("WINMAC_GRASS_SHADOWS", 0x5A4, TitleKind::Level),
+    // Shadows cast from farther away.
+    ("WINMAC_LONG_SHADOWS", 0x5A8, TitleKind::Flag),
+    // Rounder trunks and branches.
+    ("WINMAC_TREE_TESSELLATION", 0x5CC, TitleKind::Flag),
+];
+
+// Every field lies inside the block, whichever of the three kinds it is.
+const _: () = {
+    let mut i = 0;
+    while i < TITLE_SWITCHES.len() {
+        assert!(TITLE_SWITCHES[i].1 + 4 <= SETTINGS_BLOCK);
+        i += 1;
+    }
+};
+
+/// The switches `get` has a value for, each checked against its range. One outside it is named
+/// and left as the title has it.
+fn title_fields(get: impl Fn(&str) -> Option<String>) -> Vec<TitleField> {
+    let mut out = Vec::new();
+    for &(switch, at, kind) in TITLE_SWITCHES {
+        let Some(text) = get(switch) else { continue };
+        let value = match (kind, text.trim().parse::<u32>()) {
+            (TitleKind::Gamma, Ok(v)) if v <= 30 => TitleValue::Exact(v),
+            (TitleKind::Level, Ok(v)) if v <= 3 => TitleValue::AtLeast(v),
+            (TitleKind::Flag, Ok(v)) if v <= 1 => TitleValue::Flag(v == 1),
+            _ => {
+                tracing::warn!("{switch}={text} is not a value it takes: left as the title has it");
+                continue;
+            }
+        };
+        out.push(TitleField { switch, at, value });
+    }
+    out
+}
+
+impl TitleField {
+    /// What the block holds in this field.
+    ///
+    /// # Safety
+    /// `block` is the title's settings block, `SETTINGS_BLOCK` readable bytes.
+    unsafe fn read(&self, block: *const u8) -> u32 {
+        // SAFETY: the field lies inside the caller's block.
+        unsafe {
+            match self.value {
+                TitleValue::Flag(_) => u32::from(block.add(self.at).read()),
+                TitleValue::Exact(_) | TitleValue::AtLeast(_) => block.add(self.at).cast::<u32>().read_unaligned(),
+            }
+        }
+    }
+
+    /// Writes the switch's value into the block; a level only where the block's is lower.
+    ///
+    /// # Safety
+    /// `block` is the title's settings block, `SETTINGS_BLOCK` writable bytes.
+    unsafe fn write(&self, block: *mut u8) {
+        // SAFETY: the field lies inside the caller's block.
+        unsafe {
+            match self.value {
+                TitleValue::Flag(v) => block.add(self.at).write(u8::from(v)),
+                TitleValue::Exact(v) => block.add(self.at).cast::<u32>().write_unaligned(v),
+                TitleValue::AtLeast(v) => {
+                    if self.read(block) < v {
+                        block.add(self.at).cast::<u32>().write_unaligned(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The switches that are set, read once before the title runs.
+static TITLE_FIELDS: OnceLock<Vec<TitleField>> = OnceLock::new();
+/// Whether the title has applied a settings block since the hook was placed.
+static SETTINGS_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The quality switches' fields into the settings block the title is about to make current, from
+/// the settings apply's detour ([`settings_applied`]). The first block's values are noted, the
+/// title's own beside what it runs with.
+fn write_title_fields(settings: usize) {
+    let Some(fields) = TITLE_FIELDS.get() else { return };
+    if settings == 0 || fields.is_empty() {
+        return;
+    }
+    let first = !SETTINGS_SEEN.swap(true, Ordering::AcqRel);
+    let block = settings as *mut u8;
+    for f in fields {
+        // SAFETY: the title's settings block, `SETTINGS_BLOCK` bytes of its own writable memory,
+        // which it is about to read whole on this thread; each field lies inside it
+        // (`the_title_switches_fields_lie_inside_the_block_and_apart`).
+        let (was, now) = unsafe {
+            let was = f.read(block);
+            f.write(block);
+            (was, f.read(block))
+        };
+        if first {
+            tracing::info!("title settings: {} {now} (the title's {was})", f.switch);
+        }
+    }
+}
+
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
 extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
-    // SAFETY: the title's settings block, writable on the applying thread.
-    unsafe { winmac_hle::settings::applying(settings as *mut u8) };
+    write_title_fields(settings);
     // SAFETY: original function with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    // SAFETY: the title's manager and settings block, writable on the applying thread.
+    unsafe { winmac_hle::settings::applied(manager, settings as *mut u8, || original(manager, settings, flag)) }
 }
 
 extern "system" fn settings_asked(manager: usize) -> u64 {
@@ -751,9 +921,22 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     original(manager)
 }
 
+static HDR_SUPPORTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title's screen takes HDR: no while the player has HDR off in the settings menu.
+extern "system" fn hdr_supported() -> u8 {
+    if winmac_hle::settings::hdr_held_off() {
+        return 0;
+    }
+    // SAFETY: the original function, which takes nothing.
+    let original: extern "system" fn() -> u8 = unsafe { std::mem::transmute(HDR_SUPPORTED.load(Ordering::Acquire)) };
+    original()
+}
+
 /// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
 /// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
 /// and the frame-rate limit (`frame_rate`) reach the title both at startup and live from F10.
+/// The title quality switches ([`TITLE_SWITCHES`]) go into the same block.
 pub fn title_settings(base: usize) {
     let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
         return;
@@ -762,9 +945,22 @@ pub fn title_settings(base: usize) {
         ("frame_settings_mgr_apply", &m.apply, settings_applied as *const () as usize, &SETTINGS_APPLY),
         ("frame_settings_mgr_needs_update", &m.needs_update, settings_asked as *const () as usize, &SETTINGS_ASK),
     ];
+    let fields = title_fields(|switch| std::env::var(switch).ok());
+    let names: Vec<&str> = fields.iter().map(|f| f.switch).collect();
+    let _ = TITLE_FIELDS.set(fields);
     if group_matches(base, &group) && place_group(base, &group) {
         winmac_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        winmac_hle::settings::hook_hdr_sliders(base + m.hdr_listener, base + m.hdr_paper_white);
+        let hdr = [("the screen's HDR", &m.hdr_supported, hdr_supported as *const () as usize, &HDR_SUPPORTED)];
+        if group_matches(base, &hdr) && place_group(base, &hdr) {
+            winmac_gpu::hdr::title_switches();
+        }
         tracing::debug!("hook: title frame settings manager detoured (motion blur)");
+        if !names.is_empty() {
+            println!("title settings {} set in the title's own settings", names.join(", "));
+        }
+    } else if !names.is_empty() {
+        println!("title settings {} not set: the title's settings apply is not the code the table names", names.join(", "));
     }
 }
 
@@ -961,12 +1157,19 @@ fn balanced_render_dimensions() {
 #[test]
 fn render_percent_is_bounded_and_grid_aligned() {
     assert_eq!(render_percent("balanced"), Some(58));
-    for invalid in ["quality", "49%", "67%", "65", "0.65", ""] {
+    for invalid in ["quality", "43%", "67%", "65", "0.65", ""] {
         assert_eq!(render_percent(invalid), None);
     }
     for (mode, expected) in [("50%", (960, 544)), ("52%", (992, 560)), ("54%", (1040, 576)), ("58%", (1120, 624)), ("62%", (1184, 672)), ("65%", (1248, 704)), ("66%", (1264, 720))] {
         let p = render_percent(mode).unwrap();
         assert_eq!((scaled_side(1920, p), scaled_side(1080, p)), expected);
+    }
+    for (mode, expected) in [("44%", (1008, 624)), ("50%", (1152, 720)), ("58%", (1344, 848))] {
+        let p = render_percent(mode).unwrap();
+        assert_eq!((scaled_side(2304, p), scaled_height(1440, p)), expected);
+    }
+    for output in [720, 936, 1080, 1440] {
+        assert!((44..=66).all(|p| scaled_height(output, p) % 64 != 0 && (scaled_height(output, p) - scaled_side(output, p)).abs() <= 16));
     }
 }
 
@@ -989,4 +1192,79 @@ fn first_person_stub_preserves_regs_and_embeds_targets() {
     }));
     // Epilogue: pop r11..r8, rdx, rcx, rax, popfq, ret
     assert!(stub.ends_with(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D, 0xC3]));
+}
+
+#[test]
+fn the_title_switches_fields_lie_inside_the_block_and_apart() {
+    let size = |kind: TitleKind| if matches!(kind, TitleKind::Flag) { 1 } else { 4 };
+    for (i, &(switch, at, kind)) in TITLE_SWITCHES.iter().enumerate() {
+        assert!(switch.starts_with("WINMAC_"), "{switch}");
+        assert!(at + size(kind) <= SETTINGS_BLOCK, "{switch}");
+        for &(other, other_at, other_kind) in &TITLE_SWITCHES[i + 1..] {
+            assert_ne!(switch, other);
+            assert!(at + size(kind) <= other_at || other_at + size(other_kind) <= at, "{switch} and {other}");
+        }
+    }
+}
+
+#[test]
+fn a_title_switch_takes_only_its_range() {
+    let set = |pairs: &'static [(&'static str, &'static str)]| {
+        title_fields(move |switch| pairs.iter().find(|(name, _)| *name == switch).map(|(_, v)| (*v).to_owned()))
+    };
+    assert_eq!(set(&[]), vec![]);
+    assert_eq!(
+        set(&[("WINMAC_GAMMA", "17"), ("WINMAC_TREE_QUALITY", " 1 "), ("WINMAC_LONG_SHADOWS", "1"), ("WINMAC_TREE_TESSELLATION", "0")]),
+        vec![
+            TitleField { switch: "WINMAC_GAMMA", at: 0x490, value: TitleValue::Exact(17) },
+            TitleField { switch: "WINMAC_TREE_QUALITY", at: 0x5C8, value: TitleValue::AtLeast(1) },
+            TitleField { switch: "WINMAC_LONG_SHADOWS", at: 0x5A8, value: TitleValue::Flag(true) },
+            TitleField { switch: "WINMAC_TREE_TESSELLATION", at: 0x5CC, value: TitleValue::Flag(false) },
+        ]
+    );
+    // Past the range, not a number, or another switch's kind of value: left as the title has it.
+    assert_eq!(
+        set(&[
+            ("WINMAC_GAMMA", "31"),
+            ("WINMAC_TREE_QUALITY", "4"),
+            ("WINMAC_WATER_WAVES", "high"),
+            ("WINMAC_LONG_SHADOWS", "2"),
+            ("WINMAC_POM_QUALITY", "-1"),
+            ("WINMAC_LIGHTING_QUALITY", ""),
+        ]),
+        vec![]
+    );
+}
+
+#[test]
+fn a_title_level_is_raised_and_never_lowered() {
+    let mut block = vec![0xA5u8; SETTINGS_BLOCK];
+    let put = |block: &mut [u8], at: usize, v: u32| block[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let get = |block: &[u8], at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+    put(&mut block, 0x490, 15); // gamma
+    put(&mut block, 0x5C8, 0); // tree quality, below the switch
+    put(&mut block, 0x608, 3); // water waves, above the switch
+    block[0x5A8] = 0; // long shadows
+    block[0x5CC] = 1; // tree tessellation
+    let before = block.clone();
+    let fields = [
+        TitleField { switch: "WINMAC_GAMMA", at: 0x490, value: TitleValue::Exact(17) },
+        TitleField { switch: "WINMAC_TREE_QUALITY", at: 0x5C8, value: TitleValue::AtLeast(2) },
+        TitleField { switch: "WINMAC_WATER_WAVES", at: 0x608, value: TitleValue::AtLeast(2) },
+        TitleField { switch: "WINMAC_LONG_SHADOWS", at: 0x5A8, value: TitleValue::Flag(true) },
+        TitleField { switch: "WINMAC_TREE_TESSELLATION", at: 0x5CC, value: TitleValue::Flag(false) },
+    ];
+    for f in &fields {
+        // SAFETY: a block of `SETTINGS_BLOCK` bytes.
+        unsafe { f.write(block.as_mut_ptr()) };
+    }
+    assert_eq!(get(&block, 0x490), 17);
+    assert_eq!(get(&block, 0x5C8), 2);
+    assert_eq!(get(&block, 0x608), 3);
+    assert_eq!((block[0x5A8], block[0x5CC]), (1, 0));
+    // SAFETY: as above.
+    assert_eq!(unsafe { fields[3].read(block.as_ptr()) }, 1);
+    // A flag is one byte, and nothing outside the five fields changed.
+    let touched = |i: usize| [0x490, 0x5C8, 0x608].iter().any(|at| (*at..at + 4).contains(&i)) || i == 0x5A8 || i == 0x5CC;
+    assert!((0..SETTINGS_BLOCK).all(|i| touched(i) || block[i] == before[i]));
 }

@@ -28,6 +28,13 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// Held by the tests that build structures: the table of structures, the counts and the test switches of
+/// `crate::metal::rt` are the process's.
+fn structures_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
@@ -55,6 +62,9 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // As when the title frees memory: a test that failed leaves wraps, and the next one given this address would
+        // read through them.
+        memory::unwrap(self.at as usize, self.len);
         // SAFETY: our allocation, no longer used.
         unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
     }
@@ -241,12 +251,13 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
         m.wrap(data.at, data.len).unwrap(),
     );
     let at = |offset: u64| wd.gpu + offset;
+    const SAMPLER_SLOT: usize = 3;
     // SAFETY: both heaps hold well over 8 entries of 24 bytes.
     unsafe {
         let views = heap.at.cast::<Entry>();
         views.add(5).write(Entry { gpu: 0, view: texture.resource_id, metadata: 0 });
         views.add(7).write(Entry { gpu: at(0x2000), view: 0, metadata: 256 });
-        samplers.at.cast::<Entry>().add(3).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
+        samplers.at.cast::<Entry>().add(SAMPLER_SLOT).write(Entry { gpu: sampler.resource_id, view: 0, metadata: 0 });
     }
     let words = data.words();
     words[0x5000 / 4] = 10;
@@ -258,12 +269,18 @@ fn run_binding(m: &Metal, container: &[u8], name: &str) {
     // The top-level argument buffer, as the converter's reflection lays it
     // out: 16 user-data dwords, then each root view's GPU address.
     let mut arguments = [0u8; 128];
-    for (i, v) in [5u32, 3, 7].iter().enumerate() {
+    for (i, v) in [5u32, SAMPLER_SLOT as u32, 7].iter().enumerate() {
         arguments[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
-    for (i, offset) in [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000].iter().enumerate() {
+    let views = [0x5000u64, 0x6000, 0x3000, 0x8000, 0x4000, 0x7000];
+    for (i, offset) in views.iter().enumerate() {
         arguments[64 + i * 8..72 + i * 8].copy_from_slice(&at(*offset).to_le_bytes());
     }
+    // The converter appends a table pointer after the root views. The one
+    // static sampler can share the linear sampler used by the heap lookup.
+    let table = ws.gpu + (SAMPLER_SLOT * size_of::<Entry>()) as u64;
+    let start = 64 + size_of_val(&views);
+    arguments[start..start + 8].copy_from_slice(&table.to_le_bytes());
     let mut s = Stream::default();
     s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, ws.handle), &arguments, [1, 1, 1]);
     let serial = m.submit(&mut s).expect("submit");
@@ -514,6 +531,119 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
     let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
     for h in [target.handle, pipeline.handle] {
+        m.release(h);
+    }
+}
+
+#[cfg(winmac_dxc_metal)]
+const DRAW_DROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-drop.dxil"));
+
+/// draw-test.hlsl's drop in a pipeline with these targets; `None`: no converter here.
+#[cfg(winmac_dxc_metal)]
+fn drop_pipeline(m: &Metal, name: &str, targets: &RenderTargets) -> Option<u64> {
+    use winmac_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_DROP, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), targets, &[]) {
+        Ok(p) => Some(p.handle),
+        Err(e) if e.contains("WINMAC_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            None
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+}
+
+/// `WINMAC_RAIN_LAYER`: drops drawn with their own programs into the layer, over a picture twice its size: `picture * let
+/// through + light`, the second of two drops over the first, nothing of one that is not at the depth the title drew for
+/// it, and the jitter taken out; into a float picture and one of RGB9E5 packed in R32Uint alike.
+#[cfg(winmac_dxc_metal)]
+#[test]
+fn the_rain_layer_goes_over_the_upscaled_picture() {
+    let name = "the_rain_layer_goes_over_the_upscaled_picture";
+    let Some(m) = bridge(name) else { return };
+    use crate::metal::rain_layer;
+    let mut titles = RenderTargets { samples: 1, topology: 3, depth: format::mtl::DEPTH32_FLOAT, ..Default::default() };
+    titles.colors[0] = 115;
+    titles.blend[0] = 0x7888_43c3; // as the title draws them
+    let targets = rain_layer::targets(&titles).expect("the title's own blending");
+    assert!(rain_layer::targets(&RenderTargets { blend: [blend_word(true, [1, 5, 0], [1, 5, 0], 15), 0, 0, 0, 0, 0, 0, 0], ..titles }).is_none());
+    let Some(pipeline) = drop_pipeline(m, name, &targets) else { return };
+    let equal = m.depth_state(crate::metal::DepthArgs { compare: 2, ..Default::default() }).expect("depth state");
+    let make = |format, size, usage, storage| {
+        m.texture(TextureArgs { kind: 2, format, width: size, height: size, usage, storage, ..Default::default() }).expect("texture").handle
+    };
+    let at = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: 64, height: 64, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth");
+    let (depth, seen, layer) = (at.handle, at.resource_id, make(rain_layer::FORMAT, 64, 1 | 4, 2));
+    // Three float pictures (R32G32B32A32) and one packed, each 0.5 all over.
+    let float = || make(125, 128, 1 | 2, 0);
+    let pictures = [float(), float(), make(53, 128, 1 | 2, 0), float()];
+    let half: Vec<u8> = [0.5f32, 0.5, 0.5, 1.0].iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>().repeat(128 * 128);
+    let packed: Vec<u8> = (256u32 | 256 << 9 | 256 << 18 | 15 << 27).to_le_bytes().repeat(128 * 128);
+    for (t, mut bytes, row) in [(pictures[0], half.clone(), 2048), (pictures[1], half.clone(), 2048), (pictures[2], packed, 512), (pictures[3], half, 2048)] {
+        m.texture_region(t, true, (128, 128), bytes.as_mut_ptr(), row);
+    }
+    let light = [0.25f32, 0.5, 0.75];
+    let arguments: Vec<u8> = light.iter().chain(&[0.0]).flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let on = |texture| stream::Attachment { texture, load: 1, ..Default::default() };
+    s.pass(&[(on(layer), [0.0, 0.0, 0.0, 1.0])], Some((on(depth), 0.5)), None, (64, 64), 1, 1);
+    s.render_pipeline(pipeline, equal);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    // One drop in every pixel, a second in the lower half; then one everywhere that is behind something.
+    for (from, z) in [(0, 0.5), (32, 0.5), (0, 0.25)] {
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, z, 1.0]]);
+        s.scissors(&[[0, from, 64, 64 - from]]);
+        s.draw(3, 0, 3, 1, 0);
+    }
+    s.end_pass();
+    // The second picture was upscaled with a jitter of one of the drops' stripes. In the fourth the drops, at a depth of 0.5,
+    // are 15 m away, and grow faint toward 20.
+    for (t, jitter, edge) in [(pictures[0], [0.0; 2], 0.0), (pictures[1], [16.0, 0.0], 0.0), (pictures[2], [0.0; 2], 0.0), (pictures[3], [0.0; 2], 20.0)] {
+        let u = rain_layer::Upscale { input: [64, 64], output: [128, 128], jitter, depth_resource_id: seen, near: 7.5 };
+        rain_layer::resolve(&mut s, layer, t, &u, edge, [1.0; 2]);
+    }
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let through = [0.95f32, 0.98, 1.0, 0.2];
+    let read = |t, bytes: usize| {
+        let mut b = vec![0u8; 128 * 128 * bytes];
+        m.texture_region(t, false, (128, 128), b.as_mut_ptr(), 128 * bytes);
+        b
+    };
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    for (i, t) in pictures.into_iter().enumerate() {
+        let b = read(t, if i == 2 { 4 } else { 16 });
+        for (y, two) in [(32usize, false), (96, true)] {
+            for stripe in 0..4 - usize::from(i == 1) {
+                let a = through[stripe + usize::from(i == 1)];
+                let at = y * 128 + stripe * 32 + 16;
+                let x = ((15.0f32 - 10.0) / 9.4).clamp(0.0, 1.0);
+                let w = if i == 3 { 1.0 - x * x * (3.0 - 2.0 * x) } else { 1.0 };
+                for (k, l) in light.into_iter().enumerate() {
+                    let want = if two { 0.5 * a * a + l * (1.0 + a) } else { 0.5 * a + l };
+                    let want = 0.5 + (want - 0.5) * w;
+                    let got = if i == 2 {
+                        let v = word(&b, at * 4);
+                        (v >> (9 * k) & 511) as f32 * ((v >> 27) as f32 - 24.0).exp2()
+                    } else {
+                        f32::from_bits(word(&b, at * 16 + 4 * k))
+                    };
+                    assert!((got - want).abs() < 0.004, "picture {i}, row {y}, stripe {stripe}, part {k}: {got}, not {want}");
+                }
+            }
+        }
+    }
+    for h in [layer, depth, pipeline, equal].into_iter().chain(pictures) {
         m.release(h);
     }
 }
@@ -946,6 +1076,29 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     m.release(consumer.handle);
 }
 
+// The shared event may wake wait() before Metal's completion handler adds
+// the GPU duration. Drain that sample before taking the next baseline.
+fn gpu_sample_ns(before: u64, mut read: impl FnMut() -> u64) -> u64 {
+    let start = Instant::now();
+    loop {
+        let total = read();
+        if total > before {
+            return total - before;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "no GPU timing after completion");
+        std::thread::sleep(Duration::from_micros(30));
+    }
+}
+
+#[test]
+fn delayed_gpu_times_stay_with_their_submission() {
+    let mut totals = [17, 17, 25, 25, 30].into_iter();
+    let mut read = || totals.next().unwrap();
+    assert_eq!(gpu_sample_ns(17, &mut read), 8);
+    assert_eq!(gpu_sample_ns(25, &mut read), 5);
+    assert_eq!(gpu_sample_ns(30, || 34), 4);
+}
+
 /// Compare WINMAC_METAL_DIRECT_INDIRECT_COMPUTE modes in separate processes.
 /// Each producer writes three valid records. Independent consumers alternate
 /// pipelines on those same arguments without an intervening barrier.
@@ -985,7 +1138,7 @@ fn indirect_pipeline_switch_cost() {
         let serial = m.submit(&mut list).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
         let elapsed = start.elapsed();
-        let gpu = GPU_NS.load(Ordering::Relaxed) - before;
+        let gpu = gpu_sample_ns(before, || GPU_NS.load(Ordering::Relaxed));
         assert_eq!(m.errors(), errors);
         for batch in 0..32 {
             assert_eq!(memory.words()[batch * 256 + 128], 36, "batch {batch}, iteration {iteration}");
@@ -1856,6 +2009,18 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
     m.release(held.handle);
 }
 
+fn expected_heap_mib(setting: Option<&str>) -> u64 {
+    setting.and_then(|s| s.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(256).clamp(32, 256)
+}
+
+#[test]
+fn buffer_heap_sizes_allow_intermediate_values() {
+    assert_eq!(expected_heap_mib(None), 256);
+    for (value, expected) in [("0", 256), ("1", 32), ("48", 48), ("64", 64), ("257", 256)] {
+        assert_eq!(expected_heap_mib(Some(value)), expected);
+    }
+}
+
 /// Shared buffer heaps (`WINMAC_METAL_BUF_HEAP_MB`, default 256 MiB, clamped
 /// 32..256 MiB): a 64 KiB-aligned buffer suballocates from `buf_heaps`, and
 /// once released an empty heap is returned when the governor target is below
@@ -1863,18 +2028,22 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
 #[test]
 fn buffer_heaps_suballocate_and_reclaim_when_empty() {
     let Some(m) = bridge("buffer_heaps_suballocate_and_reclaim_when_empty") else { return };
+    let setting = std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok();
+    let bytes = expected_heap_mib(setting.as_deref()) << 20;
+    let before = m.memory(0, true);
     let buf = m.new_buffer(64 << 10).expect("a 64 KiB shared buffer");
     let detail = m.memory(0, true);
-    assert!(detail.buf >= 32 << 20 && detail.buf % (32 << 20) == 0, "buf heap granule: {detail:?}");
+    assert!(detail.buf >= bytes && detail.buf % bytes == 0, "buf heap granule: {detail:?}");
     assert!(detail.buf_used >= 64 << 10, "held buffer in buf_heaps: {detail:?}");
-    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") {
-        assert_eq!(detail.buf % (64 << 20), 0, "64 MiB buf heap granule: {detail:?}");
+    if before.buf == 0 {
+        // In isolation a single small allocation should create exactly one heap.
+        assert_eq!(detail.buf, bytes, "first buffer heap: {detail:?}");
     }
     m.release(buf.handle);
     let pressed = m.memory(1, true);
     assert!(pressed.pruned >= detail.pruned, "pruned monotonic: {pressed:?}");
-    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") && pressed.buf_used == 0 {
-        assert_eq!(pressed.buf, 0, "empty 64 MiB buf heap reclaimed: {pressed:?}");
+    if pressed.buf_used == 0 {
+        assert_eq!(pressed.buf, 0, "empty buffer heap reclaimed: {pressed:?}");
     }
     m.memory(0, false);
 }
@@ -2008,6 +2177,7 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
     use crate::rt::{C_IN_PLACE, C_NULL, C_UNBUILT, Described, Geometry, Job};
     let name = "metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     assert!(rt::positions_for_test(64), "the positions' pool");
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
@@ -2203,7 +2373,8 @@ fn metal_structures_built_from_descriptions_trace_as_a_cpu_loop_does() {
             kept.extend(rt::record_jobs(m, &mut s, tops(), false));
             kept
         });
-        assert_eq!(kept.len(), 4, "a call's transforms, two bottom levels and a top level");
+        let decoded = usize::from(rt::decodes(&bottoms()));
+        assert_eq!(kept.len(), 4 + decoded, "a call's transforms, its decoded inputs if any, two bottom levels and a top level");
         let built = rt::structure(top).expect("the top level is in the table");
         assert!(built.top && built.header().is_some_and(|gpu| gpu != 0));
         assert_eq!(built.members, placed.len() as u64);
@@ -2595,6 +2766,7 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
     use crate::rt::{C_DECODED, C_POSITION_VERTICES, C_POSITIONS, C_REFUSED, Job, Refusal};
     let name = "a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     let memory = Memory::new(2 << 20);
     memory::wrap(memory.at as usize, memory.len);
     let base = memory.at as u64;
@@ -2773,7 +2945,9 @@ fn a_bottom_level_of_decoded_inputs_traces_as_one_of_plain_inputs_does() {
         kept.extend(rt::record_jobs(m, &mut s, vec![top(top_copy, copy)], false));
         kept
     });
-    assert_eq!(kept.len(), 2, "no decoded buffer for plain inputs");
+    // Plain inputs have one too where the GPU bounds their indices or positions (both on by default).
+    let bounded = usize::from(rt::decodes(&[bottom(copy, 3)]));
+    assert_eq!(kept.len(), 2 + bounded, "no decoded buffer for plain inputs");
     let gpu_plain = trace(&mut s, top_copy);
     println!(
         "{name}: the GPU's rays hit {} times through the decoded inputs (IDs' sum {:#x}), {} through the plain ones, the CPU's {hits} ({ids:#x})",
@@ -2803,6 +2977,7 @@ fn a_build_whose_title_memory_is_gone_at_submission_is_built_empty() {
     use crate::rt::{Described, Geometry, Job};
     let name = "a_build_whose_title_memory_is_gone_at_submission_is_built_empty";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     let Some((scratch, scratch_gpu)) = pages::scratch() else {
         println!("SKIPPED {name}: no scratch buffer");
         return;
@@ -3054,6 +3229,7 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     use crate::rt::{Described, Geometry, Job};
     let name = "a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_is_safe";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     rt::switches_for_test(7);
     let memory = Memory::new(1 << 20);
     memory::wrap(memory.at as usize, memory.len);
@@ -3212,6 +3388,132 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     m.release(counts.handle);
 }
 
+/// `WINMAC_METAL_RT_TOP_REFIT`: a top level built again where it stands is a refit while its entries keep their places, and
+/// then the rays hit what they hit in one built in full for the same entries: after all of them moved a little, after a few went,
+/// came or were given another place, bottom level, ID or mask. Entries that moved too far, or a refit too many in a row, make a full build.
+#[test]
+fn a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them() {
+    let name = "a_top_level_refitted_for_its_new_entries_traces_as_one_built_for_them";
+    let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
+    // With the arrays in each build's own buffer, and in buffers that stay with the object (`WINMAC_METAL_RT_ORDERED`).
+    for bits in [16, 16 | 32] {
+        refits_against_builds(m, bits);
+    }
+}
+
+fn refits_against_builds(m: &Metal, bits: u64) {
+    use crate::rt::{Described, Geometry, Job};
+    rt::switches_for_test(bits);
+    let memory = Memory::new(1 << 20);
+    memory::wrap(memory.at as usize, memory.len);
+    let base = memory.at as u64;
+    let (square, triangle) = (0x1000usize, 0x2000usize);
+    for (at, corners) in [(square, &[[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]][..]), (triangle, &[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0], [0.0, 0.7, 0.0]][..])] {
+        for (k, c) in corners.iter().flatten().enumerate() {
+            memory.words()[at / 4 + k] = c.to_bits();
+        }
+    }
+    let bottom = |dest: u64, at: usize, vertices: u32| Job {
+        dest,
+        top: false,
+        flags: 0,
+        count: 1,
+        geometries: vec![Geometry {
+            described: Described { flags: 1, index_format: 0, vertex_format: 6, transform: 0, indices: 0, vertices, ib: 0, vb: base + at as u64, stride: 12, swap: false },
+            vertex_len: 12 * u64::from(vertices),
+            index_len: 0,
+            transform: None,
+        }],
+        instances: Vec::new(),
+    };
+    let (squares, triangles, top) = (base + 0xD_0000, base + 0xD_1000, base + 0xD_2000);
+    let entry = |x: f32, y: f32, z: f32, id: u32, names: u64| {
+        let mut d = [0u32; 16];
+        for (k, f) in [0.8f32, 0.0, 0.0, x, 0.0, 0.8, 0.0, y, 0.0, 0.0, 1.0, z].iter().enumerate() {
+            d[k] = f.to_bits();
+        }
+        d[12] = id | 0xFF << 24;
+        d[14] = names as u32;
+        d[15] = (names >> 32) as u32;
+        d
+    };
+    let level = |dest: u64, entries: &[[u32; 16]]| Job { dest, top: true, flags: 8, count: entries.len() as u32, geometries: Vec::new(), instances: entries.to_vec() };
+    let counts = m.new_buffer(1 << 16).expect("a buffer");
+    let (_, _pins) = memory::collecting(|| {
+        let mut s = Stream::default();
+        let mut kept = rt::record_jobs(m, &mut s, vec![bottom(squares, square, 6), bottom(triangles, triangle, 3)], false);
+        // The hits of 256x256 rays straight down over 16 x 16, and the sum of the IDs they hit.
+        let mut trace = |s: &mut Stream, of: u64| -> [u32; 2] {
+            // SAFETY: the buffer's own first two dwords; no GPU work is on it.
+            unsafe { (counts.cpu as *mut u32).write_bytes(0, 2) };
+            s.rt_view(rt::structure(of).expect("a top level").object.handle, Some((counts.handle, 0)), [256, 256], [8.0, 8.0, 8.0, 100.0, -1.0, 2.0]);
+            let serial = m.submit(s).expect("submit");
+            assert!(m.wait(serial, Duration::from_secs(20)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            *s = Stream::default();
+            // SAFETY: as above; the GPU is done.
+            unsafe { [(counts.cpu as *const u32).read_volatile(), (counts.cpu as *const u32).add(1).read_volatile()] }
+        };
+        let mut entries: Vec<_> = (0..200u32).map(|i| entry((i % 16) as f32, (i / 16) as f32, (i % 7) as f32, i + 1, if i % 3 == 0 { triangles } else { squares })).collect();
+        let mut fresh = base + 0xE_0000;
+        let mut step = |what: &str, entries: &[[u32; 16]], refit: bool, s: &mut Stream, kept: &mut Vec<rt::Kept>| {
+            let before = rt::top_refit_counts();
+            kept.extend(rt::record_jobs(m, s, vec![level(top, entries)], false));
+            let after = rt::top_refit_counts();
+            assert_eq!((after[0] - before[0], after[1] + after[2] + after[3] - before[1] - before[2] - before[3]), (u64::from(refit), u64::from(!refit)), "{what}: a refit or a full build");
+            let got = trace(s, top);
+            fresh += 0x1000;
+            kept.extend(rt::record_jobs(m, s, vec![level(fresh, entries)], false));
+            assert_eq!(got, trace(s, fresh), "{what}: hits and IDs, against one built for these entries");
+            let (room, side) = rt::top_room_for_test(top);
+            assert!(room >= entries.len() && side.is_none_or(|s| s >= room), "{what}: {room} places, arrays for {side:?}");
+            assert!(got[0] > 5000, "{what}: {} hits", got[0]);
+            got
+        };
+        // One of all zeros, as the title has some: an object that comes to it later is hit all the same.
+        let real = std::mem::replace(&mut entries[60], { let mut d = [0u32; 16]; (d[12], d[14], d[15]) = (61 | 0xFF << 24, squares as u32, (squares >> 32) as u32); d });
+        let first = step("the first build", &entries, false, &mut s, &mut kept);
+        entries[60] = real;
+        for (i, e) in entries.iter_mut().enumerate() {
+            e[3] = (f32::from_bits(e[3]) + 0.1 * (i % 5) as f32).to_bits();
+        }
+        let moved = step("all moved a little", &entries, true, &mut s, &mut kept);
+        assert_ne!(first, moved);
+        entries.truncate(199);
+        step("one went", &entries, true, &mut s, &mut kept);
+        // The camera moves: everything by the same; and the title's order is another.
+        for e in entries.iter_mut() {
+            (e[3], e[7]) = ((f32::from_bits(e[3]) + 0.7).to_bits(), (f32::from_bits(e[7]) + 0.9).to_bits());
+        }
+        entries.reverse();
+        entries.swap(3, 150);
+        step("the camera moved, in another order", &entries, true, &mut s, &mut kept);
+        entries.push(entry(2.3, 14.5, 3.0, 500, squares));
+        entries[20] = entry(9.5, 13.2, 9.0, 700, triangles);
+        entries[40][12] &= 0x00FF_FFFF;
+        entries[41][12] = 900 | 0xFF << 24;
+        step("one came, one elsewhere with another bottom level, one masked out, one with another ID", &entries, true, &mut s, &mut kept);
+        step("due after four refits", &entries, false, &mut s, &mut kept);
+        for e in entries.iter_mut().take(40) {
+            e[7] = (f32::from_bits(e[7]) + 9.0).to_bits();
+        }
+        step("forty moved nine metres", &entries, false, &mut s, &mut kept);
+        entries.extend((0..90u32).map(|i| entry((i % 16) as f32 + 0.2, (i / 16) as f32 + 0.4, 20.0, 1000 + i, squares)));
+        step("more than there is room for", &entries, false, &mut s, &mut kept);
+        let many = entries.clone();
+        entries.truncate(150);
+        step("half of them went: another room", &entries, false, &mut s, &mut kept);
+        entries.extend_from_slice(&many[150..]);
+        entries.extend_from_within(..60);
+        step("and more than ever came back: past the room of the arrays that stood", &entries, false, &mut s, &mut kept);
+        kept
+    });
+    rt::switches_for_test(0);
+    memory::unwrap(memory.at as usize, 0);
+    m.release(counts.handle);
+}
+
 /// replace-rt-test.hlsl: a program that traces as one of the tracing replacements does.
 #[cfg(winmac_dxc_metal)]
 const REPLACE_RT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-replace-rt.dxil"));
@@ -3234,6 +3536,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     use winmac_shader::emit::root::{Visibility, with_root_signature};
     let name = "a_replacements_query_traces_the_top_level_its_structure_view_names";
     let Some(m) = bridge(name) else { return };
+    let _alone = structures_alone();
     assert!(rt::positions_for_test(64), "the positions' pool");
     let translation = translation_for_replacement(vec![UserData { index: 4, slot: 0, root: RootType::Table, dword: 0 }]);
     let host = crate::shader_replace::replaced_with_views_for_test(&translation, REPLACE_RT, Some(5), "0 0 8 positions\n").expect("the loader takes it");
@@ -3293,11 +3596,17 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
             d[15] = (bottom >> 32) as u32;
             d
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // The same behind 300 that name nothing, in places of their own (`WINMAC_METAL_RT_TOP_REFIT`).
+    let placed_top = base + 0xE_3000;
+    let behind: Vec<[u32; 16]> = std::iter::repeat_n([0; 16], 300).chain(instances.iter().copied()).collect();
     let mut s = Stream::default();
     let (kept, _pins) = memory::collecting(|| {
         let mut kept = rt::record_jobs(m, &mut s, vec![Job { dest: bottom, top: false, flags: 0, count: 3, geometries, instances: Vec::new() }], false);
         kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: top, top: true, flags: 0, count: 3, geometries: Vec::new(), instances }], false));
+        rt::switches_for_test(16);
+        kept.extend(rt::record_jobs(m, &mut s, vec![Job { dest: placed_top, top: true, flags: 0, count: 303, geometries: Vec::new(), instances: behind }], false));
+        rt::switches_for_test(0);
         kept
     });
     let twin = crate::descriptor::metal::MetalHeap::new(false, 1 << 12).expect("a view heap's twin");
@@ -3309,7 +3618,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     let (pool, _counts) = rt::positions_views().expect("the pool's address");
     let group_base = crate::shader_replace::host_word(crate::shader_replace::USER_GROUP_BASE).expect("the replacements' word");
     let mut run = |title: Option<u64>, built: bool| -> Vec<[u32; 12]> {
-        let (header, array, held) = rt::traced(title, 0).expect("a header for the slot");
+        let (header, array, held) = rt::traced(title, 0, false).expect("a header for the slot");
         assert_eq!(held.is_some(), built, "the list keeps a built top level, and nothing for the empty one");
         let arguments = replacement_arguments_with(&layout, &[(4, TABLE as u32 * 32), (5, group_base)], &[(false, u32::from(crate::shader_replace::SLOT_RTAS), header), (true, 248, array), (true, 254, pool)]);
         memory.bytes()[OUT..OUT + 16384].fill(0xEE);
@@ -3353,6 +3662,18 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     }
     assert!(hits > 30, "the scene: {hits} hits");
     println!("{name}: {hits} of 256 rays hit, IDs and contributions as placed; front faces as D3D12 has them");
+    // The converter gives all 32 bits of both: the title's index is in their top bytes.
+    for (g, p) in got.iter().zip(run(Some(placed_top), true)) {
+        let mut want = *g;
+        if g[0] != 0 {
+            let index = 300 + g[6];
+            want[1] |= (index >> 8) << 24;
+            want[2] |= (index & 0xFF) << 24;
+            // (The hardware's index is the place: the 300 no ray can meet have none.)
+            assert_eq!((p[1] >> 16 & 0xFF00) | p[2] >> 24, index, "as a ray program reads it back");
+        }
+        assert_eq!(p, want, "the same hits, with the index in the ID and the contribution");
+    }
     for (title, what) in [(None, "no view"), (Some(nothing), "an address nothing is built at"), (Some(bottom), "a bottom level's address")] {
         assert!(run(title, false).iter().all(|g| *g == [0; 12]), "{what}: the empty top level, no ray hits");
     }
@@ -3827,4 +4148,348 @@ fn a_dispatch_conflicts_with_what_was_written_before_it_since_the_last_point_of_
     s.barrier();
     s.run_poison();
     assert!(s.run_conflicts(&[], &[]));
+}
+
+/// `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=5`: of two indirect dispatches the first, behind a drain, goes through the
+/// clamp and the second runs from the arguments themselves. The clamp cuts an axis to 65,535 groups, so a record of
+/// {1, 70000, 1} shows by its count which way it went. The record is written by a dispatch earlier in the same
+/// submission (memory holds zeros at the submit), so stale arguments would run nothing. Each value of the switch is
+/// checked in a process of its own; the test expects what the environment asks for.
+#[test]
+fn the_dispatch_behind_a_drain_keeps_its_clamped_copy() {
+    use crate::descriptor::metal::Entry;
+    use winmac_shader::emit::{self, Options};
+    use winmac_shader::emit::root::{Visibility, with_root_signature};
+    use winmac_shader::native::{ComputeIo, StageIo};
+    use winmac_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    const ASKED: u32 = 70_000;
+    const CLAMPED: u32 = 65_535;
+    let name = "the_dispatch_behind_a_drain_keeps_its_clamped_copy";
+    let Some(m) = bridge(name) else { return };
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0u8; 16]);
+    empty.extend([1u32, 32, 0].map(u32::to_le_bytes).concat());
+    let container_in = Container::parse(&empty).expect("an empty container");
+    // One thread a group; the table in s4: the record at dword 0, the counter at dword 8.
+    let make = |words: &[u32]| -> Option<ComputePipeline> {
+        let range = |table_offset_dwords| UsedResource {
+            kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 0,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 0 }],
+            used: vec![range(0), range(8)],
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let ir = winmac_shader::ir::build(&native.code, false, 16).expect("ir");
+        let st = winmac_shader::structure::structure(&ir).expect("structure");
+        let res = winmac_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("track");
+        let io = winmac_shader::io::raise(&ir, &native).expect("io");
+        let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, Options::default()).expect("emit");
+        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+        match m.compute_pipeline(&with_root_signature(&sh.dxil, &built.root.serialize()).expect("root signature")) {
+            Ok(p) => Some(p),
+            Err(e) if e.contains("WINMAC_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                None
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        }
+    };
+    let Some(producer) = make(&[
+        0xBE85_0380,              // s_mov_b32 s5, 0
+        0xF408_0302, 0xFA00_0000, // s_load_dwordx4 s[12:15], s[4:5], 0
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0x7E04_0280,              // v_mov_b32 v2, 0
+        0x7E02_0281,              // v_mov_b32 v1, 1
+        0x7E06_02FF, ASKED,       // v_mov_b32 v3, 70000
+        0xE070_1000, 0x8003_0102, // buffer_store_dword v1, v2, s[12:15], 0 offen
+        0xE070_1004, 0x8003_0302, // buffer_store_dword v3, v2, s[12:15], 0 offen offset:4
+        0xE070_1008, 0x8003_0102, // buffer_store_dword v1, v2, s[12:15], 0 offen offset:8
+        0xBF81_0000,              // s_endpgm
+    ]) else { return };
+    let Some(counter) = make(&[
+        0xBE85_0380,              // s_mov_b32 s5, 0
+        0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0x7E04_0280,              // v_mov_b32 v2, 0
+        0x7E02_0281,              // v_mov_b32 v1, 1
+        0xE0C8_1000, 0x8003_0102, // buffer_atomic_add v1, v2, s[12:15], 0 offen
+        0xBF81_0000,              // s_endpgm
+    ]) else { return };
+    let mode = std::env::var("WINMAC_METAL_DIRECT_INDIRECT_COMPUTE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let (drained, plain) = match mode {
+        0 => (CLAMPED, CLAMPED),
+        5 => (CLAMPED, ASKED),
+        _ => (ASKED, ASKED),
+    };
+    let (heap, record, count) = (Memory::new(0x1_0000), Memory::new(0x1_0000), Memory::new(0x1_0000));
+    let [wh, wr, wc] = [&heap, &record, &count].map(|b| m.wrap(b.at, b.len).expect("wrap"));
+    // SAFETY: the heap's first two entries.
+    unsafe {
+        heap.at.cast::<Entry>().write(Entry { gpu: wr.gpu, view: 0, metadata: 256 });
+        heap.at.cast::<Entry>().add(1).write(Entry { gpu: wc.gpu, view: 0, metadata: 256 });
+    }
+    // `drains`: before which of the three dispatches the stream drains.
+    for (drains, want) in [([false; 3], 3 * plain), ([true, false, false], drained + 2 * plain), ([true, false, true], 2 * drained + plain)] {
+        for round in 0..8 {
+            record.words().fill(0);
+            count.words().fill(0);
+            let mut s = Stream::default();
+            s.dispatch(producer.handle, producer.threads, (wh.handle, 0), &[0u8; 64], [1, 1, 1]);
+            s.barrier();
+            for drain in drains {
+                if drain {
+                    s.drain(false);
+                }
+                let what = stream::Indirect::Dispatch { pipeline: counter.handle, threads: counter.threads, heaps: (wh.handle, 0), arguments: &[0u8; 64] };
+                s.indirect(what, (wr.handle, 0), 16, 1, None, 1 << 20);
+                s.barrier();
+            }
+            let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            assert_eq!(count.words()[0], want, "mode {mode}, drains {drains:?}, round {round}");
+        }
+    }
+    println!("{name}: mode {mode}: behind a drain {drained} groups, else {plain}");
+    // What the way costs: 400 dispatches of one group, a barrier after each and one drain, as a frame has them. GPU
+    // time a submission, over 31 (it is told a little after the wait). Printed only: it differs by chip and by load.
+    record.words()[..3].fill(1);
+    let before = GPU_NS.load(Ordering::Relaxed);
+    for _ in 0..31 {
+        let mut s = Stream::default();
+        s.drain(false);
+        for _ in 0..400 {
+            let what = stream::Indirect::Dispatch { pipeline: counter.handle, threads: counter.threads, heaps: (wh.handle, 0), arguments: &[0u8; 64] };
+            s.indirect(what, (wr.handle, 0), 16, 1, None, 1 << 20);
+            s.barrier();
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let spent = GPU_NS.load(Ordering::Relaxed) - before;
+    println!("{name}: mode {mode}: 400 small dispatches in {:.2} ms of GPU time", spent as f64 / 31e6);
+    for h in [wh.handle, wr.handle, wc.handle, producer.handle, counter.handle] {
+        m.release(h);
+    }
+}
+
+/// `WINMAC_METAL_BOUNDS_FOR`: one program made a pipeline twice, as the switch leaves it and with its bounds checks
+/// kept. 64 threads each read a record of 56 bytes through a view of 8 records with other data behind it. With the
+/// checks kept, the reads past the end give D3D12's 0; the two pipelines must not share an entry of the IR cache.
+#[test]
+fn a_program_with_kept_bounds_reads_zeros_past_a_views_end() {
+    use crate::descriptor::metal::Entry;
+    use winmac_shader::emit::root::{Visibility, with_root_signature};
+    use winmac_shader::emit::{self, Options};
+    use winmac_shader::native::{ComputeIo, StageIo};
+    use winmac_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "a_program_with_kept_bounds_reads_zeros_past_a_views_end";
+    let Some(m) = bridge(name) else { return };
+    // Wave32, 64 threads: out[thread] = records[thread].first
+    let words: Vec<u32> = vec![
+        0xBE85_0380,              // s_mov_b32 s5, 0
+        0xF408_0402, 0xFA00_0000, // s_load_dwordx4 s[16:19], s[4:5], 0
+        0xF408_0502, 0xFA00_0020, // s_load_dwordx4 s[20:23], s[4:5], 0x20
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0xE030_2000, 0x8004_0100, // buffer_load_dword v1, v0, s[16:19], 0 idxen
+        0xBF8C_3F70,              // s_waitcnt vmcnt(0)
+        0xE070_2000, 0x8005_0100, // buffer_store_dword v1, v0, s[20:23], 0 idxen
+        0xBF81_0000,              // s_endpgm
+    ];
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0u8; 16]);
+    empty.extend([1u32, 32, 0].map(u32::to_le_bytes).concat());
+    let container_in = Container::parse(&empty).expect("an empty container");
+    let view = |kind, table_offset_dwords, stride| UsedResource {
+        kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride, dwords: 4, user_data: 4, slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 0 }],
+        used: vec![view(ResourceType::Srv, 0, 56), view(ResourceType::Uav, 8, 4)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = winmac_shader::ir::build(&native.code, false, 16).expect("ir");
+    let st = winmac_shader::structure::structure(&ir).expect("structure");
+    let res = winmac_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("track");
+    let io = winmac_shader::io::raise(&ir, &native).expect("io");
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, Options::default()).expect("emit");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let container = with_root_signature(&sh.dxil, &built.root.serialize()).expect("root signature");
+
+    let (heap, data) = (Memory::new(0x1_0000), Memory::new(0x1_0000));
+    let (wh, wd) = (m.wrap(heap.at, heap.len).expect("wrap the heap"), m.wrap(data.at, data.len).expect("wrap the data"));
+    const OUT: usize = 0x8000;
+    let record = |i: usize| 1000 + i as u32;
+    // SAFETY: the heap's first two entries.
+    unsafe {
+        let entries = heap.at.cast::<Entry>();
+        entries.write(Entry { gpu: wd.gpu, view: 0, metadata: 8 * 56 });
+        entries.add(1).write(Entry { gpu: wd.gpu + OUT as u64, view: 0, metadata: 64 * 4 });
+    }
+    let run = |keep: bool| -> Option<Vec<u32>> {
+        let pipe = match m.compute_pipeline_with(&container, keep) {
+            Ok(p) => p,
+            Err(e) if e.contains("WINMAC_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return None;
+            }
+            Err(e) => panic!("pipeline: {e}"),
+        };
+        let words = data.words();
+        for i in 0..64 {
+            words[i * 14] = record(i);
+            words[OUT / 4 + i] = u32::MAX;
+        }
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &[0u8; 64], [1, 1, 1]);
+        s.barrier();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        let out = data.words()[OUT / 4..OUT / 4 + 64].to_vec();
+        m.release(pipe.handle);
+        Some(out)
+    };
+    let (Some(before), Some(kept), Some(after)) = (run(false), run(true), run(false)) else { return };
+    let inside: Vec<u32> = (0..8).map(record).collect();
+    let behind = |out: &[u32]| out[8..].iter().filter(|&&v| v != 0).count();
+    println!("{name}: reads past the end that gave other data: {} of 56, checks kept {}, again {}", behind(&before), behind(&kept), behind(&after));
+    for out in [&before, &kept, &after] {
+        assert_eq!(out[..8], inside, "the records inside the view");
+    }
+    assert_eq!(behind(&kept), 0, "a read past the view's end gave {:?}", &kept[8..]);
+    // The control: without the checks the same reads give what lies behind the view.
+    if std::env::var("WINMAC_METAL_BOUNDS").as_deref() == Ok("0") {
+        assert!(behind(&before) > 0 && behind(&after) > 0, "the reads were checked in a pipeline that did not ask for it");
+    }
+    assert_eq!(m.errors(), 0);
+    m.release(wh.handle);
+    m.release(wd.handle);
+}
+
+/// `winmac_shader::emit::with_view_ends`: a scalar load at an offset the code works out gives 0 for every dword past
+/// the view's end, and what is there before it, with the memory behind the view full. Without it the same program
+/// reads that memory where the converter's bounds checks are off (Apple families 9 and 10).
+#[test]
+fn scalar_loads_stop_at_the_views_end_where_asked() {
+    use crate::descriptor::metal::Entry;
+    use winmac_shader::emit::{self, Options};
+    use winmac_shader::emit::root::{Visibility, with_root_signature};
+    use winmac_shader::native::{ComputeIo, StageIo};
+    use winmac_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "scalar_loads_stop_at_the_views_end_where_asked";
+    let Some(m) = bridge(name) else { return };
+
+    // Wave32, 32 threads: s0 a byte offset, s4 the table (a raw view of pairs, then the output). Each thread stores
+    // the pair at s0 to its own eight bytes, as the makeup's blur reads its (offset, weight) pairs.
+    let words: Vec<u32> = vec![
+        0xBE85_0380,              // s_mov_b32 s5, 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+        0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0xF424_0404, 0x0000_0000, // s_buffer_load_dwordx2 s[16:17], s[8:11], s0
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        0x3404_0083,              // v_lshlrev_b32 v2, 3, v0
+        0x7E02_0210,              // v_mov_b32 v1, s16
+        0x7E06_0211,              // v_mov_b32 v3, s17
+        0xE070_1000, 0x8003_0102, // buffer_store_dword v1, v2, s[12:15], 0 offen
+        0xE070_1004, 0x8003_0302, // buffer_store_dword v3, v2, s[12:15], 0 offen offset:4
+        0xBF81_0000,              // s_endpgm
+    ];
+    let mut empty = b"DXBC".to_vec();
+    empty.extend([0u8; 16]);
+    empty.extend([1u32, 32, 0].map(u32::to_le_bytes).concat());
+    let container_in = Container::parse(&empty).expect("an empty container");
+    let range = |kind, table_offset_dwords, stride| UsedResource {
+        kind, root: RootType::Table, table_offset_dwords, lower_bound: 0, stride, dwords: 4, user_data: 4, slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![range(ResourceType::Srv, 0, 8), range(ResourceType::Uav, 8, 0)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = winmac_shader::ir::build(&native.code, false, 16).expect("ir");
+    let st = winmac_shader::structure::structure(&ir).expect("structure");
+    let res = winmac_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("track");
+    let io = winmac_shader::io::raise(&ir, &native).expect("io");
+
+    // The view: two pairs, as the makeup's, with 0x7000_0000 + i in every dword of the memory it lies in.
+    const VIEW: u32 = 16;
+    let data = Memory::new(0x1_0000);
+    for (i, w) in data.bytes().chunks_exact_mut(4).enumerate() {
+        w.copy_from_slice(&(0x7000_0000 + i as u32).to_le_bytes());
+    }
+    let heap = Memory::new(0x1_0000);
+    let (wd, wh) = (m.wrap(data.at, data.len).expect("wrap the data"), m.wrap(heap.at, heap.len).expect("wrap the heap"));
+    let out = m.new_buffer(32 * 8).expect("the output");
+    // SAFETY: the heap's first two entries.
+    unsafe {
+        heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: u64::from(VIEW) });
+        heap.at.cast::<Entry>().add(1).write(Entry { gpu: out.gpu, view: 0, metadata: 32 * 8 });
+    }
+    for wide_loads in [false, true] {
+        let options = Options { wide_loads, ..Default::default() };
+        let make = |ends: bool| {
+            let sh = emit::with_view_ends(ends, || emit::emit_with(&container_in, &native, &ir, &st, &io, &res, options)).expect("emit");
+            let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+            m.compute_pipeline(&with_root_signature(&sh.dxil, &built.root.serialize()).expect("root signature"))
+        };
+        let (plain, ended) = match (make(false), make(true)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) if e.contains("WINMAC_MSC_LIB") => {
+                println!("SKIPPED {name}: {e}");
+                return;
+            }
+            (a, b) => panic!("pipelines: {:?} {:?}", a.err(), b.err()),
+        };
+        let run = |pipe: ComputePipeline, offset: u32| -> [u32; 2] {
+            let mut root = [0u32; 16];
+            root[0] = offset;
+            let mut s = Stream::default();
+            s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &root.map(u32::to_le_bytes).concat(), [1, 1, 1]);
+            s.barrier();
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+            assert_eq!(m.errors(), 0);
+            // SAFETY: the output's 64 dwords; the GPU is done.
+            let got = unsafe { std::slice::from_raw_parts(out.cpu as *const [u32; 2], 32) };
+            assert!(got.iter().all(|w| *w == got[0]), "every thread reads the same: {got:x?}");
+            got[0]
+        };
+        let mut read_past = 0;
+        for offset in [0, 8, 12, 16, 24, 48, 768] {
+            let there = [offset, offset + 4].map(|at| 0x7000_0000 + at / 4);
+            let console = [offset, offset + 4].map(|at| if at < VIEW { 0x7000_0000 + at / 4 } else { 0 });
+            assert_eq!(run(ended, offset), console, "wide_loads {wide_loads}, byte {offset}");
+            let without = run(plain, offset);
+            assert!(without == console || without == there, "byte {offset}: {without:x?}");
+            read_past += u32::from(without != console);
+        }
+        println!("{name}: wide_loads {wide_loads}: {read_past} of 5 loads past the end read the memory behind it without the fix");
+        for h in [plain.handle, ended.handle] {
+            m.release(h);
+        }
+    }
+    for h in [wd.handle, wh.handle, out.handle] {
+        m.release(h);
+    }
 }

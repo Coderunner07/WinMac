@@ -19,10 +19,30 @@ enum { W = 1920, H = 1080, IW = 960, IH = 544 };
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(WQHD_SX)
 enum { W = 2560, H = 1440, IW = 1472, IH = 828 };
+#elif defined(HD_BAL)
+enum { W = 1280, H = 720, IW = 736, IH = 416 };
+#elif defined(HD_PLUS)
+enum { W = 1664, H = 936, IW = 960, IH = 544 };
+#elif defined(TALL_QUAL)
+enum { W = 1728, H = 1080, IW = 1152, IH = 720 };
+#elif defined(UHD_BAL)
+enum { W = 3840, H = 2160, IW = 2240, IH = 1260 };
+#elif defined(UHD_HALF)
+enum { W = 3840, H = 2160, IW = 1920, IH = 1080 };
+#elif defined(TALL_SX_QUAL)
+enum { W = 2304, H = 1440, IW = 1552, IH = 970 };
 #elif defined(TALL_SX)
 enum { W = 2304, H = 1440, IW = 1344, IH = 840 };
 #elif defined(TALL)
 enum { W = 1728, H = 1080, IW = 1008, IH = 624 };
+#elif defined(TALL_44)
+enum { W = 2304, H = 1440, IW = 1008, IH = 624 };
+#elif defined(TALL_58)
+enum { W = 2304, H = 1440, IW = 1344, IH = 848 };
+#elif defined(TALL_SX_44)
+enum { W = 2304, H = 1440, IW = 1008, IH = 630 };
+#elif defined(TALL_50)
+enum { W = 2304, H = 1440, IW = 1152, IH = 720 };
 #elif defined(QUALITY)
 enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
 #elif defined(WQHD_BAL)
@@ -35,6 +55,14 @@ enum { W = 3840, H = 2160, IW = 2560, IH = 1440 };
 enum { W = 2560, H = 1440, IW = 1280, IH = 720 };
 #endif
 enum { N = W * H, M = IW * IH };
+// The time of the made picture between the two real ones: the middle, or with -DTHIRD=1 or 2 that many thirds.
+#ifdef THIRD
+static const float MADE = THIRD / 3.0f;
+enum { PAN_Y = 9 }; // a pan of whole pixels at that time too
+#else
+static const float MADE = 0.5f;
+enum { PAN_Y = 8 };
+#endif
 typedef struct {
     uint8_t r, g, b, a;
 } RGBA;
@@ -143,10 +171,6 @@ static void init(void)
     tex[5] = make(
         W, H, MTLPixelFormatRGBA8Unorm,
         fx.outputTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite);
-    check(!fg_project_size(960, 544, 1920, 1080), "adaptive grid off by default");
-#if defined(ADAPTIVE)
-    fg_project_adaptive = YES;
-#endif
     check(fg_project_init(gpu, tex[0], tex[1]), "MSL compilation");
     printf("GPU=%s validation=%d image=%ux%u motion=%ux%u\n", gpu.name.UTF8String, validation, W, H, IW, IH);
 }
@@ -205,7 +229,7 @@ static double encode(BOOL useFx, BOOL reset, BOOL reverse)
 }
 
 // Each layer has an analytic world-space pattern. Construct the reference
-// independently at t=0.5. The shader never sees this target.
+// independently at t=MADE. The shader never sees this target.
 typedef struct {
     float dx, dy, z, x, y;
     int layer;
@@ -236,7 +260,7 @@ static inline SceneCoord scene(int mode, float x, float y, float t)
                             v * cosf(angle) / f,       4};
     }
     float bx = mode == 0 ? 0 : mode == 1 ? 24 : mode == 4 ? -26 : mode == 5 ? 1.5f : 8;
-    float by = mode == 0 ? 0 : mode == 1 ? -8 : mode == 5 ? -0.5f : 4;
+    float by = mode == 0 ? 0 : mode == 1 ? -PAN_Y : mode == 5 ? -0.5f : 4;
     float u = x - t * bx, v = y - t * by;
     SceneCoord s = {bx, by, 0.008f, u, v, 0};
     if (mode >= 2) {
@@ -301,7 +325,7 @@ static void prepare(int mode, int now, BOOL reverse)
             for (int x = 0; x < W; x++) {
                 int i = y * W + x;
                 after[i] = surface(scene(mode, x + 0.5f, y + 0.5f, now));
-                middle[i] = surface(scene(mode, x + 0.5f, y + 0.5f, 0.5f));
+                middle[i] = surface(scene(mode, x + 0.5f, y + 0.5f, MADE));
                 composite[i] = after[i];
                 if (overlay(x, y)) composite[i] = middle[i] = (RGBA){255, 34, 13, 255};
             }
@@ -335,8 +359,10 @@ static double compare(const char *label, int mode, BOOL reverse, BOOL exact)
         // were outside BOTH images. Count them in the error statistics
         // above. Only demand exact reconstruction where a source exists.
         if (mode == 1) {
-            BOOL now = x + 12 < W && y >= 4;
-            BOOL prev = x >= 12 && y + 4 < H;
+            // (what stands here comes from (1-t) of the pan further on, and from t of it further back)
+            float on = 24 * (1 - MADE), up = PAN_Y * (1 - MADE);
+            BOOL now = x + on < W && y >= up;
+            BOOL prev = x >= 24 - on && y + PAN_Y - up < H;
             unseen += !(now || prev);
             visibleBad += (now || prev) && different;
         }
@@ -349,10 +375,10 @@ static double compare(const char *label, int mode, BOOL reverse, BOOL exact)
         check(!ubad && !alpha, "UI or alpha changed");
         if (mode == 0) check(!bad, "identity mismatch");
         if (mode == 1) {
-            check(unseen == 96, "unexpected pan coverage");
+            if (MADE == 0.5f) check(unseen == 96, "unexpected pan coverage");
             // Quantizing a non-integer input-space displacement to RG16F
             // can affect rounding. Bound error over the whole scene too.
-            if (IW * 2 == W) check(!visibleBad, "visible integer motion mismatch");
+            if (IW * 2 == W && MADE == 0.5f) check(!visibleBad, "visible integer motion mismatch");
             check(mean < 0.08, "incorrect motion scale");
         }
         if (mode >= 6) check(mean < 1.0, "incorrect camera reprojection");
@@ -404,8 +430,21 @@ static void checkGuards(void)
     check(!fg_project_ready, "invalid history reused after fallback");
     check(
         !fg_project_size(0, 0, W, H) && !fg_project_size(IW, IH, 1, 1) &&
-            !fg_project_size(1920, 1080, 3840, 2160) && !fg_project_size(2560, 1639, 3840, 2160),
+            !fg_project_size(2560, 1639, 3840, 2160) && !fg_project_size(640, 360, 1920, 1080) &&
+            !fg_project_size(1280, 800, 1920, 1080) && !fg_project_size(1920, 1080, 1280, 720),
         "unsupported grid");
+    // The launcher's outputs at Quality, Balanced and its lowest, as both console profiles round them.
+    static const unsigned grids[][4] = {
+        {864, 486, 1280, 720}, {736, 416, 1280, 720}, {736, 414, 1280, 720}, {640, 360, 1280, 720}, {640, 368, 1280, 720}, {784, 432, 1280, 720},
+        {1120, 630, 1664, 936}, {960, 544, 1664, 936}, {960, 540, 1664, 936}, {832, 464, 1664, 936},
+        {1152, 720, 1728, 1080}, {1008, 624, 1728, 1080}, {1008, 630, 1728, 1080}, {864, 544, 1728, 1080},
+        {1280, 720, 1920, 1080}, {1120, 624, 1920, 1080}, {1120, 630, 1920, 1080}, {960, 544, 1920, 1080},
+        {1536, 960, 2304, 1440}, {1552, 970, 2304, 1440}, {1344, 840, 2304, 1440}, {1152, 720, 2304, 1440},
+        {1728, 972, 2560, 1440}, {1472, 828, 2560, 1440}, {1280, 720, 2560, 1440},
+        {2560, 1440, 3840, 2160}, {2240, 1260, 3840, 2160}, {1920, 1080, 3840, 2160},
+        {720, 464, 1280, 800}, {720, 464, 1440, 900}};
+    for (unsigned i = 0; i < sizeof grids / sizeof *grids; ++i)
+        check(fg_project_size(grids[i][0], grids[i][1], grids[i][2], grids[i][3]), "a size of the launcher's");
     check(fg_project_size(IW, IH, W, H), "supported grid");
     finish(cb);
 }
@@ -449,6 +488,7 @@ int main(int argc, char **argv)
         depth = malloc(4 * M);
         vectors = malloc(4 * M);
         check(before && after && middle && composite && out && depth && vectors, "memory");
+        fg_project_shift = 0.5f - MADE;
         init();
         checkMotionRisk();
         checkGuards();

@@ -1,5 +1,6 @@
-import Darwin
+// WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 import Foundation
+import IOKit
 
 // Community configs: launch settings that players share, with the Mac they measured them on. The list lives on
 // the community server (tools/community); the built-in sets below are shown when it cannot be reached.
@@ -10,13 +11,16 @@ import Foundation
 enum MacHardware {
     /// The full chip name macOS reports, e.g. "Apple M1 Max".
     static let chip: String = {
-        // Process.waitUntilExit pumps the main run loop and can reenter this initializer from SwiftUI.
-        let key = "machdep.cpu.brand_string"
-        var size = 0
-        guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 0 else { return "" }
-        var bytes = [UInt8](repeating: 0, count: size)
-        guard sysctlbyname(key, &bytes, &size, nil, 0) == 0 else { return "" }
-        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/sysctl")
+        process.arguments = ["-n", "machdep.cpu.brand_string"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return "" }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }()
 
     /// The chip name without the "Apple " prefix, e.g. "M1 Max".
@@ -34,13 +38,38 @@ enum MacHardware {
     /// Installed memory in whole gigabytes, matching what the Play page shows.
     static var ramGB: Int { Int(ProcessInfo.processInfo.physicalMemory >> 30) }
 
+    /// The Mac's own name, e.g. "MacBook Pro (14-inch, M5 Pro)", from the device tree. Empty when macOS does not say.
+    static let model: String = {
+        let entry = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+        guard entry != 0 else { return "" }
+        defer { IOObjectRelease(entry) }
+        let data = IORegistryEntryCreateCFProperty(entry, "product-name" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Data
+        return data.map { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } ?? ""
+    }()
+
+    /// The kind of Mac without its size and chip, e.g. "MacBook Pro".
+    static var kind: String { model.components(separatedBy: " (").first ?? "" }
+
+    /// Every Apple Silicon MacBook Air is without a fan; the other Macs with these chips have one.
+    static var fanless: Bool { kind == "MacBook Air" }
+
+    /// The number of GPU cores: the same chip is sold with more or fewer of them.
+    static let gpuCores: Int? = {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        return IORegistryEntryCreateCFProperty(service, "gpu-core-count" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
+    }()
+
     static var macOS: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return "\(v.majorVersion).\(v.minorVersion)"
     }
 
     static var hardware: CommunityConfig.Hardware {
-        .init(chip: chipName.isEmpty ? nil : chipName, family: familyNumber, ramGB: ramGB, macos: macOS)
+        .init(chip: chipName.isEmpty ? nil : chipName, family: familyNumber, ramGB: ramGB, macos: macOS,
+              model: kind.isEmpty ? nil : kind, fanless: kind.isEmpty ? nil : fanless, gpuCores: gpuCores)
     }
 }
 
@@ -52,6 +81,10 @@ struct CommunityConfig: Codable, Identifiable, Equatable {
         var family: Int?
         var ramGB: Int?
         var macos: String?
+        /// Known for configs shared from v0.1.17 on.
+        var model: String?
+        var fanless: Bool?
+        var gpuCores: Int?
     }
 
     var id: String
@@ -66,8 +99,13 @@ struct CommunityConfig: Codable, Identifiable, Equatable {
     var createdAt: String = ""
     var preferred: Bool = false
     var mine: Bool = false
+    /// "typed" by the player or "measured" by WinMac.
+    var fpsSource: String?
+    var appVersion: String?
 
     var line: String { SwitchLine.format(switches) }
+    /// What the config is. Players name theirs after themselves or their Mac, so lists show this first.
+    var title: String { ConfigTitle.of(switches) }
     var chipTag: String { hardware.chip ?? "All Macs" }
     var ramTag: String { hardware.ramGB.map { "\($0) GB" } ?? "Any RAM" }
 
@@ -97,7 +135,7 @@ struct CommunityConfig: Codable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, author, note, hardware, fps, switches, prefers, verified, createdAt, preferred, mine
+        case id, name, author, note, hardware, fps, switches, prefers, verified, createdAt, preferred, mine, fpsSource, appVersion
     }
 
     init(id: String, name: String, author: String = "", note: String = "", hardware: Hardware, fps: Double? = nil,
@@ -120,6 +158,26 @@ struct CommunityConfig: Codable, Identifiable, Equatable {
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         preferred = try c.decodeIfPresent(Bool.self, forKey: .preferred) ?? false
         mine = try c.decodeIfPresent(Bool.self, forKey: .mine) ?? false
+        fpsSource = try c.decodeIfPresent(String.self, forKey: .fpsSource)
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion)
+    }
+}
+
+// MARK: - Titles
+
+/// The same rule as `configTitle` in tools/community/src/validate.js. test/titles.json there holds both to it.
+enum ConfigTitle {
+    private static let sizes = ["1280x720": "720p", "1664x936": "936p", "1920x1080": "1080p", "2560x1440": "1440p", "3840x2160": "4K"]
+    private static let rays = ["1": "hardware rays", "compute": "compute rays", "hybrid": "hybrid rays"]
+
+    static func of(_ switches: [String: String]) -> String {
+        func value(_ key: String, _ fallback: String) -> String { switches[key].flatMap { $0.isEmpty ? nil : $0 } ?? fallback }
+        let output = value("WINMAC_OUTPUT", "1920x1080"), mode = value("WINMAC_UPSCALER_MODE", "balanced")
+        var parts = [sizes[output] ?? output.replacingOccurrences(of: "x", with: " × "),
+                     mode == "quality" ? "Quality" : ["balanced", "58%"].contains(mode) ? "Balanced" : mode,
+                     rays[value("RAYS", "0")] ?? "no rays"]
+        if switches["WINMAC_CONSOLE"] == "series-x" { parts.append(switches["WINMAC_PRO_LOOK"] == "1" ? "PS5 Pro look" : "Series X") }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -188,6 +246,7 @@ enum ConfigMapping {
     static let machine: Set<String> = [
         "WINMAC_TITLE_PROFILE", "WINMAC_GAME_DIR", "WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR",
         "WINMAC_METAL_HITCH_MS", "WINMAC_GPU", "RAYS_PLUS", "BRIDGE_DIR", runtimeKey,
+        "WINMAC_SAVES_FOLDER", "WINMAC_CONFIG",
     ]
 
     /// The Wine runtime choice (Rosetta or native ARM64) depends on what this Mac has installed: kept on apply.
@@ -210,8 +269,8 @@ enum ConfigMapping {
     /// runtime and the player's controls stay as they are.
     static func apply(_ switches: [String: String], to current: Settings) -> Settings {
         var out = current
-        out.values = current.values.filter { personal.contains($0.key) || $0.key == runtimeKey }
-        out.extra = current.extra.filter { personal.contains($0.key) }
+        out.values = current.values.filter { !shareable($0.key) }
+        out.extra = current.extra.filter { !shareable($0.key) }
         var rest = switches.filter { shareable($0.key) }
 
         // The launcher runs FSR 4 through the temporal path: WINMAC_FSR4 and its mode become one Upscaler choice.
@@ -230,6 +289,12 @@ enum ConfigMapping {
 
         if let quality = rest.removeValue(forKey: renderQuality.id), !["balanced", "58%"].contains(quality) {
             out.values[renderQuality.id] = quality
+        }
+
+        // Series X with the PS5 Pro look is one Console profile choice. A Mac too small for it gets Series X.
+        if rest["WINMAC_CONSOLE"] == "series-x", rest["WINMAC_PRO_LOOK"] == "1" {
+            rest.removeValue(forKey: "WINMAC_PRO_LOOK")
+            if Settings.proLook { rest["WINMAC_CONSOLE"] = "ps5-pro" }
         }
 
         let options = Set(allOptions.map(\.id))
@@ -271,8 +336,10 @@ struct SavedConfig: Codable, Identifiable, Equatable {
     func apply(to current: Settings) -> Settings {
         var out = current
         out.values = values
-        out.extra = extra
+        // Folders, paths and other switches no shared config carries stay this Mac's.
+        out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
+        out.migrateGameApp() // one saved while the switch was a custom value
         return out
     }
 
@@ -319,28 +386,38 @@ final class SavedConfigs {
 
 // MARK: - Local configuration files
 
-// Upstream has no localization bundle yet. Keep these strings local to file exchange.
+// Keep language selection local to file exchange.
+let configChinese = Bundle.preferredLocalizations(from: ["en", "zh-Hans"], forPreferences: Locale.preferredLanguages).first == "zh-Hans"
+
 func configText(_ english: String, _ chinese: String) -> String {
-    let languages = Bundle.preferredLocalizations(from: ["en", "zh-Hans"], forPreferences: Locale.preferredLanguages)
-    return languages.first == "zh-Hans" ? chinese : english
+    configChinese ? chinese : english
 }
 
 /// A patch to Settings.values. Missing keys stay local, null explicitly restores a launcher default.
 /// No paths, controls, personal preferences, runtime, Advanced overrides or future options by default.
 struct ConfigFile: Encodable {
-    private static let allowed: Set<String> = [
+    private static let keys: Set<String> = [
         "WINMAC_CONSOLE", "WINMAC_OUTPUT", "RAYS", "WINMAC_UPSCALER_MODE", "WINMAC_FIDELITYFX_METALFX",
         "WINMAC_METALFX_FG", "WINMAC_METALFX_FG_CLEAN", "WINMAC_METAL_ASPECT_16_9", "WINMAC_METAL_PRESENT_FILTER",
         "WINMAC_METAL_RETINA", "WINMAC_METAL_INIT_PROBE_RAYS", "WINMAC_WAIT_FOR_CULL", "WINMAC_CROWD_DENSITY",
         "WINMAC_TRAFFIC_DENSITY", "WINMAC_DRAW_SCALE", "WINMAC_DEPTH_OF_FIELD", "WINMAC_DARK_EDGES",
         "WINMAC_VIGNETTE", "WINMAC_HEAT_HAZE", "WINMAC_METAL_TEX_MIP_DROP"
     ]
-    private static let options = allOptions.filter { allowed.contains($0.id) }
+    private static let options = allOptions.filter { keys.contains($0.id) && ConfigMapping.shareable($0.id) }
+    private static let allowed = Set(options.map(\.id))
+
+    struct Support: Equatable {
+        let fsrInstalled: Bool
+        let reducedGrid: Bool
+        let hardwareRays: Bool
+    }
+
     private let version = 1
     private let values: [String: String?]
 
     private static func validate(_ value: String?, for option: Option) throws {
-        if let value, value == "fsr4-lite" || !option.choices.contains(where: { $0.0 == value }) {
+        let choices = option.id == upscaler.id ? Settings().upscalerChoices : option.choices
+        if let value, !choices.contains(where: { $0.0 == value }) {
             throw CommunityError(message: configText("Invalid choice for ", "选项值无效：") + option.id)
         }
     }
@@ -350,7 +427,7 @@ struct ConfigFile: Encodable {
         // The launcher keeps dormant frame-generation choices when their controls are disabled.
         for option in settings.active where allowed.contains(option.id) {
             let saved = settings.values[option.id]
-            let value = saved == "fsr4-lite" ? nil : saved
+            let value = option.id == upscaler.id && saved == "fsr4-lite" ? nil : saved
             try validate(value, for: option)
             values.updateValue(value, forKey: option.id)
         }
@@ -362,15 +439,23 @@ struct ConfigFile: Encodable {
     static func read(_ url: URL) throws -> ConfigFile {
         let invalid = CommunityError(message: configText("Invalid configuration JSON. Expected version and values.",
                                                          "配置 JSON 无效。需要 version 和 values 字段。"))
-        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw invalid }
-        let handle = try FileHandle(forReadingFrom: url)
+        // Check the opened file itself. A pipe must never block the main thread.
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw invalid }
         let limit = 64 * 1024
-        let data = try handle.read(upToCount: limit + 1) ?? Data()
-        guard data.count <= limit else {
-            throw CommunityError(message: configText("Configuration exceeds 64 KB.", "配置文件超过 64 KB。"))
+        let tooLarge = CommunityError(message: configText("Configuration exceeds 64 KiB.", "配置文件超过 64 KiB。"))
+        guard info.st_size <= limit else { throw tooLarge }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= limit else { throw tooLarge }
         }
-        guard let json = String(data: data, encoding: .utf8),
+        // JSONSerialization also accepts UTF-16/32. Raw NUL bytes cannot occur in UTF-8 JSON.
+        guard !data.contains(0), let json = String(data: data, encoding: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = object["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
               let fields = object["values"] as? [String: Any] else { throw invalid }
@@ -383,7 +468,7 @@ struct ConfigFile: Encodable {
             throw CommunityError(message: configText("Unknown or protected field: ", "未知或受保护的字段：") + key.prefix(64))
         }
         // Foundation tolerates trailing commas and collapses duplicate keys. No valid key or choice contains ':'.
-        guard json.filter({ $0 == ":" }).count == fields.count + 2,
+        guard data.filter({ $0 == UInt8(ascii: ":") }).count == fields.count + 2,
               json.range(of: #",\s*}"#, options: .regularExpression) == nil else { throw invalid }
         var values: [String: String?] = [:]
         for option in options {
@@ -400,32 +485,39 @@ struct ConfigFile: Encodable {
         let id = UUID()
         let file: ConfigFile
         let before: [String: String]
+        let support: Support
         let settings: Settings
         let changes: [Option]
 
         // Merge into the live settings again on confirmation. Never restore a snapshot of private fields.
-        func confirmed(_ current: Settings, fsrInstalled: Bool, reducedGrid: Bool) throws -> Preview {
-            guard current.values == before else {
-                throw CommunityError(message: configText("Settings changed. Open the file again.", "设置已更改，请重新打开文件。"))
+        func confirmed(_ current: Settings, support: Support) throws -> Preview {
+            guard current.values == before, support == self.support else {
+                throw CommunityError(message: configText("Settings or available components changed. Open the file again.", "设置或可用组件已更改，请重新打开文件。"))
             }
-            return try file.preview(current, fsrInstalled: fsrInstalled, reducedGrid: reducedGrid)
+            return try file.preview(current, support: support)
         }
 
         // UserDefaults.set has no error result. Check the flush and read-back before publishing to Session.
         func save(to defaults: UserDefaults, key: String, flush: (() -> Bool)? = nil) throws {
             let data = try JSONEncoder().encode(settings)
             let previous = defaults.data(forKey: key)
+            guard previous != nil || defaults.object(forKey: key) == nil else {
+                throw CommunityError(message: configText("The current profile is not settings data.", "当前配置的存储格式无效。"))
+            }
             defaults.set(data, forKey: key)
             guard (flush ?? defaults.synchronize)(), defaults.data(forKey: key) == data else {
-                defaults.set(previous, forKey: key)
-                defaults.synchronize()
+                if let previous { defaults.set(previous, forKey: key) } else { defaults.removeObject(forKey: key) }
+                guard defaults.synchronize(), defaults.data(forKey: key) == previous else {
+                    throw CommunityError(message: configText("Could not verify the restored settings. Check write permissions and free space.",
+                                                              "无法确认原设置已恢复。请检查写入权限和可用空间。"))
+                }
                 throw CommunityError(message: configText("Could not save settings. Check write permissions and free space.",
                                                           "无法保存设置。请检查写入权限和可用空间。"))
             }
         }
     }
 
-    func preview(_ current: Settings, fsrInstalled: Bool, reducedGrid: Bool) throws -> Preview {
+    func preview(_ current: Settings, support: Support) throws -> Preview {
         var next = current
         for (key, value) in values { next.values[key] = value }
         let changes = Self.options.filter { next.values[$0.id] != current.values[$0.id] }
@@ -433,29 +525,87 @@ struct ConfigFile: Encodable {
             throw CommunityError(message: configText("This output size requires Series X.", "此输出分辨率需要 Series X。"))
         }
         let active = Set(next.active.map(\.id))
-        for option in changes {
-            guard active.contains(option.id) else {
-                throw CommunityError(message: configText("Unavailable with these settings: ", "当前组合无法使用：") + option.id)
+        for key in values.keys where !active.contains(key) {
+            throw CommunityError(message: configText("Unavailable with these settings: ", "当前组合无法使用：") + key)
+        }
+        if let console = next.values["WINMAC_CONSOLE"], values.keys.contains("WINMAC_CONSOLE"),
+           !next.consoleChoices.contains(where: { $0.0 == console }) {
+            throw CommunityError(message: configText("PS5 Pro look requires at least 24 GB of memory.", "PS5 Pro 画质至少需要 24 GB 内存。"))
+        }
+        if values.keys.contains("RAYS"), ["1", "hybrid"].contains(next.values["RAYS"]), !support.hardwareRays {
+            throw CommunityError(message: configText("This Mac does not support hardware rays.", "本机不支持硬件光追。"))
+        }
+        if values.keys.contains(upscaler.id) || values.keys.contains("WINMAC_OUTPUT"),
+           let value = next.values[upscaler.id], value.hasPrefix("fsr4-") {
+            guard support.fsrInstalled, !Settings.needsReducedGrid(value) || support.reducedGrid else {
+                throw CommunityError(message: configText("Install or update FSR 4 in Setup first.", "请先在设置向导中安装或更新 FSR 4。"))
             }
-            if let value = next.values[option.id], value.hasPrefix("fsr4-") && (!fsrInstalled || (Settings.needsReducedGrid(value) && !reducedGrid)) {
-                throw CommunityError(message: configText("Install or update FSR 4 in System first.", "请先在系统页面安装或更新 FSR 4。"))
+            if value.hasPrefix("fsr4-full"), let size = next.values["WINMAC_OUTPUT"],
+               let height = Int(size.split(separator: "x").last ?? ""), height > 1080 {
+                throw CommunityError(message: configText("Full FSR 4 models require output up to 1080p.", "FSR 4 完整模型的输出最高为 1080p。"))
             }
         }
-        return Preview(file: self, before: current.values, settings: next, changes: changes)
+        return Preview(file: self, before: current.values, support: support, settings: next, changes: changes)
     }
 }
 
 // MARK: - Server
 
 enum CommunitySort: String, CaseIterable, Identifiable {
-    case match, preferred, new
+    case match, new, old, preferred, fps
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .match: "For this Mac"
-        case .preferred: "Preferred by people"
-        case .new: "Newest"
+        case .match: "Best match for this Mac"
+        case .new: "Date added, newest"
+        case .old: "Date added, oldest"
+        case .preferred: "Most preferred"
+        case .fps: "Highest frame rate"
         }
+    }
+
+    /// Sorted here, not by the server: changing the order needs no request, and a server from before the newer orders
+    /// works too.
+    func sorted(_ list: [CommunityConfig], chip: String, family: Int?, ram: Int) -> [CommunityConfig] {
+        func date(_ c: CommunityConfig) -> Date { c.created ?? .distantPast }
+        func liked(_ a: CommunityConfig, _ b: CommunityConfig) -> Bool { (a.prefers, date(a)) > (b.prefers, date(b)) }
+        return list.sorted { a, b in
+            switch self {
+            case .match:
+                let x = a.matchScore(chip: chip, family: family, ram: ram), y = b.matchScore(chip: chip, family: family, ram: ram)
+                return x != y ? x > y : a.verified != b.verified ? a.verified : liked(a, b)
+            case .new: return date(a) != date(b) ? date(a) > date(b) : liked(a, b)
+            case .old: return date(a) != date(b) ? date(a) < date(b) : liked(a, b)
+            case .preferred: return liked(a, b)
+            case .fps: return (a.fps ?? -1) != (b.fps ?? -1) ? (a.fps ?? -1) > (b.fps ?? -1) : liked(a, b)
+            }
+        }
+    }
+}
+
+/// What the list shows. A config for any Mac fits every chip and memory.
+struct ConfigFilter: Equatable {
+    var family: Int?
+    var memory = Memory.any
+    var onlyWithFPS = false
+
+    enum Memory: String, CaseIterable, Identifiable {
+        case any = "Any memory", small = "Up to 16 GB", middle = "18 to 24 GB", large = "32 to 36 GB", huge = "48 GB or more"
+        var id: String { rawValue }
+        func holds(_ ram: Int) -> Bool {
+            switch self {
+            case .any: true
+            case .small: ram <= 16
+            case .middle: ram > 16 && ram <= 24
+            case .large: ram > 24 && ram < 48
+            case .huge: ram >= 48
+            }
+        }
+    }
+
+    func holds(_ c: CommunityConfig) -> Bool {
+        (family == nil || c.hardware.family == nil || c.hardware.family == family)
+            && (c.hardware.ramGB.map(memory.holds) ?? true) && (!onlyWithFPS || c.fps != nil)
     }
 }
 
@@ -479,7 +629,7 @@ struct CommunityClient {
         return id
     }
 
-    private func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
+    func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: Data? = nil) -> URLRequest {
         var components = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         var r = URLRequest(url: components.url!, timeoutInterval: 12)
@@ -496,7 +646,7 @@ struct CommunityClient {
 
     private struct Failure: Decodable { let error: String }
 
-    private func send<T: Decodable>(_ r: URLRequest, as type: T.Type) async throws -> T {
+    func send<T: Decodable>(_ r: URLRequest, as type: T.Type) async throws -> T {
         let (data, response) = try await session.data(for: r)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
@@ -506,15 +656,20 @@ struct CommunityClient {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    func list(sort: CommunitySort, onlyThisMac: Bool, mine: Bool = false) async throws -> [CommunityConfig] {
+    /// Every shared config, the newest first, 100 a request. At most 500: past that, the oldest are left out.
+    func list() async throws -> [CommunityConfig] {
         struct Page: Decodable { let configs: [CommunityConfig] }
-        let hw = MacHardware.hardware
-        var q = [URLQueryItem(name: "sort", value: sort.rawValue), URLQueryItem(name: "limit", value: "100"),
-                 URLQueryItem(name: "chip", value: hw.chip ?? ""), URLQueryItem(name: "ram", value: String(MacHardware.ramGB))]
-        if let family = hw.family { q.append(URLQueryItem(name: "family", value: String(family))) }
-        if onlyThisMac { q += [URLQueryItem(name: "onlyFamily", value: "1"), URLQueryItem(name: "onlyRam", value: "1")] }
-        if mine { q.append(URLQueryItem(name: "mine", value: "1")) }
-        return try await send(request("v1/configs", query: q), as: Page.self).configs
+        var all: [CommunityConfig] = []
+        var seen: Set<String> = []
+        for page in 0..<5 {
+            let q = [URLQueryItem(name: "sort", value: "new"), URLQueryItem(name: "limit", value: "100"),
+                     URLQueryItem(name: "offset", value: String(page * 100))]
+            let part = try await send(request("v1/configs", query: q), as: Page.self).configs
+            // One shared between two requests moves the rest down by one, so a config can come twice.
+            all += part.filter { seen.insert($0.id).inserted }
+            if part.count < 100 { break }
+        }
+        return all
     }
 
     struct Upload: Encodable {
@@ -522,8 +677,22 @@ struct CommunityClient {
         var author: String
         var note: String
         var fps: Double?
+        var appVersion: String?
         var hardware: CommunityConfig.Hardware
         var switches: [String: String]
+        var result: Measured?
+    }
+
+    /// A benchmark result that goes with the settings it was measured at.
+    struct Measured: Encodable, Equatable {
+        var scene: String
+        var sceneVersion: Int
+        var fps: Double
+        var low: Double?
+        var p99: Double?
+        var gpuMs: Double?
+        var hitches: Int?
+        var seconds: Double?
     }
 
     struct Uploaded: Decodable {
