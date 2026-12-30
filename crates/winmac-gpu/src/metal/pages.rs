@@ -674,6 +674,8 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
+    #[cfg(windows)]
+    super::memory::rewrap_unwired_range(start, len);
     let mut o = owners();
     if o.named.insert((start, len)) {
         o.cover(start, len, 1);
@@ -703,8 +705,10 @@ pub(crate) fn name_holding(address: u64, len: u64) {
         name_buffer(start, len);
         return;
     }
-    let mut o = owners();
     let start = address & !(WINDOW - 1);
+    #[cfg(windows)]
+    super::memory::rewrap_unwired_range(start, WINDOW);
+    let mut o = owners();
     if o.windows.insert(start) {
         o.cover(start, WINDOW, 1);
     }

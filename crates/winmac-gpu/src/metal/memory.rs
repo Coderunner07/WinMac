@@ -264,8 +264,27 @@ fn wrapped_run_end_in(map: &BTreeMap<usize, Wrap>, at: usize) -> Option<usize> {
 }
 
 pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    wrapped_run_end_in(&map, at)
+    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut res = wrapped_run_end_in(&map, at);
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+        let probe = res.unwrap_or(at);
+        if find_unwired_covering(probe).is_some() {
+            drop(map);
+            let mut cur = probe;
+            while try_rewrap_unwired(cur as u64) {
+                let r = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                res = wrapped_run_end_in(&r, at);
+                let next = res?;
+                if next <= cur || find_unwired_covering(next).is_none() {
+                    return res;
+                }
+                cur = next;
+            }
+            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            res = wrapped_run_end_in(&map, at);
+        }
+    }
+    res
 }
 
 /// Wraps by their start.
@@ -1354,23 +1373,32 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     }
     let mut is_single = true;
     let found = match place {
-        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
-            Some((span, owned)) => {
-                // Owned multi-wrap spans may only enter `WRAP_CACHE` and
-                // `Recording::wrap_cache` when `canonical_spans_on()` is active,
-                // because only then do sub-range lookups, GPU page tables, and
-                // `OWNED_SPAN_EPOCH` / `MOVE_EPOCH` invalidation all route
-                // through the canonical owned span.
-                is_single = owned && canonical_spans_on();
-                Some(span)
+        Some(p) if (p.left as u64) < len => {
+            let mut spanned = span(&map, va as usize, len as usize);
+            if spanned.is_none() && UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+                drop(map);
+                rewrap_unwired_range(va, len);
+                map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                spanned = span(&map, va as usize, len as usize);
             }
-            None => {
-                is_single = false;
-                CROSSINGS.fetch_add(1, Ordering::Relaxed);
-                note_miss();
-                place
+            match spanned {
+                Some((span, owned)) => {
+                    // Owned multi-wrap spans may only enter `WRAP_CACHE` and
+                    // `Recording::wrap_cache` when `canonical_spans_on()` is active,
+                    // because only then do sub-range lookups, GPU page tables, and
+                    // `OWNED_SPAN_EPOCH` / `MOVE_EPOCH` invalidation all route
+                    // through the canonical owned span.
+                    is_single = owned && canonical_spans_on();
+                    Some(span)
+                }
+                None => {
+                    is_single = false;
+                    CROSSINGS.fetch_add(1, Ordering::Relaxed);
+                    note_miss();
+                    place
+                }
             }
-        },
+        }
         Some(p) => {
             let need = len.max(1);
             if let Some(end) = (va as usize).checked_add(need as usize)
@@ -1779,9 +1807,11 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
 }
 
 /// mac (`crate::pager`): whether the wrap that starts at `at` is one, and
-/// its buffer still not resident (nothing has handed it to GPU work).
+/// its buffer still not resident (nothing has handed it to GPU work), or has
+/// been unwired while still unused (`WINMAC_METAL_EVICT_LAZY_WRAPS`).
 pub(crate) fn step_waits(at: usize) -> bool {
     WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.load(Ordering::Acquire))
+        || find_unwired_covering(at).is_some()
 }
 
 /// [`wrap`]'s one range; `lazy`: its buffer is not resident until used.
@@ -2510,6 +2540,33 @@ fn evict_idle_wraps_on() -> bool {
     })
 }
 
+/// `WINMAC_METAL_EVICT_LAZY_WRAPS=1`: opt-in eviction of cold, untouched,
+/// unexposed owned `lazy` `WRAPS` entries (e.g. 32 MiB `newBufferWithBytesNoCopy`
+/// steps kept outside the residency set that macOS still counts toward
+/// `device.currentAllocatedSize`), proactively once device memory reaches 70%
+/// of the working-set budget or under governor pressure, recorded in
+/// `UNWIRED_WRAPS` so later accesses re-wrap transparently.
+fn evict_lazy_wraps_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_EVICT_LAZY_WRAPS");
+        if on {
+            tracing::info!(
+                "WINMAC_METAL_EVICT_LAZY_WRAPS=1: proactively unwiring cold unexposed untouched lazy wraps above 70% working set"
+            );
+        }
+        on
+    })
+}
+
+/// Cumulative counters for unwired cold/lazy wraps and on-demand re-wraps.
+static UNWIRED_TOTAL_WRAPS: AtomicU64 = AtomicU64::new(0);
+static UNWIRED_TOTAL_LAZY: AtomicU64 = AtomicU64::new(0);
+static UNWIRED_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static UNWIRED_LAST_LOG_MIB: AtomicU64 = AtomicU64::new(0);
+static REWRAPPED_TOTAL_WRAPS: AtomicU64 = AtomicU64::new(0);
+static REWRAPPED_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Leaf lock strictly below `WRAPS`: `(start -> len)` ranges of cold owned
 /// wraps unwired under pressure so `try_rewrap_unwired` can restore them on
 /// demand if accessed later.
@@ -2539,6 +2596,21 @@ fn find_unwired_covering_in(unwired: &BTreeMap<usize, usize>, va: usize) -> Opti
         .and_then(|(&s, &l)| (s.saturating_add(l) > va).then_some((s, l)))
 }
 
+fn find_unwired_overlapping_in(unwired: &BTreeMap<usize, usize>, start: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 || unwired.is_empty() {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len);
+    let mut hits: Vec<(usize, usize)> = unwired
+        .range(..end)
+        .rev()
+        .take_while(|&(&s, &l)| s.saturating_add(l) > start)
+        .map(|(&s, &l)| (s, l))
+        .collect();
+    hits.reverse();
+    hits
+}
+
 fn prune_unwired_overlap(start: usize, len: usize) {
     if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
         return;
@@ -2556,68 +2628,145 @@ fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
     find_unwired_covering_in(&unwired, va)
 }
 
+/// Restores any unwired wraps overlapping `[start, start + len)` before a
+/// page-table cover (`pages::name_buffer` / `pages::name_holding`) exposes the
+/// range to GPU shader pointer accesses. Lock-safe under `BUILDING.read()`.
+pub(crate) fn rewrap_unwired_range(start: u64, len: u64) {
+    if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let hits = {
+        let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        find_unwired_overlapping_in(&unwired, start as usize, len as usize)
+    };
+    for (s, _) in hits {
+        let _ = try_rewrap_unwired(s as u64);
+    }
+}
+
+fn overlaps_any_span_in(spans: &BTreeMap<(usize, usize), Wrap>, span_max: usize, start: usize, len: usize) -> bool {
+    if span_max == 0 || len == 0 || spans.is_empty() {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let lowest = start.saturating_sub(span_max);
+    spans.range((lowest, 0)..(end, 0)).any(|(&(s, l), _)| s.saturating_add(l) > start)
+}
+
+fn pinned_handles_in_batch(handles: &[Handle]) -> std::collections::HashSet<Handle> {
+    let mut out = std::collections::HashSet::new();
+    if handles.is_empty() {
+        return out;
+    }
+    let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = state.as_ref() {
+        for &h in handles {
+            if s.counts.contains_key(&h) {
+                out.insert(h);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 struct ColdWrapCandidate {
     start: usize,
     len: usize,
+    handle: Handle,
     wrap_id: u64,
     page_id: Option<u32>,
     owned: bool,
     lazy: bool,
     touched: bool,
     last_used: u64,
+    in_span: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_cold_unexposed_wraps(
     entries: &[ColdWrapCandidate],
     frame: u64,
     min_age: u64,
     exposed_or_covered: &std::collections::HashSet<u32>,
     pinned_wids: &std::collections::HashSet<u64>,
+    pinned_handles: &std::collections::HashSet<Handle>,
     max_evict: usize,
+    allow_idle: bool,
+    allow_lazy: bool,
 ) -> Vec<(usize, usize, u64)> {
-    let mut eligible: Vec<(u64, usize, usize, u64)> = entries
+    // Reclaim large untouched lazy steps (e.g. 32 MiB) ahead of smaller
+    // untouched resident wraps so device allocation drops in the fewest passes.
+    let mut eligible: Vec<(bool, u64, usize, usize, u64)> = entries
         .iter()
         .filter(|c| {
             c.owned
-                && !c.lazy
                 && !c.touched
+                && !c.in_span
+                && ((c.lazy && allow_lazy) || (!c.lazy && allow_idle))
                 && frame.saturating_sub(c.last_used) >= min_age
                 && !c.page_id.is_some_and(|id| exposed_or_covered.contains(&id))
                 && !pinned_wids.contains(&c.wrap_id)
+                && !pinned_handles.contains(&c.handle)
         })
-        .map(|c| (c.last_used, c.start, c.len, c.wrap_id))
+        .map(|c| (c.lazy, c.last_used, c.start, c.len, c.wrap_id))
         .collect();
-    eligible.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.cmp(&a.2)));
-    eligible.into_iter().take(max_evict).map(|(_, s, l, wid)| (s, l, wid)).collect()
+    eligible.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            if a.0 {
+                b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1))
+            } else {
+                a.1.cmp(&b.1).then_with(|| b.3.cmp(&a.3))
+            }
+        })
+    });
+    eligible.into_iter().take(max_evict).map(|(_, _, s, l, wid)| (s, l, wid)).collect()
 }
 
 fn evict_cold_unexposed_wraps(frame: u64) {
-    if !evict_idle_wraps_on() || super::governor::over() == 0 {
+    let allow_idle_cfg = evict_idle_wraps_on();
+    let allow_lazy_cfg = evict_lazy_wraps_on();
+    if !allow_idle_cfg && !allow_lazy_cfg {
+        return;
+    }
+    let over_target = super::governor::over() > 0;
+    let above_70 = super::governor::figures()
+        .is_some_and(|f| f.budget > 0 && f.used.saturating_mul(10) >= f.budget.saturating_mul(7));
+    let allow_idle = allow_idle_cfg && over_target;
+    let allow_lazy = allow_lazy_cfg && (over_target || above_70);
+    if !allow_idle && !allow_lazy {
         return;
     }
     const MIN_AGE: u64 = 300;
     const MAX_EVICT_WRAPS: usize = 32;
     let cands: Vec<ColdWrapCandidate> = {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let span_max = SPAN_MAX.load(Ordering::Acquire) as usize;
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (&start, w) in map.iter() {
-            if !w.owned || w.lazy.load(Ordering::Acquire) || w.touched.load(Ordering::Acquire) {
+            if !w.owned || w.touched.load(Ordering::Acquire) {
+                continue;
+            }
+            let is_lazy = w.lazy.load(Ordering::Acquire);
+            if (is_lazy && !allow_lazy) || (!is_lazy && !allow_idle) {
                 continue;
             }
             let last_used = w.last_used.load(Ordering::Relaxed);
-            if frame.saturating_sub(last_used) < MIN_AGE {
+            if frame.saturating_sub(last_used) < MIN_AGE || overlaps_any_span_in(&spans, span_max, start, w.len) {
                 continue;
             }
             out.push(ColdWrapCandidate {
                 start,
                 len: w.len,
+                handle: w.handle,
                 wrap_id: w.wrap_id,
                 page_id: w.id,
                 owned: true,
-                lazy: false,
+                lazy: is_lazy,
                 touched: false,
                 last_used,
+                in_span: false,
             });
         }
         out
@@ -2627,29 +2776,48 @@ fn evict_cold_unexposed_wraps(frame: u64) {
     }
     let page_ids: Vec<u32> = cands.iter().filter_map(|c| c.page_id).collect();
     let wids: Vec<u64> = cands.iter().map(|c| c.wrap_id).collect();
+    let handles: Vec<Handle> = cands.iter().map(|c| c.handle).collect();
     let exposed = super::pages::exposed_or_covered_ids(&page_ids);
     let pinned = crate::descriptor::metal::live_uses_in_batch(&wids);
-    let chosen = select_cold_unexposed_wraps(&cands, frame, MIN_AGE, &exposed, &pinned, MAX_EVICT_WRAPS);
+    let pinned_handles = pinned_handles_in_batch(&handles);
+    let chosen = select_cold_unexposed_wraps(
+        &cands,
+        frame,
+        MIN_AGE,
+        &exposed,
+        &pinned,
+        &pinned_handles,
+        MAX_EVICT_WRAPS,
+        allow_idle,
+        allow_lazy,
+    );
     if chosen.is_empty() {
         return;
     }
     let mut retired_handles: Vec<Handle> = Vec::new();
     let mut live_ids: Vec<u32> = Vec::new();
     let mut deferred_unmaps: Vec<(u32, u64, u64)> = Vec::new();
+    let mut pass_bytes = 0u64;
+    let mut pass_lazy = 0u64;
     {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let span_max = SPAN_MAX.load(Ordering::Acquire) as usize;
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         let mut still_ok = Vec::with_capacity(chosen.len());
         let mut recheck_pids = Vec::with_capacity(chosen.len());
         let mut recheck_wids = Vec::with_capacity(chosen.len());
+        let mut recheck_handles = Vec::with_capacity(chosen.len());
         for (start, len, wid) in chosen {
             let Some(w) = map.get(&start) else { continue };
+            let is_lazy = w.lazy.load(Ordering::Acquire);
             if w.wrap_id != wid
                 || w.len != len
                 || !w.owned
-                || w.lazy.load(Ordering::Acquire)
                 || w.touched.load(Ordering::Acquire)
+                || ((is_lazy && !allow_lazy) || (!is_lazy && !allow_idle))
                 || frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < MIN_AGE
+                || overlaps_any_span_in(&spans, span_max, start, len)
             {
                 continue;
             }
@@ -2657,21 +2825,27 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 recheck_pids.push(pid);
             }
             recheck_wids.push(wid);
+            recheck_handles.push(w.handle);
             still_ok.push((start, len, wid));
         }
+        drop(spans);
         if still_ok.is_empty() {
             return;
         }
         let exposed2 = super::pages::exposed_or_covered_ids(&recheck_pids);
         let pinned2 = crate::descriptor::metal::live_uses_in_batch(&recheck_wids);
+        let pinned_handles2 = pinned_handles_in_batch(&recheck_handles);
         let mut unwired_ranges = Vec::new();
-        let mut total_bytes = 0u64;
         for (start, len, wid) in still_ok {
             let Some(w) = map.get(&start) else { continue };
-            if w.id.is_some_and(|id| exposed2.contains(&id)) || pinned2.contains(&wid) {
+            if w.id.is_some_and(|id| exposed2.contains(&id))
+                || pinned2.contains(&wid)
+                || pinned_handles2.contains(&w.handle)
+            {
                 continue;
             }
             if let Some(w) = map.remove(&start) {
+                let was_lazy = w.lazy.load(Ordering::Acquire);
                 if let Some(id) = w.id {
                     let (live, _exposed, deferred) = super::pages::unmap_deferred(
                         id,
@@ -2686,7 +2860,12 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                         live_ids.push(id);
                     }
                 }
-                total_bytes = total_bytes.saturating_add(len as u64);
+                if was_lazy {
+                    let _ = LAZY[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+                    let _ = LAZY[3].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len as u64)));
+                    pass_lazy += 1;
+                }
+                pass_bytes = pass_bytes.saturating_add(len as u64);
                 unwired_ranges.push((start, len));
                 retired_handles.push(w.handle);
             }
@@ -2694,7 +2873,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         if retired_handles.is_empty() {
             return;
         }
-        WRAPPED.fetch_sub(total_bytes, Ordering::Relaxed);
+        WRAPPED.fetch_sub(pass_bytes, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
         let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -2703,6 +2882,27 @@ fn evict_cold_unexposed_wraps(frame: u64) {
             unwired.insert(s, l);
         }
         UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
+    }
+    let total_wraps = UNWIRED_TOTAL_WRAPS.fetch_add(retired_handles.len() as u64, Ordering::Relaxed) + retired_handles.len() as u64;
+    let total_lazy = UNWIRED_TOTAL_LAZY.fetch_add(pass_lazy, Ordering::Relaxed) + pass_lazy;
+    let total_bytes = UNWIRED_TOTAL_BYTES.fetch_add(pass_bytes, Ordering::Relaxed) + pass_bytes;
+    let total_mib = total_bytes >> 20;
+    let last_mib = UNWIRED_LAST_LOG_MIB.load(Ordering::Relaxed);
+    if (last_mib == 0 || total_mib >= last_mib.saturating_add(256))
+        && UNWIRED_LAST_LOG_MIB.compare_exchange(last_mib, total_mib.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!(
+            frame,
+            pass_wraps = retired_handles.len(),
+            pass_lazy,
+            pass_mib = pass_bytes >> 20,
+            total_wraps,
+            total_lazy,
+            total_mib,
+            rewrapped = REWRAPPED_TOTAL_WRAPS.load(Ordering::Relaxed),
+            rewrapped_mib = REWRAPPED_TOTAL_BYTES.load(Ordering::Relaxed) >> 20,
+            "metal: unwired cold unexposed wraps"
+        );
     }
     if !live_ids.is_empty() || !deferred_unmaps.is_empty() {
         let token = super::queue::pending_token();
@@ -2721,6 +2921,65 @@ fn evict_cold_unexposed_wraps(frame: u64) {
     for handle in retired_handles {
         bury(handle);
     }
+}
+
+/// Re-wraps an unwired non-overlapping range without acquiring `BUILDING.write()`,
+/// so callers holding `BUILDING.read()` (e.g. descriptor heap mirroring) cannot deadlock.
+fn wrap_unwired_no_building_lock(m: &super::Metal, at: usize, len: usize) -> bool {
+    let wrapped = {
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        if map.get(&at).is_some_and(|w| w.len == len) {
+            prune_unwired_overlap(at, len);
+            return true;
+        }
+        if has_overlap(&map, at, len) {
+            prune_unwired_overlap(at, len);
+            return false;
+        }
+        match wrap_writable(m, at, len, false) {
+            Some(w) => {
+                let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+                    || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+                let id = super::pages::added(at as u64, len as u64, w.gpu, None);
+                map.insert(
+                    at,
+                    Wrap {
+                        len,
+                        handle: w.handle,
+                        base_offset: 0,
+                        gpu: w.gpu,
+                        id,
+                        wrap_id: next_wrap_id(),
+                        owned: true,
+                        touched: AtomicBool::new(false),
+                        lazy: AtomicBool::new(false),
+                        last_used: AtomicU64::new(crate::frame::current()),
+                    },
+                );
+                prune_unwired_overlap(at, len);
+                WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+                WRAP_EPOCH.fetch_add(1, Ordering::Release);
+                if adj_touched {
+                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                WRAPS_MADE[0][0].fetch_add(1, Ordering::Relaxed);
+                WRAPS_MADE[0][1].fetch_add(len as u64, Ordering::Relaxed);
+                true
+            }
+            None => {
+                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(at = format_args!("{at:#x}"), len, "metal: unwired title memory could not be re-wrapped");
+                }
+                false
+            }
+        }
+    };
+    if wrapped {
+        REWRAPPED_TOTAL_WRAPS.fetch_add(1, Ordering::Relaxed);
+        REWRAPPED_TOTAL_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    }
+    wrapped
 }
 
 fn try_rewrap_unwired(va: u64) -> bool {
@@ -2760,8 +3019,7 @@ fn try_rewrap_unwired(va: u64) -> bool {
         prune_unwired_overlap(orig_s, orig_l);
         return false;
     }
-    wrap_range(m, orig_s, orig_l, 0, false);
-    true
+    wrap_unwired_no_building_lock(m, orig_s, orig_l)
 }
 
 fn finish_removed(removed: Removed) {
@@ -2928,7 +3186,16 @@ fn finish_deferred(removed: Removed) -> Option<u64> {
 /// wrapped as steps that began there (which is forgotten), else the wrap
 /// starting there.
 fn whole(map: &BTreeMap<usize, Wrap>, at: usize) -> usize {
-    SPLIT.lock().unwrap_or_else(|e| e.into_inner()).remove(&at).unwrap_or_else(|| map.get(&at).map_or(1, |w| w.len))
+    SPLIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&at)
+        .unwrap_or_else(|| {
+            map.get(&at)
+                .map(|w| w.len)
+                .or_else(|| find_unwired_covering(at).and_then(|(s, l)| (s == at).then_some(l)))
+                .unwrap_or(1)
+        })
 }
 
 fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
@@ -3822,31 +4089,68 @@ mod tests {
 
     #[test]
     fn select_cold_unexposed_wraps_filters_and_orders_oldest_then_largest() {
-        let c = |start, len, wrap_id, page_id, owned, lazy, touched, last_used| ColdWrapCandidate {
+        let c = |start, len, handle, wrap_id, page_id, owned, lazy, touched, last_used, in_span| ColdWrapCandidate {
             start,
             len,
+            handle,
             wrap_id,
             page_id,
             owned,
             lazy,
             touched,
             last_used,
+            in_span,
         };
         let entries = vec![
-            c(0x1000, 0x1000, 1, Some(1), false, false, false, 10), // non-owned
-            c(0x2000, 0x1000, 2, Some(2), true, true, false, 10),   // lazy
-            c(0x3000, 0x1000, 3, Some(3), true, false, true, 10),   // touched
-            c(0x4000, 0x1000, 4, Some(4), true, false, false, 500), // too young
-            c(0x5000, 0x1000, 5, Some(5), true, false, false, 10),  // exposed
-            c(0x6000, 0x1000, 6, Some(6), true, false, false, 10),  // pinned
-            c(0x7000, 0x2000, 7, Some(7), true, false, false, 50),  // eligible: newer
-            c(0x8000, 0x1000, 8, Some(8), true, false, false, 20),  // eligible: oldest, smaller
-            c(0x9000, 0x4000, 9, Some(9), true, false, false, 20),  // eligible: oldest, largest
+            c(0x1000, 0x1000, 101, 1, Some(1), false, false, false, 10, false), // non-owned
+            c(0x2000, 0x1000, 102, 2, Some(2), true, true, false, 10, false),   // lazy untouched
+            c(0x2800, 0x2000, 103, 10, Some(10), true, true, false, 10, true),  // lazy, in span
+            c(0x2c00, 0x2000, 106, 11, Some(11), true, true, false, 10, false), // lazy, pinned handle
+            c(0x3000, 0x1000, 104, 3, Some(3), true, false, true, 10, false),   // touched
+            c(0x4000, 0x1000, 105, 4, Some(4), true, false, false, 500, false), // too young
+            c(0x5000, 0x1000, 107, 5, Some(5), true, false, false, 10, false),  // exposed
+            c(0x6000, 0x1000, 108, 6, Some(6), true, false, false, 10, false),  // pinned wrap_id
+            c(0x7000, 0x2000, 109, 7, Some(7), true, false, false, 50, false),  // eligible idle: newer
+            c(0x8000, 0x1000, 110, 8, Some(8), true, false, false, 20, false),  // eligible idle: oldest, smaller
+            c(0x9000, 0x4000, 111, 9, Some(9), true, false, false, 20, false),  // eligible idle: oldest, largest
         ];
         let exposed = std::collections::HashSet::from([5u32]);
-        let pinned = std::collections::HashSet::from([6u64]);
-        let picked = select_cold_unexposed_wraps(&entries, 600, 300, &exposed, &pinned, 2);
+        let pinned_wids = std::collections::HashSet::from([6u64]);
+        let pinned_handles = std::collections::HashSet::from([106u64]);
+        let picked = select_cold_unexposed_wraps(
+            &entries, 600, 300, &exposed, &pinned_wids, &pinned_handles, 2, true, false,
+        );
         assert_eq!(picked, vec![(0x9000, 0x4000, 9), (0x8000, 0x1000, 8)]);
+
+        // With `allow_lazy = true`, untouched unexposed lazy wraps are prioritized before resident idle wraps,
+        // while spans (#10) and pinned handles (#11) are excluded.
+        let picked_lazy = select_cold_unexposed_wraps(
+            &entries, 600, 300, &exposed, &pinned_wids, &pinned_handles, 2, true, true,
+        );
+        assert_eq!(picked_lazy, vec![(0x2000, 0x1000, 2), (0x9000, 0x4000, 9)]);
+
+        // Proactive lazy-only mode picks only untouched unexposed lazy wraps.
+        let picked_lazy_only = select_cold_unexposed_wraps(
+            &entries, 600, 300, &exposed, &pinned_wids, &pinned_handles, 4, false, true,
+        );
+        assert_eq!(picked_lazy_only, vec![(0x2000, 0x1000, 2)]);
+    }
+
+    #[test]
+    fn find_unwired_overlapping_returns_intersecting_ranges() {
+        let mut unwired = BTreeMap::new();
+        unwired.insert(0x10_0000, 0x4_0000);
+        unwired.insert(0x14_0000, 0x4_0000);
+        unwired.insert(0x20_0000, 0x2_0000);
+        assert_eq!(
+            find_unwired_overlapping_in(&unwired, 0x13_0000, 0x2_0000),
+            vec![(0x10_0000, 0x4_0000), (0x14_0000, 0x4_0000)]
+        );
+        assert_eq!(find_unwired_overlapping_in(&unwired, 0x18_0000, 0x8_0000), Vec::new());
+        assert_eq!(
+            find_unwired_overlapping_in(&unwired, 0x1f_0000, 0x4_0000),
+            vec![(0x20_0000, 0x2_0000)]
+        );
     }
 
     #[test]
