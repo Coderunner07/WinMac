@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// WINMAC_REDSTONE_FG=1 (off unless set; needs WINMAC_REDSTONE_ROOT and the Metal 4 presenter): the picture in between comes from AMD
+// Redstone (redstone.h) and not from MetalFX. Included by mtl4-fx.h ahead of present_mtl4_body_impl.
+//
+// Two halves. K_TEMPORAL_UPSCALE takes the title's depth and motion into a place of ours (rs_take_place, mtl4-cmd-submit.h). The present
+// keeps the title's picture beside them (rs_keep), encodes the network's order (rs_order) and gives it to the line of redstone-line.h,
+// which hands everything over in its turn. Whatever is missing or goes wrong, the title's own picture is shown, and MetalFX makes the
+// pictures in between from the next one on (redstone-choice.h).
+//
+// What becomes of the other parts of frame generation while Redstone makes a picture:
+//   projection, the settle step, repair of edges and the colour guard   off: they are ways to make a picture, or mend what MetalFX makes
+//                                              of moving edges. The network does both itself, from the same depth and motion
+//   the HUD in the title's picture (fg-ui-split.h, fg-scene.h)          the network only sees the scene. rs_lay puts the HUD on top of the
+//                                              made picture as it is, so that it is neither smeared nor moved; in HDR10 by the HUD's own cover
+//   the HUD in a plane of its own (a->overlay)                          never in what the network sees, and drawn over both pictures
+//   the HUD's own motion (fg-overlay.h)                                 off: it lives in the settle step's order. Both pictures show the same HUD
+//   spacing, on-step                           on, for they go by what the window showed. Not over the Neural Engine, where a picture has
+//                                              times of its own (fg-redstone-neural.h)
+//   three pictures for one (fg-triple.h)       off: two at a third and two thirds come out of the settle step alone
+//   WINMAC_METALFX_FG_HITCH_SKIP               off: behind a long gap the network begins a new history by itself
+#pragma once
+#include "redstone-line.h"
+
+struct rs_texture { __strong id<MTLTexture> t; u64 is[4]; };
+struct rs_place {
+    struct rs_texture depth, motion;        // in the network's own units, written with the title's upscale
+    struct rs_texture color;                // what the network goes by: the title's picture, without its HUD where that is told apart
+    struct rs_texture whole;                // then the title's picture with it
+    struct rs_texture cover;                // and in HDR10 how much of a pixel the HUD covers (fg-scene.h)
+    struct rs_texture overlay;              // the title's HUD where that has a plane of its own. It draws the next one there while this one may still wait for its turn
+};
+// All under submit_lock.
+static struct rs_place rs_places[RL_PLACES];
+static struct rs_texture rs_out[RL_OUTS], rs_laid[RL_OUTS];
+static int rs_taken = -1;                   // the place with this picture's depth and motion, from the upscale to the present
+static int rs_before = -1;                  // the place of the picture before
+static BOOL rs_before_apart;                // that one has no HUD
+static int rs_anew = 1;                     // the network's history starts afresh
+static unsigned rs_chain;                   // counts those starts (redstone-line.h)
+static id<MTLCommandQueue> rs_queue;
+static id<MTLSharedEvent> rs_event;         // reaches a made picture's number when that is done
+static u64 rs_number;
+static _Atomic int rs_queue_lost;           // the GPU lost an order of it: macOS may run nothing more of that queue
+static _Atomic int rs_seen;                 // made pictures that went to the window since the last present, for the counter
+
+struct rs_turn {
+    BOOL ours;                              // Redstone's depth and motion are there for this picture
+    int place, out;
+    BOOL apart, covered;                    // the network sees no HUD; and its cover is known
+    WinMacRedHold *hold;                    // whoever draws from these textures keeps it
+    WinMacRedJob *job;                      // nil: no order goes to the network, and the title's own is shown alone
+    id<MTLTexture> made, real, overlay;     // to be shown
+    u64 number;
+};
+
+static id<MTLTexture> rs_ensure(struct rs_texture *x, NSUInteger w, NSUInteger h, MTLPixelFormat format, MTLTextureUsage usage, NSMutableArray *keep)
+{
+    return mfx_ensure_private_tex(&x->t, &x->is[0], &x->is[1], &x->is[2], &x->is[3], w, h, format, usage, keep);
+}
+static void rs_say(const char *line) { if (line[0]) fprintf(stderr, "winmac_metal: %s\n", line); }
+
+// The title's HUD on top of the made picture, for one whose network only saw the scene. With its cover: what of the scene shines through a
+// pixel is taken from the made picture. Without: a little of the HUD (film grain, the soft edge of a letter) is added, much of it (the
+// map, an icon) is shown as it is.
+// Its program is made in the background when it is first asked for. nil: not yet.
+static id<MTLComputePipelineState> rs_lay_program(void)
+{
+    static id<MTLComputePipelineState> pso;
+    static _Atomic int there;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"kernel void rs_lay(texture2d<float, access::read> made [[texture(0)]], texture2d<float, access::read> scene [[texture(1)]],\n"
+            @"    texture2d<float, access::read> whole [[texture(2)]], texture2d<float, access::read> cover [[texture(3)]],\n"
+            @"    texture2d<float, access::write> to [[texture(4)]], constant uint &covered [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+            @"    float3 m = made.read(p).rgb, b = scene.read(p).rgb, w = whole.read(p).rgb, over = w - b;\n"
+            @"    float3 c;\n"
+            @"    if (covered) c = saturate(w + (m - b) * (1.0f - cover.read(p).r));\n"
+            @"    else {\n"
+            @"        float much = max(abs(over.r), max(abs(over.g), abs(over.b)));\n"
+            @"        c = mix(saturate(m + over), w, smoothstep(0.05f, 0.15f, much));\n"
+            @"    }\n"
+            @"    to.write(float4(c, 1), p);\n"
+            @"}\n" options:nil error:&e];
+        id<MTLFunction> f = [lib newFunctionWithName:@"rs_lay"];
+        pso = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (pso) atomic_store(&there, 1);
+        else {
+            fprintf(stderr, "winmac_metal: MetalFX makes the pictures in between: AMD Redstone's program for the HUD was not made: %s\n", e.localizedDescription.UTF8String ?: "?");
+            rs_choose(&rs_choice, 0);
+        }
+    }); });
+    return atomic_load(&there) ? pso : nil;
+}
+
+// At the upscale: where this picture's depth and motion go. NO: MetalFX's turn, or there is no place. Then this picture has none made ahead of it.
+static BOOL rs_take_place(NSUInteger w, NSUInteger h, NSMutableArray *keep, id<MTLTexture> __strong *depth, id<MTLTexture> __strong *motion)
+{
+    if (fg_ui_split_enabled) rs_lay_program();
+    if (rs_taken < 0) rs_taken = rl_place_free(rs_before, -1);
+    if (rs_taken < 0) return NO;
+    struct rs_place *p = &rs_places[rs_taken];
+    const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    *depth = rs_ensure(&p->depth, w, h, MTLPixelFormatR32Float, usage, keep);
+    *motion = rs_ensure(&p->motion, w, h, MTLPixelFormatRG16Float, usage, keep);
+    return *depth && *motion;
+}
+
+// A picture without Redstone: the next one of it goes on from nothing.
+static void rs_forget(void)
+{
+    rs_taken = rs_before = -1;
+    rs_anew = 1;
+}
+
+// With every picture that has depth and motion, whoever's: who makes the next one. 1: Redstone is ready for this size.
+static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h)
+{
+    char why[400] = "", line[600];
+    if (!src || !in_w || !in_h) return 0;
+    const struct rs_size of = { src.pixelFormat, src.width, src.height, in_w, in_h };
+    const int ready = redstone_ready(src.pixelFormat, of.w, of.h, in_w, in_h, why, sizeof why);
+    rs_next(&rs_choice, rl_now(), of, ready, why, line, sizeof line);
+    rs_say(line);
+    return ready > 0;
+}
+
+static void rs_swap(struct rs_texture *x, id<MTLTexture> __strong *t, u64 *w, u64 *h, u64 *format, u64 *usage)
+{
+    u64 *const is[4] = { w, h, format, usage };
+    id<MTLTexture> const mine = x->t;
+    x->t = *t;
+    *t = mine;
+    for (int i = 0; i < 4; i++) { const u64 n = x->is[i]; x->is[i] = *is[i]; *is[i] = n; }
+}
+
+// The title's picture (and its HUD) goes into the place, on the title's queue. All that is shown of it comes from there: the title may
+// have to wait for nobody. `split`: fg_curr_color has the scene without the HUD, `layered`: and fg_scene_cover the HUD's cover.
+static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overlay, BOOL split, BOOL layered, u64 frame_id,
+                    id<MTL4CommandQueue> q4) API_AVAILABLE(macos(26.0))
+{
+    const int at = rs_taken;
+    rs_taken = -1;
+    if (at < 0) return NO;
+    struct rs_place *p = &rs_places[at];
+    NSMutableArray *keep = [NSMutableArray new];
+    const NSUInteger w = src.width, h = src.height;
+    if (split && (fg_curr_color.width != w || fg_curr_color.height != h || fg_curr_color.pixelFormat != src.pixelFormat)) split = NO;
+    if (split) {
+        // Written ahead of the HUD on the title's queue. The place gets it, and the next one goes where the last user of this place is through.
+        rs_swap(&p->color, &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage);
+        t->covered = layered && fg_scene_cover.width == w && fg_scene_cover.height == h;
+        if (t->covered) rs_swap(&p->cover, &fg_scene_cover, &fg_scene_cw, &fg_scene_ch, &fg_scene_cfmt, &fg_scene_cusage);
+    }
+    id<MTLTexture> to = rs_ensure(split ? &p->whole : &p->color, w, h, src.pixelFormat, MTLTextureUsageShaderRead, keep);
+    id<MTLTexture> over = overlay ? rs_ensure(&p->overlay, overlay.width, overlay.height, overlay.pixelFormat, MTLTextureUsageShaderRead, keep) : nil;
+    if (!to || (overlay && !over)) return NO;
+    const int slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+    if (!mtl4_wait_sem(mtl4_pres_sem[slot], "present_redstone")) return NO;
+    os_unfair_lock_lock(&residency_lock);
+    drain_pending_residency();
+    if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+    os_unfair_lock_unlock(&residency_lock);
+
+    id<MTL4CommandAllocator> alloc = (id<MTL4CommandAllocator>)mtl4_pres_alloc[slot];
+    id<MTL4CommandBuffer> cb = (id<MTL4CommandBuffer>)mtl4_pres_cb[slot];
+    [alloc reset];
+    [cb beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
+    if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
+    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        mtl4_need_queue_bar = 0;
+    }
+    [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+              toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (over) [ce copyFromTexture:overlay sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(over.width, over.height, 1)
+                        toTexture:over destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [ce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+    [ce endEncoding];
+    mtl4_rfence_armed = 0;
+    mtl4_last_was_render = 0;
+    [cb endCommandBuffer];
+
+    // It writes to the place, so it has it as well.
+    WinMacRedHold *writes = [WinMacRedHold now:at before:-1 out:-1];
+    [keep addObject:src];
+    if (overlay) [keep addObject:overlay];
+    dispatch_semaphore_t sem = mtl4_pres_sem[slot];
+    const uint32_t gen = m4q_epoch(M4Q_MAIN);
+    const u64 sent = now_ns();
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    al_sends(frame_id, 0);
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        (void)keep; (void)writes;
+        al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
+        mtl4_slow_note("frame generation (the picture kept)", sent, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
+        if (fb.error) {
+            if (error_word) atomic_fetch_add(error_word, 1);
+            mtl4_note_fault_gen("present_redstone", frame_id, gen, fb.error);
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    qg_hand_main(q4, cb, options);
+    mtl4_last_on_m3 = 0;
+    t->ours = YES;
+    t->place = at;
+    t->apart = split;
+    t->real = to;
+    t->overlay = over;
+    return YES;
+}
+
+static void rs_lay(id<MTLCommandBuffer> cb, id<MTLFence> fence_, const struct rs_place *p, id<MTLTexture> made, id<MTLTexture> to, BOOL covered)
+{
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e waitForFence:fence_];
+    [e setComputePipelineState:rs_lay_program()];
+    [e setTexture:made atIndex:0];
+    [e setTexture:p->color.t atIndex:1];
+    [e setTexture:p->whole.t atIndex:2];
+    [e setTexture:covered ? p->cover.t : p->color.t atIndex:3];
+    [e setTexture:to atIndex:4];
+    const uint32_t c = covered;
+    [e setBytes:&c length:sizeof c atIndex:0];
+    [e dispatchThreads:MTLSizeMake(to.width, to.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [e updateFence:fence_];
+    [e endEncoding];
+}
+
+// What the log is told: the first picture, then every 600 of them how they went. From the line, one at a time.
+static void rs_tell(int how, double took, NSUInteger w, NSUInteger h, unsigned long format, NSUInteger in_w, NSUInteger in_h, float near_plane, float far_plane, float fov)
+{
+    static struct { int n[RL_NEVER + 1], all; double took, most; } sum;
+    static BOOL first;
+    char line[400];
+    if (how != RL_BEGINS && how != RL_NEVER) {
+        rs_went(&rs_choice, rl_now(), how == RL_SHOWN ? RS_WELL : how == RL_LATE ? RS_TOO_LATE : RS_WAS_LOST, line, sizeof line);
+        rs_say(line);
+    }
+    if (how == RL_SHOWN && !first) {
+        first = YES;
+        fprintf(stderr, "winmac_metal: first Redstone picture made: %lux%lu format %lu from %lux%lu, near=%.3f far=%.1f fov=%.1f (%s), the camera fits %.0f %%\n",
+                (unsigned long)w, (unsigned long)h, format, (unsigned long)in_w, (unsigned long)in_h, near_plane, far_plane, fov,
+                redstone_way(), redstone_camera_share() * 100);
+    }
+    sum.n[how]++;
+    if (how == RL_SHOWN) { sum.took += took; sum.most = fmax(sum.most, took); }
+    if (++sum.all < 600) return;
+    fprintf(stderr, "winmac_metal: AMD Redstone, last %d pictures: %d made and shown, %d too late, %d lost, %d not begun, %d began a history; "
+            "from its turn to done %.2f ms, %.2f at most\n", sum.all, sum.n[RL_SHOWN], sum.n[RL_LATE], sum.n[RL_LOST], sum.n[RL_NEVER], sum.n[RL_BEGINS],
+            sum.n[RL_SHOWN] ? sum.took * 1e3 / sum.n[RL_SHOWN] : 0.0, sum.most * 1e3);
+    memset(&sum, 0, sizeof sum);
+}
+
+// The picture between this one and the one before, as the network is asked for it.
+static struct redstone_picture rs_picture(const struct rs_turn *t, int before, int fresh, id<MTLFence> own)
+{
+    const struct rs_place *p = &rs_places[t->place], *b = &rs_places[before];
+    id<MTLTexture> depth = p->depth.t;
+    // Every place keeps its depth until nobody reads it, so the one of the picture before is always there.
+    struct redstone_picture r = { .now = p->color.t, .before = b->color.t, .depth = depth, .motion = p->motion.t, .out = rs_out[t->out].t,
+                                  .depth_before = fresh ? nil : b->depth.t, .fence = own, .fov = fg_snap_fov, .reset = fresh };
+    r.take = redstone_take_args((uint32_t)depth.width, (uint32_t)depth.height, 1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
+    return r;
+}
+static BOOL rs_alike(const struct rs_place *p, const struct rs_place *b)
+{
+    return p->color.t.width == b->color.t.width && p->color.t.height == b->color.t.height && p->color.t.pixelFormat == b->color.t.pixelFormat
+        && p->depth.t.width == b->depth.t.width && p->depth.t.height == b->depth.t.height;
+}
+// An order of the network's that failed: what it costs and what is told. On a thread of Metal's.
+static void rs_order_over(id<MTLCommandBuffer> done, u64 frame_id)
+{
+    const BOOL well = done.status == MTLCommandBufferStatusCompleted;
+    const double from = done.GPUStartTime, to = done.GPUEndTime;
+    al_pair_over(1, frame_id, from, to, well);
+    if (well) { if (gpu_word && to > from && to - from < 60) atomic_fetch_add(gpu_word, (u64)((to - from) * 1e9)); return; }
+    if (error_word) atomic_fetch_add(error_word, 1);
+    note_present_error(done.error);
+    atomic_store(&rs_queue_lost, 1);
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 4)
+        fprintf(stderr, "winmac_metal: an order of AMD Redstone failed (code %ld): %s\n", (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+}
+
+// Encodes the network's order for this picture. `drawn`: mtl4_xev has that when the picture is kept; it was given to the title's queue
+// already. `shown`: there is a drawable for a made one. Afterwards t->job is what goes into the line, nil: nothing does; and t->made what
+// is to be shown ahead of the title's own, nil: nothing.
+static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id)
+{
+    const struct rs_place *p = &rs_places[t->place];
+    const int before = rs_before;
+    const BOOL was_apart = rs_before_apart;
+    rs_before = t->place;
+    rs_before_apart = t->apart;
+    if (!atomic_exchange(&fg_prev_ready, 1) || atomic_exchange(&rs_gap, 0)) rs_anew = 1;
+    const u64 now = now_ns();
+    const double since = fg_prev_time_ns && now > fg_prev_time_ns ? (double)(now - fg_prev_time_ns) * 1e-9 : 1.0;
+    fg_prev_time_ns = now;
+    if (since > 0.25) { rs_anew = 1; fg_ema_dt = 1.0 / 30.0; }
+    else fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * fmin(fmax(since, 0.008), 0.125);
+    if (fg_snap_reset || atomic_load(&rl_broken_told) >= rs_chain) rs_anew = 1;
+    if (atomic_exchange(&rs_queue_lost, 0)) rs_queue = nil;
+    if (!rs_queue) { rs_queue = [device newCommandQueueWithMaxCommandBufferCount:16]; rs_queue.label = @"winmac.redstone"; }
+    if (!rs_event) rs_event = [device newSharedEvent];
+    t->hold = [WinMacRedHold now:t->place before:-1 out:-1];
+    t->out = rl_out_free();
+    // One with its HUD and one without are no pair, and neither are two of different sizes.
+    if (before < 0 || !shown || was_apart != t->apart || !rs_alike(p, &rs_places[before]) || t->out < 0 || !rs_queue || !rs_event) { rs_anew = 1; return; }
+    const NSUInteger w = p->color.t.width, h = p->color.t.height;
+    const MTLPixelFormat format = p->color.t.pixelFormat;
+    NSMutableArray *keep = [NSMutableArray new];
+    const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), laid = t->apart ? rs_ensure(&rs_laid[t->out], w, h, format, usage, keep) : nil;
+    if (!out || (t->apart && (!laid || !rs_lay_program()))) { rs_anew = 1; return; }
+
+    id<MTLCommandBuffer> cb = [rs_queue commandBuffer];
+    cb.label = @"AMD Redstone";
+    [cb encodeWaitForEvent:mtl4_xev value:drawn];       // over when this goes to its queue (redstone-line.h)
+    id<MTLFence> own = [device newFence];               // of its own: an order that never goes would never tell a shared one
+    const int fresh = rs_anew;
+    const struct redstone_picture r = rs_picture(t, before, fresh, own);
+    char why[300] = "", line[400];
+    const int made = redstone_make(cb, &r, why, sizeof why);
+    if (made < 0) {
+        fg_idle(13, why);
+        rs_went(&rs_choice, rl_now(), RS_WAS_LOST, line, sizeof line);
+        rs_say(line);
+        rs_anew = 1;
+        return;
+    }
+    if (fresh) { const unsigned broken = atomic_load(&rl_broken_told); rs_chain = (rs_chain > broken ? rs_chain : broken) + 1; }
+    rs_anew = 0;
+    if (made && laid) rs_lay(cb, own, p, out, laid, t->covered);
+    t->number = ++rs_number;
+    [cb encodeSignalEvent:rs_event value:t->number];
+    WinMacRedHold *hold = t->hold = [WinMacRedHold now:t->place before:before out:t->out];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)hold; (void)keep; (void)own; rs_order_over(done, frame_id); }];
+
+    WinMacRedJob *j = t->job = [WinMacRedJob new];
+    j->after = mtl4_xev;
+    j->value = drawn;
+    j->limit = mtl4_wait_secs();
+    // So long the title's own is held up at the most. It follows half a picture behind the made one as well, so a slow GPU shows both later.
+    j->most = fmin(fmax(1.5 * fg_ema_dt, 0.05), 0.1);
+    j->act = cb;
+    j->makes = made > 0;
+    j->chain = rs_chain;
+    const uint32_t epoch = m4q_epoch(M4Q_MAIN);         // a queue given up raises its numbers too, for pictures that were never drawn
+    j->good = ^BOOL { return m4q_epoch(M4Q_MAIN) == epoch && !atomic_load(&mtl4_gpu_halted) && !atomic_load(&mtl4_residency_released); };
+    j->sends = ^{ al_sends(frame_id, 0); };
+    const NSUInteger in_w = r.depth.width, in_h = r.depth.height;
+    const float near_plane = fg_snap_near, far_plane = fg_snap_far, fov = fg_snap_fov;
+    j->told = ^(int how, double took) { rs_tell(how, took, w, h, (unsigned long)format, in_w, in_h, near_plane, far_plane, fov); };
+    t->made = made > 0 ? laid ?: out : nil;
+}
+
+// With every present: the made ones the line has shown since the last, for the counter of the presenting thread.
+static void rs_presenting(void)
+{
+    for (int n = atomic_exchange(&rs_seen, 0); n > 0; n--) fg_note_shown();
+}

@@ -67,6 +67,25 @@ int redstone_ready(MTLPixelFormat f, uint64_t w, uint64_t h, uint64_t iw, uint64
     if (stub.ready < 0) snprintf(why, room, "the test wants it");
     return stub.ready;
 }
+id<MTLComputePipelineState> redstone_take_program(int depth_is_r32f)
+{
+    static id<MTLComputePipelineState> made[2];
+    if (!made[!!depth_is_r32f]) {
+        NSString *d = depth_is_r32f ? @"texture2d<float, access::read>" : @"depth2d<float, access::read>";
+        id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+        id<MTLLibrary> lib = [gpu newLibraryWithSource:[NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct T { uint w, h; float sx, sy, zs, zb; };\nkernel void f(%@ d [[texture(0)]], texture2d<float, access::read> m [[texture(1)]],\n"
+            "    texture2d<float, access::write> td [[texture(2)]], texture2d<float, access::write> tm [[texture(3)]], constant T &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+            "    if (p.x >= a.w || p.y >= a.h) return; td.write(float4(float4(d.read(p)).x * a.zs + a.zb), p); tm.write(float4(m.read(p).xy * float2(a.sx, a.sy), 0, 1), p); }", d] options:nil error:nil];
+        made[!!depth_is_r32f] = [gpu newComputePipelineStateWithFunction:[lib newFunctionWithName:@"f"] error:nil];
+    }
+    return made[!!depth_is_r32f];
+}
+struct redstone_take redstone_take_args(uint32_t w, uint32_t h, float sx, float sy, float near_plane, float far_plane, int reversed)
+{
+    (void)near_plane; (void)far_plane; (void)reversed;
+    return (struct redstone_take){ w, h, sx, sy, 1, 0 };
+}
 int redstone_make(id<MTLCommandBuffer> cb, const struct redstone_picture *p, char *why, size_t room)
 {
     const int got = stub_takes(p, why, room);

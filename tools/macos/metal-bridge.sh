@@ -701,6 +701,7 @@ static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
 static void mtl4_fg_project_release(void);
+static void rs_presenting(void); // fg-redstone.h
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
@@ -1242,8 +1243,14 @@ static id<MTLTexture> fx_prepare(id<MTLTexture> plane, MTLPixelFormat format, NS
 // overlay onto both frames independently, and paces the real frame via
 // non-blocking `presentDrawable:afterMinimumDuration:`.
 static int mfx_fg_ok;
-// The environment asks for it, whether or not this Mac has it (the settings menu's "default", entry 18).
+// The environment asks for it, whether or not this Mac has it (the settings menu's "default", entry 18): 1 MetalFX's, 3 AMD Redstone's.
 static int mfx_fg_env;
+// AMD's frame generation beside MetalFX's (WINMAC_REDSTONE_FG, fg-redstone.h). MetalFX stays the default, and stands in where AMD's cannot.
+#include "redstone.h"
+#include "redstone-choice.h"
+static struct rs_choice rs_choice = RS_CHOICE_INIT;
+static int rs_there;                 // its files are there and this Mac can run them
+static _Atomic int rs_gap;           // a picture of the title's was not shown: the next one does not follow on the last
 static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
@@ -1330,7 +1337,7 @@ static int mfx_is_depth_format(MTLPixelFormat f)
         || f == MTLPixelFormatDepth24Unorm_Stencil8;
 }
 
-static void mfx_fg_init_once(void)
+static void mfx_fg_init_metalfx(void)
 {
 #if WINMAC_HAVE_MFX_FG
     if (@available(macOS 26.0, *)) {
@@ -1366,6 +1373,22 @@ static void mfx_fg_init_once(void)
         fprintf(stderr, "winmac_metal: frame generation not asked for (WINMAC_METALFX_FG is %s; tools/macos/repro-native.sh and play-logged.sh set it to 1)\n",
                 fg && fg[0] ? fg : "unset");
     }
+}
+
+static void mfx_fg_init_once(void)
+{
+    mfx_fg_init_metalfx();
+    char why[256] = "";
+    rs_there = redstone_there(device, why, sizeof why);
+    if (!redstone_asked()) return;
+    // Of the two asked for at once, this one. Without its files, or without the Metal 4 presenter, MetalFX makes the pictures all the same.
+    mfx_fg_env = rs_there ? 3 : 1;
+    mfx_fg_enabled = mfx_fg_ok;
+    if (rs_there && mfx_fg_ok) {
+        rs_choose(&rs_choice, 1);
+        fprintf(stderr, "winmac_metal: AMD Redstone frame generation enabled (WINMAC_REDSTONE_FG)\n");
+    } else fprintf(stderr, "winmac_metal: WINMAC_REDSTONE_FG=1: %s\n",
+                   mfx_fg_ok ? why[0] ? why : "its files are not there" : "frame generation needs macOS 26 and a GPU that MetalFX offers it for");
 }
 
 // Read once, at the first present or temporal upscale.
@@ -1739,11 +1762,13 @@ static NTSTATUS panel(void *p)
             a->ok = 1;
         } else if (a->op == 2 && a->slot == 0) {
             mfx_fg_init();
-            int want = a->value == 2 ? mfx_fg_env : a->value != 0;
+            // 0 off, 1 MetalFX, 2 what the environment says, 3 AMD Redstone. The answer is what it is then.
+            int want = a->value == 2 ? mfx_fg_env : a->value == 3 && !rs_there ? 1 : (int)a->value;
             pthread_mutex_lock(&submit_lock);
-            int was = mfx_fg_enabled;
+            int was = mfx_fg_enabled, was_redstone = rs_choice.wanted;
             mfx_fg_enabled = want && mfx_fg_ok;
-            if (was != mfx_fg_enabled) {
+            rs_choose(&rs_choice, mfx_fg_enabled && want == 3);
+            if (was != mfx_fg_enabled || was_redstone != rs_choice.wanted) {
                 // A history starts over; turned off, the snapshots of the frame in hand are not used.
                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
@@ -1753,10 +1778,11 @@ static NTSTATUS panel(void *p)
                     mtl4_fg_project_release();
                     fg_project_release();
                 }
-                fprintf(stderr, "winmac_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
+                fprintf(stderr, "winmac_metal: %s frame %s (the settings)\n", rs_choice.wanted ? "AMD Redstone" : "MetalFX",
+                        mfx_fg_enabled ? "interpolation on" : "interpolation off");
             }
+            a->value = rs_choice.wanted ? 3 : mfx_fg_enabled;
             pthread_mutex_unlock(&submit_lock);
-            a->value = mfx_fg_enabled;
             a->ok = mfx_fg_ok;
         } else if (a->op == 2 && a->slot == 1) {
             fps_overlay_on = a->value == 2 ? fps_overlay_env() : a->value != 0;
@@ -2403,9 +2429,10 @@ static NTSTATUS present(void *p)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
         // Three pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
-        BOOL triple = fg3_on() && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
+        BOOL triple = fg3_on() && !rs_choice.wanted && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
+        rs_presenting();
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
         id<CAMetalDrawable> drawable_interp = want_fg && !triple ? [layer nextDrawable] : nil;
@@ -2420,6 +2447,7 @@ static NTSTATUS present(void *p)
         }
         if (!drawable && set3 < 0) {
             al_drop(a->frame);
+            atomic_store(&rs_gap, 1);
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
@@ -2506,7 +2534,7 @@ static NTSTATUS present(void *p)
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
-            int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+            int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel) == 1; // 2: AMD Redstone's, which only the Metal 4 presenter can use
             if (fg_pass_capture_enabled()) {
                 if (!has_snap && src && pipeline) has_snap = fg_pass_capture_m3(src);
                 fg_pass_reset_frame();

@@ -78,6 +78,7 @@ enum { RL_SHOWN, RL_BEGINS, RL_LATE, RL_LOST, RL_NEVER };   // what became of a 
     BOOL makes;                     // it makes a picture. Else it begins a history, and nobody waits for it
     unsigned chain;                 // goes up with every fresh start of the network's history
     BOOL (^good)(void);             // asked right before the order is handed over: whether the title's picture was really drawn
+    void (^sends)(void);            // told right before the hand-over, may be nil
     void (^made)(void);             // the made picture to the window
     void (^left)(void);             // or it is left out: what it holds is let go of
     void (^real)(BOOL behind);      // the title's own to the window; behind: a made one went ahead of it
@@ -131,6 +132,7 @@ static void rl_run(WinMacRedJob *a)
         if (before && a->chain > rl_broken) {
             rl_last = a;
             const double from = rl_now();
+            if (a->sends) a->sends();
             rl_goes(a, a->act);
             how = RL_BEGINS;
             if (a->makes) {
@@ -146,7 +148,7 @@ static void rl_run(WinMacRedJob *a)
     if (how == RL_SHOWN) a->made(); else if (a->left) a->left();
     a->real(how == RL_SHOWN);
     if (a->told) a->told(how, took);
-    a->after = nil; a->good = nil; a->made = a->left = nil; a->real = nil; a->told = nil;      // what they hold goes now, not with rl_last
+    a->after = nil; a->good = nil; a->sends = nil; a->made = a->left = nil; a->real = nil; a->told = nil;      // what they hold goes now, not with rl_last
 }
 // `line`: serial, and all that goes to the window's queue meanwhile goes through it as well.
 static void rl_send(dispatch_queue_t line, WinMacRedJob *a)
