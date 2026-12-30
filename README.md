@@ -227,6 +227,12 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Ray-traced light gone after a GPU error
+
+**Applies to every Apple family with `RAYS=1`, tested on family 10 (M5 Pro) only, with made-up errors.** The ray scene is built on a GPU queue of its own (`WINMAC_MTL4_RT_QUEUE`). If the GPU loses one of these builds, rays hit nothing until you start the game again, because a ray in a half-built scene can hang the GPU. The log says `mtl4 ray queue given up`. Start the game again. If it comes back, set `WINMAC_MTL4_RT_QUEUE=0`: the scene is then built between the other passes, as before.
+
+On Apple family 9 (M3, M4) three more guards are on with `RAYS=1`: `WINMAC_MTL4_TURNS=2`, `WINMAC_MTL4_RAY_START=6` and `WINMAC_MTL4_RAY_START_AFTER_ERROR=8`. They only make the GPU wait, and nobody has yet shown on these chips that they help. Set the first two to `0` if you never see a GPU error and want the time back.
+
 ### Uneven motion with MetalFX frame generation at low frame rates
 
 **Applies to Apple family 7, measured on M1 Max only.** On the built-in 120 Hz screen at about 16 rendered FPS, try `WINMAC_METALFX_FG_SPACING=1` (#197). In a stationary scene the generated image appeared closer to halfway between the rendered images. Rendered FPS stayed near 16. The longer hold can increase input latency and make interpolation artifacts easier to see. Set it back to `0` if that happens. See [frame pacing diagnostics](docs/tuning.md#metal-frame-pacing-diagnostics) to check both display gaps.
