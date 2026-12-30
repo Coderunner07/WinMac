@@ -377,31 +377,19 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     // third buffer of 64 MiB over both.
     let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let need_rewrap = match map.range(..=va_u).next_back() {
+        Some((s, w)) if va_u - *s < w.len => s.saturating_add(w.len) < hi_limit,
+        _ => true,
+    };
+    if need_rewrap && UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+        map = rewrap_contiguous_unwired(map, va_u, hi_limit.max(va_u.saturating_add(1)));
+    }
     let (&first, w) = match map.range(..=va_u).next_back() {
         Some((s, w)) if va_u - *s < w.len => (s, w),
         _ => {
-            if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
-                drop(map);
-                if try_rewrap_unwired(va) {
-                    map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-                    match map.range(..=va_u).next_back() {
-                        Some((s, w)) if va_u - *s < w.len => (s, w),
-                        _ => {
-                            MISSES.fetch_add(1, Ordering::Relaxed);
-                            note_miss();
-                            return None;
-                        }
-                    }
-                } else {
-                    MISSES.fetch_add(1, Ordering::Relaxed);
-                    note_miss();
-                    return None;
-                }
-            } else {
-                MISSES.fetch_add(1, Ordering::Relaxed);
-                note_miss();
-                return None;
-            }
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            note_miss();
+            return None;
         }
     };
     let first_end = first + w.len;
@@ -1344,13 +1332,10 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut place = find(&map, va as usize);
-    if place.is_none() && UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
-        drop(map);
-        let rewrapped = try_rewrap_unwired(va);
-        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-        if rewrapped {
-            place = find(&map, va as usize);
-        }
+    if place.is_none_or(|p| (p.left as u64) < len) && UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+        let need_end = (va as usize).saturating_add(len.max(1) as usize);
+        map = rewrap_contiguous_unwired(map, va as usize, need_end);
+        place = find(&map, va as usize);
     }
     let mut is_single = true;
     let found = match place {
@@ -1781,16 +1766,34 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
 /// mac (`WINMAC_PAGER_DEFER_CPU_WRAP=1`, `crate::pager`): registers a committed
 /// CPU-half pager step as unwired without creating a Metal buffer, keeping
 /// untouched CPU-only steps out of `device.currentAllocatedSize`. If GPU work
-/// later references `[at, at + len)`, `try_rewrap_unwired` wraps it on demand.
+/// later references `[at, at + len)` (via `translate`, `translate_root_view`,
+/// or `pages::name_holding`), on-demand wrapping restores it without upgrading
+/// `BUILDING`.
 pub(crate) fn defer_step(at: usize, len: usize) {
     if len == 0 || super::metal().is_none() {
+        return;
+    }
+    if super::pages::any_page_covered(at as u64, len as u64) {
+        wrap_step(at, len, true);
         return;
     }
     let overlaps = has_overlap(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), at, len);
     if overlaps {
         unwrap(at, len);
     }
+    record_deferred_step(at, len);
+    // Close concurrent race with `pages::name_holding` / `name_buffer` setting
+    // `COVERED` right before `record_unwired` became visible.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if super::pages::any_page_covered(at as u64, len as u64) {
+        ensure_unwired_for_pages(at as u64, len as u64);
+    }
+}
+
+fn record_deferred_step(at: usize, len: usize) {
     record_unwired(at, len);
+    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+    crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
 }
 
 /// mac (`crate::pager`): whether the wrap that starts at `at` is one, and
@@ -2556,6 +2559,21 @@ fn find_unwired_covering_in(unwired: &BTreeMap<usize, usize>, va: usize) -> Opti
         .and_then(|(&s, &l)| (s.saturating_add(l) > va).then_some((s, l)))
 }
 
+fn unwired_overlapping_in(unwired: &BTreeMap<usize, usize>, start: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 || unwired.is_empty() {
+        return Vec::new();
+    }
+    let end = start.saturating_add(len);
+    let mut out: Vec<(usize, usize)> = unwired
+        .range(..end)
+        .rev()
+        .take_while(|&(&s, &l)| s.saturating_add(l) > start)
+        .map(|(&s, &l)| (s, l))
+        .collect();
+    out.reverse();
+    out
+}
+
 fn prune_unwired_overlap(start: usize, len: usize) {
     if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
         return;
@@ -2747,13 +2765,71 @@ fn evict_cold_unexposed_wraps(frame: u64) {
     }
 }
 
-fn try_rewrap_unwired(va: u64) -> bool {
-    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let Some((orig_s, orig_l)) = find_unwired_covering(va as usize) else {
-        return false;
+/// Inserts a restored unwired wrap directly under `WRAPS.write()` without
+/// acquiring `BUILDING.write()`, avoiding read-to-write lock upgrades when
+/// descriptor synchronization calls `translate` / `pages::name_holding` while
+/// holding `BUILDING.read()` (even with `WINMAC_METAL_WRAP_FAST=0`).
+fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
+    let wrapped = {
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        if map.get(&at).is_some_and(|w| w.len == len) {
+            prune_unwired_overlap(at, len);
+            return true;
+        }
+        if has_overlap(&map, at, len) {
+            // Another wrap already covers or overlaps this range (inserted concurrently);
+            // never drop existing wraps here because callers may hold `BUILDING.read()`.
+            prune_unwired_overlap(at, len);
+            return false;
+        }
+        match wrap_writable(m, at, len, false) {
+            Some(w) => {
+                let adj_touched = map
+                    .range(..at)
+                    .next_back()
+                    .is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+                    || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+                let id = super::pages::added(at as u64, len as u64, w.gpu, None);
+                map.insert(
+                    at,
+                    Wrap {
+                        len,
+                        handle: w.handle,
+                        base_offset: 0,
+                        gpu: w.gpu,
+                        id,
+                        wrap_id: next_wrap_id(),
+                        owned: true,
+                        touched: AtomicBool::new(false),
+                        lazy: AtomicBool::new(false),
+                        last_used: AtomicU64::new(crate::frame::current()),
+                    },
+                );
+                prune_unwired_overlap(at, len);
+                WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+                WRAP_EPOCH.fetch_add(1, Ordering::Release);
+                if adj_touched {
+                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                WRAPS_MADE[0][0].fetch_add(1, Ordering::Relaxed);
+                WRAPS_MADE[0][1].fetch_add(len as u64, Ordering::Relaxed);
+                true
+            }
+            None => {
+                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+                }
+                false
+            }
+        }
     };
+    if wrapped {
+        crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+    }
+    wrapped
+}
+
+fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize) -> bool {
     let Some(m) = super::metal() else {
         return false;
     };
@@ -2784,8 +2860,76 @@ fn try_rewrap_unwired(va: u64) -> bool {
         prune_unwired_overlap(orig_s, orig_l);
         return false;
     }
-    wrap_range(m, orig_s, orig_l, 0, false);
-    true
+    insert_unwired_wrap(m, orig_s, orig_l)
+}
+
+/// Restores contiguous unwired ranges starting from `start` up to `end`,
+/// stopping immediately at the first genuine gap (neither wrapped nor unwired).
+fn rewrap_contiguous_unwired_with<'a>(
+    mut map: std::sync::RwLockReadGuard<'a, BTreeMap<usize, Wrap>>,
+    start: usize,
+    end: usize,
+    mut rewrap: impl FnMut(usize, usize) -> bool,
+) -> std::sync::RwLockReadGuard<'a, BTreeMap<usize, Wrap>> {
+    if end <= start || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return map;
+    }
+    let mut cursor = start;
+    while cursor < end {
+        if let Some((&s, w)) = map.range(..=cursor).next_back()
+            && cursor - s < w.len
+        {
+            let next = s.saturating_add(w.len);
+            if next <= cursor {
+                break;
+            }
+            cursor = next;
+            continue;
+        }
+        let Some((us, ul)) = find_unwired_covering(cursor) else {
+            break;
+        };
+        drop(map);
+        let ok = rewrap(us, ul);
+        map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !ok {
+            if map.range(..=cursor).next_back().is_some_and(|(&s, w)| cursor - s < w.len) {
+                continue;
+            }
+            break;
+        }
+        let next = us.saturating_add(ul);
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    map
+}
+
+fn rewrap_contiguous_unwired<'a>(
+    map: std::sync::RwLockReadGuard<'a, BTreeMap<usize, Wrap>>,
+    start: usize,
+    end: usize,
+) -> std::sync::RwLockReadGuard<'a, BTreeMap<usize, Wrap>> {
+    rewrap_contiguous_unwired_with(map, start, end, try_rewrap_unwired_entry)
+}
+
+/// Materializes every unwired/deferred step intersecting `[start, start + len)`
+/// so GPU page-table naming (`pages::name_holding`, `pages::name_buffer`)
+/// populates valid entries even when shaders bypass `translate`.
+/// Must be called outside `WRAPS` and `pages::OWNERS`.
+pub(crate) fn ensure_unwired_for_pages(start: u64, len: u64) {
+    if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let ranges = {
+        let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        unwired_overlapping_in(&unwired, start as usize, len as usize)
+    };
+    for (s, l) in ranges {
+        let _ = try_rewrap_unwired_entry(s, l);
+    }
 }
 
 fn finish_removed(removed: Removed) {
@@ -3936,11 +4080,124 @@ mod tests {
         let len = 8 << 20;
         prune_unwired_overlap(base, len);
         assert!(!step_waits(base));
-        record_unwired(base, len);
+        let epoch_before = WRAP_EPOCH.load(Ordering::Acquire);
+        record_deferred_step(base, len);
+        assert!(WRAP_EPOCH.load(Ordering::Acquire) > epoch_before, "defer_step must advance WRAP_EPOCH");
         assert!(step_waits(base));
         assert_eq!(find_unwired_covering(base), Some((base, len)));
         prune_unwired_overlap(base, len);
         assert!(!step_waits(base));
         assert_eq!(find_unwired_covering(base), None);
+    }
+
+    #[test]
+    fn unwired_overlapping_in_returns_all_intersecting_steps_in_order() {
+        let mut unwired = BTreeMap::new();
+        let step = 8 << 20;
+        let base = 0x72_0000_0000usize;
+        unwired.insert(base, step);
+        unwired.insert(base + step, step);
+        unwired.insert(base + 3 * step, step);
+
+        // 10 MiB range across steps 0 and 1.
+        assert_eq!(
+            unwired_overlapping_in(&unwired, base, 10 << 20),
+            vec![(base, step), (base + step, step)]
+        );
+        // Range touching end of step 0 through start of step 3 (skipping gap at step 2).
+        assert_eq!(
+            unwired_overlapping_in(&unwired, base + step - 0x1000, 2 * step + 0x2000),
+            vec![(base, step), (base + step, step), (base + 3 * step, step)]
+        );
+        // Exclusive upper bound does not include step 1.
+        assert_eq!(unwired_overlapping_in(&unwired, base, step), vec![(base, step)]);
+        assert!(unwired_overlapping_in(&unwired, base + 2 * step, step).is_empty());
+    }
+
+    #[test]
+    fn rewrap_contiguous_unwired_restores_multi_step_under_building_read_and_stops_at_gap() {
+        let step = 8 << 20;
+        let base = 0x73_0000_0000usize;
+        let clean = || {
+            prune_unwired_overlap(base, 4 * step);
+            let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            for i in 0..4 {
+                map.remove(&(base + i * step));
+            }
+        };
+        clean();
+
+        // Steps 0 and 1 are deferred and contiguous; step 2 is a genuine uncommitted gap;
+        // step 3 is deferred past the gap.
+        record_unwired(base, step);
+        record_unwired(base + step, step);
+        record_unwired(base + 3 * step, step);
+
+        let restored = std::cell::RefCell::new(Vec::new());
+        let mk_wrap = |len: usize| Wrap {
+            len,
+            handle: 1,
+            base_offset: 0,
+            gpu: 0,
+            id: None,
+            wrap_id: next_wrap_id(),
+            owned: true,
+            touched: AtomicBool::new(false),
+            lazy: AtomicBool::new(false),
+            last_used: AtomicU64::new(0),
+        };
+
+        // Hold `BUILDING.read()` across the entire restoration to prove no `BUILDING.write()` upgrade occurs.
+        let _building_read = BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        {
+            let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let map = rewrap_contiguous_unwired_with(map, base, base + (10 << 20), |s, l| {
+                restored.borrow_mut().push((s, l));
+                let mut w = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                w.insert(s, mk_wrap(l));
+                prune_unwired_overlap(s, l);
+                true
+            });
+            assert!(map.contains_key(&base), "first 8 MiB step restored");
+            assert!(map.contains_key(&(base + step)), "second 8 MiB step restored for 10 MiB range");
+        }
+        assert_eq!(*restored.borrow(), vec![(base, step), (base + step, step)]);
+
+        // Now ask up to step 3 across the genuine uncommitted gap at step 2: step 3 must stay deferred.
+        restored.borrow_mut().clear();
+        {
+            let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let map = rewrap_contiguous_unwired_with(map, base, base + 4 * step, |s, l| {
+                restored.borrow_mut().push((s, l));
+                let mut w = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                w.insert(s, mk_wrap(l));
+                prune_unwired_overlap(s, l);
+                true
+            });
+            assert!(!map.contains_key(&(base + 3 * step)), "step past genuine gap must not be restored");
+        }
+        assert!(restored.borrow().is_empty());
+        assert_eq!(find_unwired_covering(base + 3 * step), Some((base + 3 * step, step)));
+
+        // Also test when step 0 is already wrapped and only step 1 is still deferred.
+        {
+            let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+            map.remove(&(base + step));
+        }
+        record_unwired(base + step, step);
+        {
+            let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            let map = rewrap_contiguous_unwired_with(map, base, base + (10 << 20), |s, l| {
+                restored.borrow_mut().push((s, l));
+                let mut w = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+                w.insert(s, mk_wrap(l));
+                prune_unwired_overlap(s, l);
+                true
+            });
+            assert!(map.contains_key(&(base + step)), "adjacent deferred second step restored");
+        }
+        assert_eq!(*restored.borrow(), vec![(base + step, step)]);
+        drop(_building_read);
+        clean();
     }
 }
