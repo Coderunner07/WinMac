@@ -12,6 +12,6 @@ sed -n "/^cat > \"\$out\/winmac-family.h\" <<'HEADER'\$/,/^HEADER\$/p" "$script"
 { sed -n "/^cat > \"\$bridge_src\" <<'OBJC'\$/,/^OBJC\$/p" "$script" | sed '1d;$d'; cat; } > "$out.m"
 /usr/bin/clang -arch arm64 -O1 -mmacosx-version-min=15.0 -fobjc-arc -Wall -Wno-unused-function -include "$out.h" \
     -iquote "$root/tools/metal/frame-replay" -iquote "$root/tools/metal/bridge" -I"$root" -DWM_USB_AUDIO_TRIAL \
-    "$out.m" "$root/tools/metal/bridge/dualsense.m" -o "$out" -framework Metal -framework MetalFX -framework QuartzCore \
+    "$out.m" "$root/tools/metal/bridge/dualsense.m" -x objective-c "$root/tools/metal/bridge/redstone-none.h" -x none -o "$out" -framework Metal -framework MetalFX -framework QuartzCore \
     -framework Foundation -framework AppKit -framework CoreAudio -framework GameController -framework CoreHaptics \
     -framework IOKit -framework AudioToolbox

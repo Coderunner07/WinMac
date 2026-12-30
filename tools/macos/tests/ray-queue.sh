@@ -302,7 +302,7 @@ OBJC
 } > "$TMP/scene.m"
 /usr/bin/clang -include "$TMP/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -w -fobjc-arc \
     -Werror=unguarded-availability-new -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" \
-    -I"$ROOT" -x objective-c "$TMP/scene.m" "$ROOT/tools/metal/bridge/dualsense.m" -framework CoreAudio \
+    -I"$ROOT" -x objective-c "$TMP/scene.m" "$ROOT/tools/metal/bridge/dualsense.m" -x objective-c "$ROOT/tools/metal/bridge/redstone-none.h" -x none -framework CoreAudio \
     -framework GameController -framework CoreHaptics -framework Metal -framework MetalFX -framework QuartzCore \
     -framework Foundation -framework AppKit -o "$TMP/scene"
 
