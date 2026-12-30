@@ -84,12 +84,22 @@ impl Fft {
     }
 }
 
+/// Whether the AVX2 loops run: the CPU has them and `WINMAC_AUDIO_AVX2` is not `0`. The launcher sets `0` on M5,
+/// where Rosetta takes 2.3 to 2.6 times as long for them as for the SSE2 loops (not measured on other chips).
+#[cfg(target_arch = "x86_64")]
+fn avx2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::env::var_os("WINMAC_AUDIO_AVX2").is_none_or(|v| v != "0")
+    })
+}
+
 fn fft_stages(re: &mut [f32; N], im: &mut [f32; N], stages: &[(Vec<f32>, Vec<f32>)]) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if avx2() {
             // SAFETY: AVX2 and FMA verified above.
             unsafe { fft_stages_avx2(re, im, stages) };
             return;
@@ -276,9 +286,7 @@ fn accumulate(yr: &mut [f32], yi: &mut [f32], xr: &[f32], xi: &[f32], hr: &[f32]
     debug_assert_eq!(hi.len(), B);
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if avx2() {
             // SAFETY: AVX2 and FMA verified above; all slices have length B = 1024.
             unsafe { accumulate_avx2(yr, yi, xr, xi, hr, hi) };
             return;
@@ -532,6 +540,32 @@ mod tests {
             let want: f32 = (0..=n).filter(|&m| n - m < ir.len()).map(|m| input[m] * ir[n - m]).sum();
             assert!((got[n] - want).abs() < 2e-3, "sample {n}: {} vs {want}", got[n]);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_sse2_loops_match_the_avx2_ones() {
+        if !std::arch::is_x86_feature_detected!("avx2") || !std::arch::is_x86_feature_detected!("fma") {
+            return;
+        }
+        let signal = |m: usize| -> [f32; N] { std::array::from_fn(|i| ((i * m % 101) as f32 - 50.0) / 50.0) };
+        let near = |a: &[f32], b: &[f32], by: f32| a.iter().zip(b).all(|(a, b)| (a - b).abs() < by);
+        let (mut ar, mut ai) = (signal(37), signal(13));
+        let (mut br, mut bi) = (ar, ai);
+        // SAFETY: AVX2 and FMA checked above; the slices have length B.
+        unsafe {
+            fft_stages_sse2(&mut ar, &mut ai, &fft().stages_fwd);
+            fft_stages_avx2(&mut br, &mut bi, &fft().stages_fwd);
+        }
+        assert!(near(&ar, &br, 1e-2) && near(&ai, &bi, 1e-2));
+        let (x, h) = (signal(7), signal(29));
+        let ((mut ar, mut ai), (mut br, mut bi)) = ((x, h), (x, h));
+        // SAFETY: as above.
+        unsafe {
+            accumulate_sse2(&mut ar[..B], &mut ai[..B], &x[..B], &x[B..], &h[..B], &h[B..]);
+            accumulate_avx2(&mut br[..B], &mut bi[..B], &x[..B], &x[B..], &h[..B], &h[B..]);
+        }
+        assert!(near(&ar, &br, 1e-5) && near(&ai, &bi, 1e-5));
     }
 
     #[test]

@@ -67,4 +67,14 @@ test "$(e2e FAMILY=1009 TEST_MACOS=26.2 WINMAC_SET=m4max-seriesx)" = 'series-x 2
 test "$(e2e FAMILY=1009 TEST_MACOS=27.2.1 WINMAC_SET=m4max-seriesx)" = 'series-x 2560x1440 1 0 0 1 empty'
 test "$(e2e FAMILY=1009 TEST_MACOS=27.2.1 WINMAC_SET=m4max-seriesx WINMAC_METAL_BARRIER_AFTER_PIPES=)" = 'series-x 2560x1440 1 0 direct 1 empty'
 test "$(e2e FAMILY=1009 TEST_MACOS=26.2 WINMAC_SET=m4max-seriesx WINMAC_METAL_MTL4_COMPILER=1 WINMAC_METALFX_FG=0)" = 'series-x 2560x1440 1 0 0 0 1'
+# The reverb leaves AVX2 out on M5 only, unless the caller says otherwise. Newer chips report family 10 too.
+mkdir -p "$root/bin"
+printf '#!/bin/sh\necho "$CHIP"\n' > "$root/bin/sysctl"
+chmod +x "$root/bin/sysctl"
+PATH="$root/bin:$PATH"
+echo 'echo "${WINMAC_AUDIO_AVX2:-_}"' > "$root/tools/macos/play-main-mac.sh"
+for f in 1007 1008 1009; do test "$(launch FAMILY=$f CHIP='Apple M4')" = _; done
+for chip in 'Apple M5' 'Apple M5 Pro'; do test "$(launch FAMILY=1010 CHIP="$chip")" = 0; done
+for chip in 'Apple M6' 'Apple M7 Pro' ''; do test "$(launch FAMILY=1010 CHIP="$chip")" = _; done
+test "$(launch FAMILY=1010 CHIP='Apple M5' WINMAC_AUDIO_AVX2=1)" = 1
 echo "apple9-seriesx.sh: passed"

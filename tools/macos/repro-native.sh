@@ -200,6 +200,11 @@ if { [ "${WINMAC_SET:-}" = m4max-seriesx ] || [ "${WINMAC_APPLE9_MAX:-0}" = 1 ];
     esac
 fi
 d WINMAC_METAL_TEX_MIP_DROP 0
+# M5: Rosetta runs the reverb's loops slower in AVX2 than in SSE2. Not measured on other chips, so not on an M6 or a newer
+# chip, which report family 10 as well.
+case "$("$REPO/target/$BRIDGE_DIR/gpu-family" 2>/dev/null) $(sysctl -n machdep.cpu.brand_string 2>/dev/null)" in
+    "1010 Apple M5"*) d WINMAC_AUDIO_AVX2 0 ;;
+esac
 # A relative game path is made absolute before the cd; a Z:\ path names no file here and passes as it is.
 case "$exe" in /*) ;; *) [ -f "$exe" ] && exe="$PWD/$exe" ;; esac
 case "${WINMAC_APP_ICON:-}" in ''|/*) ;; *) WINMAC_APP_ICON="$PWD/$WINMAC_APP_ICON" ;; esac
