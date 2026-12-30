@@ -56,10 +56,11 @@ struct rt_job {
     double ready;                                   // when the third act was done; 0: it was not
     double at;                                      // or when it would have been, as far as anybody knows
     int unseen;                                     // told ahead: none of what it makes is to show, so nobody waits for it, and what becomes of it says nothing
+    double second;                                  // from handing over the second act until the chip was through with it
     int failed, unbegun;                            // the chip lost an act of it; or it was given up before the first act was over, and nobody knows how long the rest would have taken
 };
 // What the log is told of a minute.
-struct rt_sum { double since; int n, shown, late, hurried, none, ready, told; double left, net[2], done, act[3]; float each[RT_MINUTE]; };
+struct rt_sum { double since; int n, shown, late, hurried, none, ready, told; double left, net[2], done, act[3], held; float each[RT_MINUTE]; };
 struct rt {
     _Atomic int at;
     os_unfair_lock lock;                            // for all below
@@ -73,6 +74,7 @@ struct rt {
     int never, lines;
     int tight, paces;                               // the title is too fast for it now; and how often the log heard of that
     double needs, nets, keeps;                      // what both networks took in Setup's test and take in this title lately (0: nobody asked), and until when that counts while the chip has it
+    int waits_told;                                 // the line says too how long the second act lay there before the chip had time for it. The bridge sets it on Apple family 10 (M5) alone
     int late;                                       // the window is asked for its pictures only when they are drawn (fg-late.h), so both networks may take longer
     double stays, stay, back;                       // until when the chip has it at the least once the title is too fast, how long that was the last time, and when the Neural Engine had it again
     struct rt_sum sum;
@@ -223,12 +225,13 @@ static void rt_line(struct rt *t, double now, char *to, size_t room)
         const int k = s->told < RT_MINUTE ? s->told : RT_MINUTE;
         qsort(s->each, (size_t)k, sizeof *s->each, rt_less);
         const double c = s->told ? 1e3 / s->told : 0, d = s->ready ? 1e3 / s->ready : 0;
-        char hurried[40] = "";
+        char hurried[40] = "", held[60] = "";
+        if (t->waits_told) snprintf(held, sizeof held, "; the second act waited %.2f ms for the graphics chip", s->held * c);
         if (s->hurried) snprintf(hurried, sizeof hurried, " (%d of them with too little time)", s->hurried);
         snprintf(to, room, "AMD Redstone over the Neural Engine (%.0f s): %d pictures, %d shown, %d late%s, %d not begun because the one before was not over; done %.2f ms after the chip began (95 of 100 within %.2f), "
-                 "%.2f ms ahead of time; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f",
+                 "%.2f ms ahead of time; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f%s",
                  now - s->since, s->n, s->shown, s->late, hurried, s->none, s->done * c, k ? (double)s->each[(k * 95 + 99) / 100 - 1] * 1e3 : 0.0, s->left * d,
-                 s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->net[0] * d, s->net[1] * d);
+                 s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->net[0] * d, s->net[1] * d, held);
         t->lines++;
     }
     memset(s, 0, sizeof *s);
@@ -386,6 +389,7 @@ static void rt_run(struct rt *t, struct rt_job *j, const struct rt_hands *h, voi
         } else if (!h->calculates(who, second, why, sizeof why)) { broken = why[0] ? why : "nothing"; break; }
         const double now = h->now();
         if (!chip) net[second] = now - from;
+        if (step == RT_ACT1) j->second = now - from;
         os_unfair_lock_lock(&t->lock);
         t->takes[step] += (t->takes[step] ? 0.1 : 1) * (fmin(now - from, 2 * RT_MOST) - t->takes[step]);
         os_unfair_lock_unlock(&t->lock);
@@ -464,6 +468,7 @@ static void rt_told(struct rt *t, const struct rt_job *j, double began, const do
         s->told++;
         s->done += j->ready - began;
         for (int i = 0; i < 3; i++) s->act[i] += act[i];
+        s->held += fmax(0, j->second - act[1]);     // what was not work was waiting, for the chip's other work and for the news that it is through
     }
     if (now - s->since >= (t->lines ? 60 : RT_FIRST_LINE) || !t->since) rt_line(t, now, line, room);         // or it has just gone back to the chip
     os_unfair_lock_unlock(&t->lock);
