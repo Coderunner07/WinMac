@@ -1778,10 +1778,27 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
     wrap_range(m, at, len, 0, lazy && lazy_residency());
 }
 
+/// mac (`WINMAC_PAGER_DEFER_CPU_WRAP=1`, `crate::pager`): registers a committed
+/// CPU-half pager step as unwired without creating a Metal buffer, keeping
+/// untouched CPU-only steps out of `device.currentAllocatedSize`. If GPU work
+/// later references `[at, at + len)`, `try_rewrap_unwired` wraps it on demand.
+pub(crate) fn defer_step(at: usize, len: usize) {
+    if len == 0 || super::metal().is_none() {
+        return;
+    }
+    let overlaps = has_overlap(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), at, len);
+    if overlaps {
+        unwrap(at, len);
+    }
+    record_unwired(at, len);
+}
+
 /// mac (`crate::pager`): whether the wrap that starts at `at` is one, and
-/// its buffer still not resident (nothing has handed it to GPU work).
+/// its buffer still not resident (nothing has handed it to GPU work), or has
+/// been deferred/unwired while unused.
 pub(crate) fn step_waits(at: usize) -> bool {
     WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.load(Ordering::Acquire))
+        || find_unwired_covering(at).is_some()
 }
 
 /// [`wrap`]'s one range; `lazy`: its buffer is not resident until used.
@@ -2554,6 +2571,13 @@ fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
     }
     let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
     find_unwired_covering_in(&unwired, va)
+}
+
+fn record_unwired(start: usize, len: usize) {
+    let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    prune_unwired_overlap_in(&mut unwired, start, len);
+    unwired.insert(start, len);
+    UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
 }
 
 #[derive(Clone, Copy)]
@@ -3904,5 +3928,19 @@ mod tests {
         assert_eq!(wrapped_run_end_in(&map, 0x11_8000), Some(0x14_0000));
         assert_eq!(wrapped_run_end_in(&map, 0x14_0000), None);
         assert_eq!(wrapped_run_end_in(&map, 0x15_0000), Some(0x16_0000));
+    }
+
+    #[test]
+    fn deferred_cpu_step_waits_and_clears_on_prune() {
+        let base = 0x71_0000_0000usize;
+        let len = 8 << 20;
+        prune_unwired_overlap(base, len);
+        assert!(!step_waits(base));
+        record_unwired(base, len);
+        assert!(step_waits(base));
+        assert_eq!(find_unwired_covering(base), Some((base, len)));
+        prune_unwired_overlap(base, len);
+        assert!(!step_waits(base));
+        assert_eq!(find_unwired_covering(base), None);
     }
 }
