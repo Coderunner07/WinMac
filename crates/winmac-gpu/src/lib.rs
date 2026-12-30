@@ -551,7 +551,7 @@ pub use native_metal::{
 };
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, own_writes_opened, rosetta,
     stores_need_patching, title_memory_aliased, wine_darwin,
     title_memory_aliased_many, title_memory_remapped, title_memory_written_pages, writing as kernel_will_write,
 };

@@ -1977,9 +1977,18 @@ pub(super) fn fault_striped(at: usize, from: usize) -> i32 {
     // The stripe is held across the look: no take on it can guard the block
     // again before this sees that another thread opened it.
     let is_writable = writable(at);
+    let own = !is_writable && {
+        IN_FAULT.with(|f| f.set(true));
+        let g = guards();
+        IN_FAULT.with(|f| f.set(false));
+        open_for_own_write(&g, at)
+    };
     drop(stripe);
     if is_writable {
         fault(1);
+        EXCEPTION_CONTINUE_EXECUTION
+    } else if own {
+        fault(0);
         EXCEPTION_CONTINUE_EXECUTION
     } else {
         fault(2);

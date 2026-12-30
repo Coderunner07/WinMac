@@ -2150,6 +2150,7 @@ enum Destination {
 
 static MISSING_WARNED: AtomicU32 = AtomicU32::new(0);
 static READ_ONLY_WARNED: AtomicU32 = AtomicU32::new(0);
+static CLOSED_WARNED: AtomicU32 = AtomicU32::new(0);
 
 /// The first few of a kind are logged, the rest counted (in the last line's `seen`).
 fn warn_once(count: &AtomicU32, at: usize, len: usize, what: &'static str) {
@@ -2290,7 +2291,12 @@ fn into_destination_inner(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let opened = winmac_gpu::own_writes_opened();
+        let done = fill(out).map(drop);
+        if winmac_gpu::own_writes_opened() != opened {
+            warn_once(&CLOSED_WARNED, at, len, "dstorage: a destination became read-only while it was written; its fault opened it");
+        }
+        return done;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
