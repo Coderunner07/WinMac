@@ -3,7 +3,9 @@
 # No Wine, compiler or GPU: metal-bridge.sh, the compilers and the launcher are stand-ins.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-root=$(cd "$(mktemp -d)" && pwd -P)
+# (Two steps: `cd ""` stays in this checkout, and the trap below would delete it.)
+root=$(mktemp -d)
+root=$(cd "$root" && pwd -P)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root"/{bin,home,runtime/src,tools/macos/fsr4,tools/metal/{fsr4,bridge,fg-projection,frame-replay},target/llvm-mingw/bin}
 cp tools/macos/repro-native.sh "$root/tools/macos/"
