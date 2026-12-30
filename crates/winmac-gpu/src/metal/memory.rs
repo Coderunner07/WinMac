@@ -264,27 +264,8 @@ fn wrapped_run_end_in(map: &BTreeMap<usize, Wrap>, at: usize) -> Option<usize> {
 }
 
 pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
-    let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut res = wrapped_run_end_in(&map, at);
-    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
-        let probe = res.unwrap_or(at);
-        if find_unwired_covering(probe).is_some() {
-            drop(map);
-            let mut cur = probe;
-            while try_rewrap_unwired(cur as u64) {
-                let r = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-                res = wrapped_run_end_in(&r, at);
-                let next = res?;
-                if next <= cur || find_unwired_covering(next).is_none() {
-                    return res;
-                }
-                cur = next;
-            }
-            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-            res = wrapped_run_end_in(&map, at);
-        }
-    }
-    res
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    wrapped_run_end_in(&map, at)
 }
 
 /// Wraps by their start.
@@ -396,15 +377,15 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     // third buffer of 64 MiB over both.
     let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let (&first, w) = match map.range(..=va_u).next_back() {
-        Some((s, w)) if va_u - *s < w.len => (s, w),
+    let (mut first, mut first_end) = match map.range(..=va_u).next_back() {
+        Some((&s, w)) if va_u - s < w.len => (s, s + w.len),
         _ => {
             if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
                 drop(map);
                 if try_rewrap_unwired(va) {
                     map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
                     match map.range(..=va_u).next_back() {
-                        Some((s, w)) if va_u - *s < w.len => (s, w),
+                        Some((&s, w)) if va_u - s < w.len => (s, s + w.len),
                         _ => {
                             MISSES.fetch_add(1, Ordering::Relaxed);
                             note_miss();
@@ -423,7 +404,80 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             }
         }
     };
-    let first_end = first + w.len;
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+        // Restore any contiguous unwired steps within `[lo_limit, hi_limit)`
+        // (already clipped by `pager::within_step`) so eviction never shortens
+        // a root view, without re-wrapping unrelated allocations across a gap.
+        let mut rewrapped_any = false;
+        let mut probe = first_end;
+        while probe < hi_limit {
+            if let Some(next) = map.get(&probe) {
+                if next.len == 0 {
+                    break;
+                }
+                probe = probe.saturating_add(next.len);
+                continue;
+            }
+            if find_unwired_covering(probe).is_none() {
+                break;
+            }
+            drop(map);
+            let ok = try_rewrap_unwired(probe as u64);
+            map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            if !ok {
+                break;
+            }
+            rewrapped_any = true;
+            match map.get(&probe) {
+                Some(next) if next.len > 0 => probe = probe.saturating_add(next.len),
+                _ => break,
+            }
+        }
+        if probe > first_end {
+            let mut back = first;
+            while back > lo_limit {
+                if let Some((&prev_s, prev_w)) = map.range(..back).next_back()
+                    && prev_s.saturating_add(prev_w.len) == back
+                {
+                    if prev_w.len == 0 {
+                        break;
+                    }
+                    back = prev_s;
+                    continue;
+                }
+                let prev_byte = back - 1;
+                if find_unwired_covering(prev_byte).is_none() {
+                    break;
+                }
+                drop(map);
+                let ok = try_rewrap_unwired(prev_byte as u64);
+                map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+                if !ok {
+                    break;
+                }
+                rewrapped_any = true;
+                match map.range(..back).next_back() {
+                    Some((&prev_s, prev_w)) if prev_s.saturating_add(prev_w.len) == back && prev_w.len > 0 => {
+                        back = prev_s;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if rewrapped_any {
+            match map.range(..=va_u).next_back() {
+                Some((&s, w)) if va_u - s < w.len => {
+                    first = s;
+                    first_end = s + w.len;
+                }
+                _ => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    note_miss();
+                    return None;
+                }
+            }
+        }
+    }
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
     // wrap follows it. Prefer a covering owned multi-wrap span if one exists so
     // root views share the same canonical GPU VA (avoiding Apple Silicon cache
@@ -2628,12 +2682,42 @@ fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
     find_unwired_covering_in(&unwired, va)
 }
 
+fn record_unwired(start: usize, len: usize) {
+    let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    prune_unwired_overlap_in(&mut unwired, start, len);
+    unwired.insert(start, len);
+    UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn record_unwired_for_test(start: usize, len: usize) {
+    record_unwired(start, len);
+}
+
+#[cfg(test)]
+pub(crate) fn prune_unwired_for_test(start: usize, len: usize) {
+    prune_unwired_overlap(start, len);
+}
+
+/// Whether any unwired wrap overlaps `[start, start + len)`.
+/// Lock-safe under `pages::OWNERS` (`UNWIRED_WRAPS` is a strict leaf lock).
+pub(crate) fn has_unwired_overlap(start: u64, len: u64) -> bool {
+    if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    !find_unwired_overlapping_in(&unwired, start as usize, len as usize).is_empty()
+}
+
 /// Restores any unwired wraps overlapping `[start, start + len)` before a
 /// page-table cover (`pages::name_buffer` / `pages::name_holding`) exposes the
 /// range to GPU shader pointer accesses. Lock-safe under `BUILDING.read()`.
-pub(crate) fn rewrap_unwired_range(start: u64, len: u64) {
+/// Returns `true` when no still-unwired range overlaps `[start, start + len)`
+/// after restoration (either restored or pruned as decommitted/superseded),
+/// and `false` if Metal refused a re-wrap so callers keep coverage retryable.
+pub(crate) fn rewrap_unwired_range(start: u64, len: u64) -> bool {
     if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
-        return;
+        return true;
     }
     let hits = {
         let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2642,6 +2726,7 @@ pub(crate) fn rewrap_unwired_range(start: u64, len: u64) {
     for (s, _) in hits {
         let _ = try_rewrap_unwired(s as u64);
     }
+    !has_unwired_overlap(start, len)
 }
 
 fn overlaps_any_span_in(spans: &BTreeMap<(usize, usize), Wrap>, span_max: usize, start: usize, len: usize) -> bool {
@@ -2835,7 +2920,6 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let exposed2 = super::pages::exposed_or_covered_ids(&recheck_pids);
         let pinned2 = crate::descriptor::metal::live_uses_in_batch(&recheck_wids);
         let pinned_handles2 = pinned_handles_in_batch(&recheck_handles);
-        let mut unwired_ranges = Vec::new();
         for (start, len, wid) in still_ok {
             let Some(w) = map.get(&start) else { continue };
             if w.id.is_some_and(|id| exposed2.contains(&id))
@@ -2844,31 +2928,32 @@ fn evict_cold_unexposed_wraps(frame: u64) {
             {
                 continue;
             }
-            if let Some(w) = map.remove(&start) {
-                let was_lazy = w.lazy.load(Ordering::Acquire);
-                if let Some(id) = w.id {
-                    let (live, _exposed, deferred) = super::pages::unmap_deferred(
-                        id,
-                        start as u64,
-                        len as u64,
-                        false,
-                        |lo, hi| best_for_page_fast(&map, lo as usize, hi as usize),
-                    );
-                    if deferred {
-                        deferred_unmaps.push((id, start as u64, len as u64));
-                    } else if live {
-                        live_ids.push(id);
-                    }
+            let Some(w) = map.remove(&start) else { continue };
+            let Some((live, _exposed, deferred)) = super::pages::try_unmap_if_uncovered(
+                w.id,
+                start as u64,
+                len as u64,
+                |lo, hi| best_for_page_fast(&map, lo as usize, hi as usize),
+                || record_unwired(start, len),
+            ) else {
+                map.insert(start, w);
+                continue;
+            };
+            let was_lazy = w.lazy.load(Ordering::Acquire);
+            if let Some(id) = w.id {
+                if deferred {
+                    deferred_unmaps.push((id, start as u64, len as u64));
+                } else if live {
+                    live_ids.push(id);
                 }
-                if was_lazy {
-                    let _ = LAZY[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
-                    let _ = LAZY[3].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len as u64)));
-                    pass_lazy += 1;
-                }
-                pass_bytes = pass_bytes.saturating_add(len as u64);
-                unwired_ranges.push((start, len));
-                retired_handles.push(w.handle);
             }
+            if was_lazy {
+                let _ = LAZY[0].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+                let _ = LAZY[3].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len as u64)));
+                pass_lazy += 1;
+            }
+            pass_bytes = pass_bytes.saturating_add(len as u64);
+            retired_handles.push(w.handle);
         }
         if retired_handles.is_empty() {
             return;
@@ -2876,12 +2961,6 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         WRAPPED.fetch_sub(pass_bytes, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-        let mut unwired = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        for (s, l) in unwired_ranges {
-            prune_unwired_overlap_in(&mut unwired, s, l);
-            unwired.insert(s, l);
-        }
-        UNWIRED_WRAPS_LEN.store(unwired.len(), Ordering::Release);
     }
     let total_wraps = UNWIRED_TOTAL_WRAPS.fetch_add(retired_handles.len() as u64, Ordering::Relaxed) + retired_handles.len() as u64;
     let total_lazy = UNWIRED_TOTAL_LAZY.fetch_add(pass_lazy, Ordering::Relaxed) + pass_lazy;
@@ -4208,5 +4287,27 @@ mod tests {
         assert_eq!(wrapped_run_end_in(&map, 0x11_8000), Some(0x14_0000));
         assert_eq!(wrapped_run_end_in(&map, 0x14_0000), None);
         assert_eq!(wrapped_run_end_in(&map, 0x15_0000), Some(0x16_0000));
+    }
+
+    #[test]
+    fn unwired_range_status_stays_false_on_failed_rewrap_and_wrapped_run_end_is_non_mutating() {
+        let base: usize = 0x7d_1000_0000;
+        let len: usize = 0x4_0000;
+        record_unwired(base, len);
+        assert!(has_unwired_overlap(base as u64, 0x1_0000));
+
+        // `wrapped_run_end` must remain non-mutating and leave unwired records intact.
+        assert_eq!(wrapped_run_end(base), None);
+        assert!(has_unwired_overlap(base as u64, len as u64));
+
+        // Without an active Metal device in unit tests, `try_rewrap_unwired` cannot
+        // restore the buffer, so `rewrap_unwired_range` must report `false` so
+        // page-table callers keep coverage retryable.
+        assert!(!rewrap_unwired_range(base as u64, len as u64));
+        assert!(has_unwired_overlap(base as u64, len as u64));
+
+        prune_unwired_overlap(base, len);
+        assert!(!has_unwired_overlap(base as u64, len as u64));
+        assert!(rewrap_unwired_range(base as u64, len as u64));
     }
 }

@@ -675,10 +675,27 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
     #[cfg(windows)]
-    super::memory::rewrap_unwired_range(start, len);
-    let mut o = owners();
-    if o.named.insert((start, len)) {
-        o.cover(start, len, 1);
+    {
+        for _ in 0..8 {
+            if !super::memory::rewrap_unwired_range(start, len) {
+                return;
+            }
+            let mut o = owners();
+            if super::memory::has_unwired_overlap(start, len) {
+                continue;
+            }
+            if o.named.insert((start, len)) {
+                o.cover(start, len, 1);
+            }
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut o = owners();
+        if o.named.insert((start, len)) {
+            o.cover(start, len, 1);
+        }
     }
 }
 
@@ -707,10 +724,27 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     }
     let start = address & !(WINDOW - 1);
     #[cfg(windows)]
-    super::memory::rewrap_unwired_range(start, WINDOW);
-    let mut o = owners();
-    if o.windows.insert(start) {
-        o.cover(start, WINDOW, 1);
+    {
+        for _ in 0..8 {
+            if !super::memory::rewrap_unwired_range(start, WINDOW) {
+                return;
+            }
+            let mut o = owners();
+            if super::memory::has_unwired_overlap(start, WINDOW) {
+                continue;
+            }
+            if o.windows.insert(start) {
+                o.cover(start, WINDOW, 1);
+            }
+            return;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut o = owners();
+        if o.windows.insert(start) {
+            o.cover(start, WINDOW, 1);
+        }
     }
 }
 
@@ -825,6 +859,57 @@ pub(crate) fn unmap_deferred(
         }
     }
     (true, was.exposed, true)
+}
+
+/// Atomically checks under `OWNERS` that `[va, va + len)` (and `id`, if any)
+/// is neither exposed, retired, nor covered by any page-table naming, then
+/// unmaps `id` (if `Some`) and invokes `on_unwired` while still holding
+/// `OWNERS`. Serializes eviction against [`name_buffer`] / [`name_holding`]
+/// so a covered page can never be left without a backing wrap.
+/// Returns `Some((was_live, was_exposed, deferred))` on commit, or `None` if
+/// the range became exposed/covered and eviction must be skipped.
+#[cfg(any(windows, test))]
+pub(crate) fn try_unmap_if_uncovered(
+    id: Option<u32>,
+    va: u64,
+    len: u64,
+    best: impl Fn(u64, u64) -> Option<(u32, u32)>,
+    on_unwired: impl FnOnce(),
+) -> Option<(bool, bool, bool)> {
+    let mut o = owners();
+    if let Some(id) = id {
+        let n = o.ids.get(id as usize).copied().flatten()?;
+        if n.exposed || n.retired {
+            return None;
+        }
+        if pages(n.va, n.len).any(|(page, _)| o.entry(page, false).is_some_and(|e| o.covered(e))) {
+            return None;
+        }
+    } else if pages(va, len).any(|(page, _)| o.entry(page, false).is_some_and(|e| o.covered(e))) {
+        return None;
+    }
+    let res = match id {
+        Some(id) => {
+            let gpu_patch = gpu_page_patch_enabled();
+            for (page, _) in pages(va, len) {
+                let Some(entry) = o.entry(page, false) else { continue };
+                if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+                    let start = page << PAGE_SHIFT;
+                    let next = best(start, start + (1 << PAGE_SHIFT))
+                        .filter(|(other, _)| o.ids.get(*other as usize).copied().flatten().is_some_and(|n| !n.retired));
+                    o.own_entry_with(entry, next, true, gpu_patch);
+                }
+            }
+            o.ids[id as usize] = None;
+            for t in o.live() {
+                t.pair(id, 0, 0);
+            }
+            (true, false, false)
+        }
+        None => (false, false, false),
+    };
+    on_unwired();
+    Some(res)
 }
 
 /// Retires a pair slot allocated by [`add_pair`], keeping its heap pair live
@@ -1350,5 +1435,86 @@ mod tests {
         o.own_entry_with(e_c, Some((3, page as u32)), false, true);
         o.cover_with(va_c, page, 1, true);
         assert!(!o.gpu_patches.contains(&e_c), "covering a regular wrap must not queue GPU patch");
+    }
+
+    #[test]
+    fn try_unmap_if_uncovered_serializes_with_coverage_and_exposure() {
+        let page = 1u64 << PAGE_SHIFT;
+        let va_free = 0x7c_1000_0000u64;
+        let va_cov = 0x7c_2000_0000u64;
+        let va_exp = 0x7c_3000_0000u64;
+
+        let id_free = added(va_free, page, 0x1000_0000, None).expect("id_free");
+        let id_cov = added(va_cov, page, 0x2000_0000, None).expect("id_cov");
+        let id_exp = added(va_exp, page, 0x3000_0000, None).expect("id_exp");
+
+        // Covering `va_cov` marks its pages covered and exposes `id_cov`.
+        name_buffer(va_cov, page);
+        {
+            let mut o = owners();
+            if let Some(Some(n)) = o.ids.get_mut(id_exp as usize) {
+                n.exposed = true;
+            }
+        }
+
+        // Covered wrap must abort eviction and not invoke `on_unwired`.
+        let mut called = false;
+        assert_eq!(try_unmap_if_uncovered(Some(id_cov), va_cov, page, |_, _| None, || called = true), None);
+        assert!(!called);
+
+        // Exposed wrap must abort eviction and not invoke `on_unwired`.
+        assert_eq!(try_unmap_if_uncovered(Some(id_exp), va_exp, page, |_, _| None, || called = true), None);
+        assert!(!called);
+
+        // `id == None` over a covered page must also abort eviction.
+        assert_eq!(try_unmap_if_uncovered(None, va_cov, page, |_, _| None, || called = true), None);
+        assert!(!called);
+
+        // Uncovered, unexposed wrap commits unmap and runs `on_unwired` atomically.
+        assert_eq!(
+            try_unmap_if_uncovered(Some(id_free), va_free, page, |_, _| None, || called = true),
+            Some((true, false, false))
+        );
+        assert!(called);
+        {
+            let o = owners();
+            assert!(o.ids[id_free as usize].is_none(), "unmapped id must be cleared");
+            assert!(o.ids[id_cov as usize].is_some(), "covered id must stay live");
+            assert!(o.ids[id_exp as usize].is_some(), "exposed id must stay live");
+        }
+
+        // Clean up global page state for other tests in the process.
+        buffer_released(va_cov, page);
+        let _ = unmap_deferred(id_cov, va_cov, page, false, |_, _| None);
+        let _ = unmap_deferred(id_exp, va_exp, page, false, |_, _| None);
+        free_ids(&[id_free, id_cov, id_exp]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn name_buffer_and_name_holding_stay_retryable_when_rewrap_fails() {
+        let page = 1u64 << PAGE_SHIFT;
+        let va_buf = 0x7c_4000_0000u64;
+        let va_win = 0x7c_5000_0000u64;
+        crate::metal::memory::record_unwired_for_test(va_buf as usize, page as usize);
+        crate::metal::memory::record_unwired_for_test(va_win as usize, WINDOW as usize);
+
+        name_buffer(va_buf, page);
+        assert!(!is_page_covered(va_buf), "name_buffer must not cover when rewrap fails");
+        name_holding(va_win, page);
+        assert!(!is_page_covered(va_win), "name_holding must not cover when rewrap fails");
+
+        crate::metal::memory::prune_unwired_for_test(va_buf as usize, page as usize);
+        crate::metal::memory::prune_unwired_for_test(va_win as usize, WINDOW as usize);
+        name_buffer(va_buf, page);
+        assert!(is_page_covered(va_buf), "name_buffer retry must cover once restored");
+        name_holding(va_win, page);
+        assert!(is_page_covered(va_win), "name_holding retry must cover once restored");
+
+        buffer_released(va_buf, page);
+        let mut o = owners();
+        if o.windows.remove(&va_win) {
+            o.cover(va_win, WINDOW, -1);
+        }
     }
 }
