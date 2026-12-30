@@ -1035,7 +1035,9 @@ measurement of time blocked on compilation.
   submissions on fatal GPU faults (`AccessRevoked` / `iogpu=11`) or repeated
   timeouts (3 in 15 s) to protect WindowServer.
 - **`WINMAC_MTL4_WAIT_SECS`** *(default `20`, range `6`–`60`)*: Bounded wait
-  before tripping the Metal 4 halt breaker on a stalled ring slot.
+  before tripping the Metal 4 halt breaker on a stalled ring slot. With
+  `WINMAC_MTL4_QUEUE_RECOVERY=1` a slot is waited for 10 s at most, and then the
+  queues are tested in place of a halt.
 - **`WINMAC_MTL4_MESH_WAR`** *(default `1`)*: Toggles an unused mesh/object
   argument-table slot before mesh draws to work around macOS 26 dirty-tracking
   issues.
@@ -1053,11 +1055,15 @@ measurement of time blocked on compilation.
   presents). A queue that macOS revoked is replaced at once. After repeated
   timeouts (3 in 15 s), or when work counts as done and never ran, WinMac first
   gives the queue a tiny job and waits up to 2 s for it: a queue that does it is
-  kept. Up to 32 replacements for each queue, then submissions halt as before.
+  kept. A new queue that does not do the job either is tested again after 1 s and
+  replaced if it still does not. A lost queue is seen to at once, also while the
+  game waits for the GPU or a submission waits for a slot: the game ends itself
+  after about 30 s without a frame.
+  Up to 32 replacements for each queue, then submissions halt as before.
   The picture can be wrong for a moment, since the lost work is not done again.
   `0` halts at the first loss. Has no effect with `WINMAC_MTL4_HALT_ON_FAULT=0`.
-  Tested on Apple family 10 (M5 Pro) only, and only with losses that were
-  forced or made up; no real loss of a queue has been seen with it.
+  Tested on Apple family 10 (M5 Pro) and 9 (M4 Pro), and only with losses that
+  were forced or made up.
 - **`WINMAC_MTL4_GPU_TRAIL`** *(default `1`)*: The GPU writes down the number of
   each submission behind its work, and WinMac remembers what the last 64 held
   (dispatches, draws, structure builds, last pipelines). After a GPU error the
