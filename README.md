@@ -100,6 +100,8 @@ shaders and runtime variants may still need work during play.
 | Automatic | `WINMAC_PREWARM=auto` | Prepare when needed, then launch |
 | Rescan before launch | `WINMAC_PREWARM=1` | Recheck the pack even if already prepared |
 | Prepare only | `WINMAC_PREWARM=only` | Recheck the pack and exit before gameplay |
+| Prepare all | `WINMAC_PREWARM=pipelines` | Also make every Metal pipeline of the pack, then exit |
+| All pipelines before launch | `WINMAC_PREWARM=full` | The same, then launch |
 | Off | `WINMAC_PREWARM=0` | Skip preparation and use existing cache entries |
 
 To prepare shaders separately, use the same graphics settings as for play.
@@ -109,8 +111,12 @@ WINMAC_PREWARM=only tools/macos/repro-native.sh "/path/to/game.exe"
 ```
 
 Closing the progress window leaves preparation running. `WINMAC_PREWARM_WINDOW=0`
-hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4). The launcher
-leaves Metal pipeline creation to gameplay.
+hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4).
+
+Automatic preparation makes the compute pipelines and leaves the graphics ones to
+gameplay, so the first drive through a new place stutters. **Prepare all**
+(WinMac.app: **Settings → Speed and memory**) makes those too. It takes a few
+minutes and about 1.7 GB of disk; `docs/tuning.md` has the numbers.
 
 When updating an existing build, rebuild the bridge before running.
 
