@@ -1,6 +1,7 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
 // WINMAC_MTL4_RT_QUEUE=1: ray tracing structures are built on a Metal 4 queue of their own, in command buffers of their own
-// ("blocks"), beside work of the main queue that needs no structure. Off unless set. Included by mtl4-cmd-state.h; used by mtl4-cmd-submit.h, under submit_lock unless said otherwise.
+// ("blocks"), beside work of the main queue that needs no structure. Off unless set; play-main-mac.sh sets it with hardware
+// rays, on every Apple family. Included by mtl4-cmd-state.h; used by mtl4-cmd-submit.h, under submit_lock unless said otherwise.
 //
 //   main queue   ... skinning, copies of positions | work that needs no structure ...  | waits for the block | first ray program
 //   ray queue                                      | waits for all that is in front    | block |
@@ -58,6 +59,7 @@ static int rq_asked(void)
 static __thread int rq_plain_program;    // what this thread converted last traces no rays
 static _Atomic int rq_draws_trace;       // a program that draws traces rays, or nothing is known of it: passes wait for blocks
 static const char rq_plain_key = 0;      // associated object of a compute pipeline that traces no rays
+static int rs_way(void);                 // ray-start.h
 
 // The converter's reflection of a program, nil without one.
 static void rq_program(NSString *json)
@@ -1017,11 +1019,15 @@ static void rq_tend(void)
 // Once, before the main queue gets anything.
 static void rq_start(void) API_AVAILABLE(macos(26.0))
 {
-    if (!rq_asked()) return;
+    const int blocks = rq_asked(), turns = qg_turns();
+    if (!blocks && !turns) return;
     if (!qg_start()) {
-        fprintf(stderr, "winmac_metal: mtl4 gate: could not be made; WINMAC_MTL4_RT_QUEUE is off\n");
+        fprintf(stderr, "winmac_metal: mtl4 gate: could not be made; WINMAC_MTL4_RT_QUEUE and WINMAC_MTL4_TURNS are off\n");
         return;
     }
+    if (turns) fprintf(stderr, "winmac_metal: WINMAC_MTL4_TURNS=%d: %s goes to the main queue when the one before it is done\n", turns,
+                       turns == 1 ? "a command buffer" : "a command buffer that traces rays, and each of the two after it,");
+    if (!blocks) return;
     id<MTLFence> f = [device newFence];
     rq_zeros = [device newBufferWithLength:65536 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     rq_reports = dispatch_queue_create("winmac.ray-blocks", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));

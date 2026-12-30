@@ -1,6 +1,6 @@
 #!/bin/sh
-# The second queue for ray tracing structures (tools/metal/bridge/ray-queue.h) and the gate in front of the queues
-# (queue-gate.h), with the whole bridge and a small scene of its own:
+# The second queue for ray tracing structures (tools/metal/bridge/ray-queue.h), the gate in front of the queues (queue-gate.h) and
+# what ray programs start behind (ray-start.h), with the whole bridge and a small scene of its own:
 # 1. every hit of 120 frames is the one of a run that builds on the main queue, with each switch that changes when builds run;
 # 2. with the main queue given up in the middle the hits stay the same or end;
 # 3. a block that never ends or ends with an error is played (nothing is really lost): from there on rays hit nothing, and never
@@ -340,6 +340,11 @@ scene plain WINMAC_MTL4_RT_QUEUE=0
 grep -q ', 0 blocks,' "$TMP/plain.out" || fail plain "there were blocks without the switch"
 same queue $Q
 grep -q ', 0 blocks,' "$TMP/queue.out" && fail queue "there were no blocks"
+same turns1 $Q WINMAC_MTL4_TURNS=1
+same turns2 $Q WINMAC_MTL4_TURNS=2
+same turns-alone WINMAC_MTL4_TURNS=2
+for way in 5 6 8; do same "start$way" $Q WINMAC_MTL4_RAY_START=$way; done
+same start-alone WINMAC_MTL4_RAY_START=6 WINMAC_MTL4_RAY_START_AFTER_ERROR=8
 same early $Q WINMAC_MTL4_EARLY_COMMIT=0.05
 same no-overlap $Q WINMAC_METAL_RT_OVERLAP=0
 same split $Q WINMAC_MTL4_RT_SPLIT=1 WINMAC_METAL_GPU_TIMES=2
@@ -349,6 +354,6 @@ scene given-up $Q SCENE_GIVE_UP=$((FRAMES / 2))
 grep -q 'mtl4 main queue replaced.*macOS revoked it' "$TMP/given-up.log" || fail given-up "the main queue was not given up"
 "$TMP/scene" compare "$TMP/given-up" "$TMP/plain" either > "$TMP/said" || { cat "$TMP/said"; fail given-up "something was traced that was not built"; }
 lost stopped $Q WINMAC_MTL4_TEST_RAY_QUEUE=$((FRAMES / 2))
-lost error $Q WINMAC_MTL4_TEST_RAY_QUEUE=$((FRAMES / 2)):error
+lost error $Q WINMAC_MTL4_TEST_RAY_QUEUE=$((FRAMES / 2)):error WINMAC_MTL4_TURNS=2 WINMAC_MTL4_RAY_START=6
 lost first $Q WINMAC_MTL4_TEST_RAY_QUEUE=1:error
 echo "ray-queue.sh: ok, $FRAMES frames each; with the second queue: $(cat "$TMP/queue.out")"

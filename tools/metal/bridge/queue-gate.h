@@ -15,11 +15,15 @@
 // that is held while waiting for a row, so whoever waits for a row under submit_lock waits for something that goes on. A step
 // waits only for what was put into a row before it: the rows cannot wait for each other in a circle.
 //
-// Without the second queue every step goes straight to its queue and nothing of this is made.
+// WINMAC_MTL4_TURNS=1 (off unless set): a command buffer goes to the main queue only when the one before it is done. 2: only one
+// that traces rays, and the two after it. A GPU that stops in ray work then has nothing queued behind it that macOS takes back
+// along with it. Default 2 on Apple family 9 (M3, M4), where the GPU was seen to stop there; off elsewhere.
+//
+// With neither the second queue nor turns every step goes straight to its queue and nothing of this is made.
 
 enum { QG_MAIN, QG_RAYS, QG_ROWS };
 enum { QG_WAIT, QG_TELL, QG_HAND };
-enum { QG_ROOM = 1024, QG_NUMBERS = 1024, QG_LOOK_MS = 2 };
+enum { QG_ROOM = 1024, QG_NUMBERS = 1024, QG_LOOK_MS = 2, QG_NEAR = 2 };
 static const u64 QG_LOST_NS = 100000000ull;   // a signal that has not come so long after its command buffer was reported is lost
 static const u64 QG_LONG_NS = 12000000000ull; // macOS ends a command buffer that hangs after 10 s
 
@@ -59,6 +63,17 @@ static int rq_watch(u64 number, u64 now);                                       
 static int rq_instead(const struct qg_step *s) API_AVAILABLE(macos(26.0));         // 1: a step of the ray queue that is dealt with
 static void rq_overdue(void);                                                     // the ray queue waits too long for the main one
 static void rq_main_given_up(void);                                               // for mtl4-lifeline.h, submit_lock held
+
+static int qg_turns(void)
+{
+    static int turns = -1;
+    if (turns < 0) {
+        const char *e = getenv("WINMAC_MTL4_TURNS");
+        const int n = e ? atoi(e) : 0;
+        turns = n < 0 ? 0 : n > 2 ? 2 : n;
+    }
+    return turns;
+}
 
 // Command buffer `n` of a queue is done. Reports can come out of order.
 static void qg_came(int side, u64 n)
@@ -261,6 +276,9 @@ static void qg_follow(int row, id queue4, int side, u64 number) API_AVAILABLE(ma
                                    .event = qg_sides[side].done, .value = number });
 }
 
+static int qg_traces;         // the command buffer that is being encoded for the main queue traces rays
+static int qg_near;           // so many after the last one that did take turns as well
+
 // A command buffer for the main queue.
 static void qg_hand_main(id queue4, id<MTL4CommandBuffer> cb, MTL4CommitOptions *options) API_AVAILABLE(macos(26.0))
 {
@@ -272,6 +290,10 @@ static void qg_hand_main(id queue4, id<MTL4CommandBuffer> cb, MTL4CommitOptions 
     const u64 number = ++side->given;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { (void)fb; qg_came(QG_MAIN, number); }];
     struct qg_step s = { .kind = QG_HAND, .side = -1, .queue = queue4, .what = cb, .options = options, .own = number };
+    const int turns = qg_turns();
+    if (turns == 1 || (turns == 2 && (qg_traces || qg_near > 0))) { s.side = QG_MAIN; s.number = number - 1; }
+    qg_near = qg_traces ? QG_NEAR : qg_near > 0 ? qg_near - 1 : 0;
+    qg_traces = 0;
     qg_give(QG_MAIN, s);
     qg_tell(QG_MAIN, queue4, side->done, number);
 }

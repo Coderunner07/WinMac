@@ -1084,6 +1084,18 @@ measurement of time blocked on compilation.
 - **`WINMAC_MTL4_TEST_RAY_QUEUE=<N>[:error]`** *(default `0`, off)*: For tests only. From the
   `N`th command buffer of that queue on nothing is given to it, as if macOS had stopped it; with `:error` it
   counts as failed.
+- **`WINMAC_MTL4_TURNS`** *(default `0`)*: `1` hands a command buffer to
+  the main Metal 4 queue only when the one before it is done; `2` only one that traces rays, and the two after it. A
+  GPU that stops in ray work has nothing queued behind it then that macOS takes back along with it.
+  Costs GPU idle time between them. Meant for Apple family 9 (M3, M4); run on family 10 (M5 Pro) only, and not
+  proven to help.
+- **`WINMAC_MTL4_RAY_START`** *(default `0`)*: What a program that traces rays starts behind.
+  `5`: rays are never the first work of an encoder, nor right behind a barrier for memory with two addresses; a
+  tiny program goes ahead. `6`: an encoder that began with something else also ends before
+  them. `8`: what runs right ahead of them also takes some time. Each only adds waiting.
+  Meant for Apple family 9 (M3, M4); run on family 10 (M5 Pro) only, and not proven to help.
+- **`WINMAC_MTL4_RAY_START_AFTER_ERROR`** *(default `0`)*: The value `WINMAC_MTL4_RAY_START`
+  takes from the first GPU error on, until the game is started again. Needs that switch set.
 - **Note on `WINMAC_METAL_GPU_TIMES` with `WINMAC_METAL4_CMD=1`:** Metal 4
   `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
   in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution

@@ -489,6 +489,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
         struct rt_write_run rt_run = {0};
+        const int ray_marks = rs_way();
+        int ray_next = 0, rs_flushed = 0; // the program in work traces rays; its last barrier wrote the caches back
+        rs_good = 0;                      // the presenter's encoders may have come between
         u64 indirect_seen = 0;
         int ok = 1;
         u64 at = 0;
@@ -533,6 +536,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             fg_draw_writes = 0; fg_draw_rev_z = -1; \
         } \
         mtl4_last_was_render = 1; \
+        rs_good = 0; \
         if (gt4_heap && gt_cur) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
@@ -550,6 +554,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         mtl4_alias_due = mtl4_alias_due_cpass = 1; \
         mtl4_rfence_armed = 0; \
         mtl4_last_was_render = 0; \
+        rs_good = rs_own; rs_own = 0; \
         if (gt4_heap && gt_cur) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
@@ -574,6 +579,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (!ce4) { ok = 0; break; } \
         barrier_chains_reset(); \
         alias_opened_at = at; \
+        rs_own = 0; rs_flushed = 0; \
         [ce4 setArgumentTable:at_c]; \
         [ce4 waitForFence:mtl4_fence beforeEncoderStages:M4_CE_ALL3]; \
         if (mtl4_rfence_armed) [ce4 waitForFence:mtl4_rfence beforeEncoderStages:M4_CE_ALL3]; \
@@ -601,6 +607,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [ce4 barrierAfterEncoderStages:_w \
                    beforeEncoderStages:MTLStageDispatch \
                      visibilityOptions:_v]; \
+        rs_flushed = (_v & MTL4VisibilityOptionResourceAlias) != 0; \
         if (ce4_bar_disp && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
         ce4_bar_disp = 0; ce4_vis_disp = 0; \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
@@ -747,6 +754,39 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         rq_join(rq->why); \
     } \
 } while (0)
+// ray-start.h, in front of a program: with rays the open encoder must have begun with rays too. What is encoded next opens one.
+#define M4_RAY_PART(pipe) do { \
+    ray_next = 0; \
+    if ((ray_marks || qg_turns() == 2) && !rq_is_plain(pipe)) { \
+        qg_traces = 1; \
+        ray_next = ray_marks; \
+        if (ray_marks >= 6 && !(ce4 && rs_own)) { \
+            if (ray_marks == 8 && (ce4 || !rs_good)) { \
+                M4_OPEN_CE4(); \
+                if (!ok) break; \
+                const int _long = rs_step(ce4, at_c, 1); \
+                ce4_stages_dirty |= MTLStageDispatch; \
+                M4_END_CE4(); \
+                rs_good = _long; \
+            } else if (ce4) { \
+                M4_END_CE4(); \
+            } \
+        } \
+    } \
+} while (0)
+// The same, behind all barriers of the program and before its pipeline is set.
+#define M4_RAY_START() do { \
+    if (ray_next) { \
+        const int _first = alias_opened_at == at; \
+        if ((_first || rs_flushed) && rs_step(ce4, at_c, 0)) { \
+            [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch \
+                         visibilityOptions:MTL4VisibilityOptionDevice]; \
+            cur_cpipe = 0; \
+        } \
+        if (_first) rs_own = 1; \
+    } \
+    ray_next = 0; rs_flushed = 0; \
+} while (0)
 
         // WINMAC_MTL4_EARLY_COMMIT: after so long of encoding, the part so far is committed at the next render pass or
         // barrier (or where no encoder is open) and the rest goes on in the next ring slot, so the GPU starts while the
@@ -819,6 +859,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
                 M4_GT_OWN(o[0]);
+                M4_RAY_PART(o[0]);
+                if (!ok) break;
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
@@ -842,6 +884,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                     gt_cur->calls++;
                 }
+                M4_RAY_START();
                 M4_ALIAS_BEFORE(o[0]);
                 if (cur_cpipe != o[0]) {
                     [ce4 setComputePipelineState:OBJ(o[0])];
@@ -1172,6 +1215,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     M4_GT_OWN(o[8]);
+                    M4_RAY_PART(o[8]);
+                    if (!ok) break;
                     M4_PREP_DISPATCH();
                     if (!ok) break;
                     int drained = just_drained;
@@ -1302,6 +1347,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (profile_cpu && serial_compute == 2) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
+                    M4_RAY_START();
                     M4_ALIAS_BEFORE(o[8]);
                     if (cur_cpipe != o[8]) {
                         [ce4 setComputePipelineState:OBJ(o[8])];
@@ -3828,6 +3874,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_MESH_DIRTY_WAR
 #undef M4_FLUSH_MID_CB
 #undef M4_RAY_JOIN
+#undef M4_RAY_PART
+#undef M4_RAY_START
 }
 
 static NTSTATUS submit_mtl4(struct submit_args *a)

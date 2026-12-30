@@ -325,6 +325,8 @@ static int mtl4_first_replacement_fault(int is_disp, uint32_t gen)
     return 0;
 }
 
+static void rs_note_error(void); // ray-start.h
+
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
@@ -338,6 +340,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     long iogpu = mtl4_iogpu_err_code(err, 0);
     // Innocent victim of an earlier fault does not count toward halt budget.
     if (iogpu == 5) return 0;
+    rs_note_error();
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
     int first = cur_gen > 1 && m4q_notes_on() && mtl4_first_replacement_fault(is_disp, cur_gen);
@@ -853,6 +856,8 @@ static int mtl4_rt_sizes_try(
     return 0;
 }
 
+static id mtl4_make_arg_table(NSUInteger bufs, NSUInteger texs, NSUInteger samps, BOOL strides) API_AVAILABLE(macos(26.0));
+#include "ray-start.h"
 #include "ray-queue.h"
 
 // --- MTL4CounterHeap pool (feeds WINMAC_METAL_GPU_TIMES=1..4) ---
