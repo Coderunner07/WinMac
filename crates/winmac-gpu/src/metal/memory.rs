@@ -425,6 +425,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             let ok = try_rewrap_unwired(probe as u64);
             map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
             if !ok {
+                note_miss();
                 break;
             }
             rewrapped_any = true;
@@ -453,6 +454,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 let ok = try_rewrap_unwired(prev_byte as u64);
                 map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
                 if !ok {
+                    note_miss();
                     break;
                 }
                 rewrapped_any = true;
@@ -2690,6 +2692,33 @@ fn record_unwired(start: usize, len: usize) {
 }
 
 #[cfg(test)]
+static FORCE_REWRAP_REFUSE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static REWRAP_REFUSE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct ForceRewrapRefuseGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ForceRewrapRefuseGuard {
+    fn drop(&mut self) {
+        FORCE_REWRAP_REFUSE.store(false, Ordering::Release);
+    }
+}
+
+/// Forces `try_rewrap_unwired` to report a Metal wrap refusal until the
+/// returned guard drops, making refusal tests deterministic whether or not a
+/// Metal bridge is loaded.
+#[cfg(test)]
+pub(crate) fn force_rewrap_refuse_for_test() -> ForceRewrapRefuseGuard {
+    let lock = REWRAP_REFUSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FORCE_REWRAP_REFUSE.store(true, Ordering::Release);
+    ForceRewrapRefuseGuard { _lock: lock }
+}
+
+#[cfg(test)]
 pub(crate) fn record_unwired_for_test(start: usize, len: usize) {
     record_unwired(start, len);
 }
@@ -3068,9 +3097,6 @@ fn try_rewrap_unwired(va: u64) -> bool {
     let Some((orig_s, orig_l)) = find_unwired_covering(va as usize) else {
         return false;
     };
-    let Some(m) = super::metal() else {
-        return false;
-    };
     let orig_e = orig_s.saturating_add(orig_l);
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -3079,6 +3105,7 @@ fn try_rewrap_unwired(va: u64) -> bool {
     let mut cur = orig_s;
     let mut ok = orig_l > 0 && orig_e > orig_s;
     while ok && cur < orig_e {
+        // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct safe to zero-initialize.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: query of our own address space.
         if unsafe { VirtualQuery(cur as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -3098,6 +3125,13 @@ fn try_rewrap_unwired(va: u64) -> bool {
         prune_unwired_overlap(orig_s, orig_l);
         return false;
     }
+    #[cfg(test)]
+    if FORCE_REWRAP_REFUSE.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(m) = super::metal() else {
+        return false;
+    };
     wrap_unwired_no_building_lock(m, orig_s, orig_l)
 }
 
@@ -4291,8 +4325,23 @@ mod tests {
 
     #[test]
     fn unwired_range_status_stays_false_on_failed_rewrap_and_wrapped_run_end_is_non_mutating() {
-        let base: usize = 0x7d_1000_0000;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        struct Committed(*mut std::ffi::c_void);
+        impl Drop for Committed {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `VirtualAlloc` with `MEM_RESERVE | MEM_COMMIT`.
+                    unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+                }
+            }
+        }
         let len: usize = 0x4_0000;
+        // SAFETY: allocating committed private memory for this test; freed by `Committed::drop`.
+        let mem = Committed(unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+        assert!(!mem.0.is_null(), "VirtualAlloc failed");
+        let base = mem.0 as usize;
+
+        let refuse = force_rewrap_refuse_for_test();
         record_unwired(base, len);
         assert!(has_unwired_overlap(base as u64, 0x1_0000));
 
@@ -4300,12 +4349,14 @@ mod tests {
         assert_eq!(wrapped_run_end(base), None);
         assert!(has_unwired_overlap(base as u64, len as u64));
 
-        // Without an active Metal device in unit tests, `try_rewrap_unwired` cannot
-        // restore the buffer, so `rewrap_unwired_range` must report `false` so
-        // page-table callers keep coverage retryable.
+        // With refusal forced on committed private memory, `try_rewrap_unwired`
+        // passes `VirtualQuery` and refuses restoration deterministically
+        // regardless of whether a Metal bridge is loaded, leaving `rewrap_unwired_range`
+        // returning `false` so page-table callers keep coverage retryable.
         assert!(!rewrap_unwired_range(base as u64, len as u64));
         assert!(has_unwired_overlap(base as u64, len as u64));
 
+        drop(refuse);
         prune_unwired_overlap(base, len);
         assert!(!has_unwired_overlap(base as u64, len as u64));
         assert!(rewrap_unwired_range(base as u64, len as u64));

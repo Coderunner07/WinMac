@@ -1493,9 +1493,40 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn name_buffer_and_name_holding_stay_retryable_when_rewrap_fails() {
+        struct Committed(*mut std::ffi::c_void);
+        impl Drop for Committed {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `VirtualAlloc` with `MEM_RESERVE | MEM_COMMIT`.
+                    unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+                }
+            }
+        }
+        let alloc_below_top = |hints: &[u64], bytes: usize| -> Committed {
+            for &hint in hints {
+                // SAFETY: committed private memory for this test; freed by `Committed::drop`.
+                let p = unsafe { VirtualAlloc(hint as *const _, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                if !p.is_null() && (p as u64) + (bytes as u64) <= TOP {
+                    return Committed(p);
+                }
+                if !p.is_null() {
+                    // SAFETY: release allocation that landed above `TOP`.
+                    unsafe { VirtualFree(p, 0, MEM_RELEASE) };
+                }
+            }
+            // SAFETY: fallback committed private allocation for this test.
+            let p = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!p.is_null() && (p as u64) + (bytes as u64) <= TOP, "VirtualAlloc below TOP failed");
+            Committed(p)
+        };
+
         let page = 1u64 << PAGE_SHIFT;
-        let va_buf = 0x7c_4000_0000u64;
-        let va_win = 0x7c_5000_0000u64;
+        let buf_mem = alloc_below_top(&[0x7c_4000_0000, 0x7d_4000_0000, 0x7e_4000_0000], page as usize);
+        let win_mem = alloc_below_top(&[0x7c_8000_0000, 0x7d_8000_0000, 0x7e_8000_0000], (2 * WINDOW) as usize);
+        let va_buf = buf_mem.0 as u64;
+        let va_win = ((win_mem.0 as u64) + WINDOW - 1) & !(WINDOW - 1);
+
+        let refuse = crate::metal::memory::force_rewrap_refuse_for_test();
         crate::metal::memory::record_unwired_for_test(va_buf as usize, page as usize);
         crate::metal::memory::record_unwired_for_test(va_win as usize, WINDOW as usize);
 
@@ -1504,6 +1535,7 @@ mod tests {
         name_holding(va_win, page);
         assert!(!is_page_covered(va_win), "name_holding must not cover when rewrap fails");
 
+        drop(refuse);
         crate::metal::memory::prune_unwired_for_test(va_buf as usize, page as usize);
         crate::metal::memory::prune_unwired_for_test(va_win as usize, WINDOW as usize);
         name_buffer(va_buf, page);
