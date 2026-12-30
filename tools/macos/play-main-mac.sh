@@ -407,6 +407,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_HALVES_GROUP_SKIP 1
   # Lamps don't lose their light in black squares. Applies to: Apple family 9 (M3, M4), played on an M3 Max only; 0 turns it off.
   if [ "$fg_family" = 1009 ]; then d WINMAC_CONSERVATIVE_GRID 1; fi
+  # The same without a geometry program: what sorts lamps into cells is drawn again at the corners of a cell, on 16 layers so
+  # that all cores of the GPU take part. Every Apple family; on family 9 it takes only the draws the switch above leaves
+  # out. No shader is translated again. Not yet played on any family. 0 turns each off.
+  d WINMAC_GRID_CORNERS 1;        d WINMAC_GRID_CORNER_LAYERS 16
   d WINMAC_SHADER_CLEAN 1
   # On Apple family 7 (M1 and M1 Max) add only the two measured passes, 64 and 128.
   # Families 9 and 10 keep following the shader defaults.

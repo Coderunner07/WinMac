@@ -182,7 +182,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 45
+#define ABI 46
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3985,6 +3985,7 @@ static void mtl4_fill_color_attachments(MTL4RenderPipelineColorAttachmentDescrip
 #include "cones-smooth.h"
 #include "character-graph.h"
 #include "cloud-motion.h"
+#include "grid-corners.h"
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -3993,7 +3994,9 @@ static NTSTATUS make_graphics(void *p)
     // WINMAC_METAL_BOUNDS_FOR names render programs too: every stage of this pipeline keeps its bounds checks.
     keep_bounds = (a->kind & KEEP_BOUNDS) != 0;
     int wire = (a->kind & WIRE_OVERLAY) != 0;
-    a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY | KEEP_BOUNDS);
+    const int apart = (a->kind & GRID_APART) != 0;
+    a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY | KEEP_BOUNDS | GRID_APART);
+    const NSUInteger amplify = gc_may(apart, a->kind) && [device supportsVertexAmplificationCount:2] ? 2 : 1;      // grid-corners.h
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -4096,6 +4099,7 @@ static NTSTATUS make_graphics(void *p)
                         d4.rasterizationEnabled = YES;
                         d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                         if (vdesc) d4.vertexDescriptor = vdesc;
+                        if (amplify > 1) d4.maxVertexAmplificationCount = amplify;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -4123,6 +4127,7 @@ static NTSTATUS make_graphics(void *p)
                     d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                     d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                     if (vdesc) d.vertexDescriptor = vdesc;
+                    if (amplify > 1) d.maxVertexAmplificationCount = amplify;
                     if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_RENDER)) {
                         d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_RENDER];
                         pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];

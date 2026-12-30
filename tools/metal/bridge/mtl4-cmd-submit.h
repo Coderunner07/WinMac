@@ -115,7 +115,8 @@ static MTL4RenderPassDescriptor *mtl4_new_render_pass_desc(
     pass.renderTargetWidth = (NSUInteger)o[48];
     pass.renderTargetHeight = (NSUInteger)o[49];
     pass.defaultRasterSampleCount = o[50] ? (NSUInteger)o[50] : 1;
-    if (o[51] > 1) pass.renderTargetArrayLength = (NSUInteger)o[51];
+    const int lamp_layers = gc_layers(o);               // grid-corners.h
+    if (o[51] > 1 || lamp_layers) pass.renderTargetArrayLength = lamp_layers ? (NSUInteger)lamp_layers : (NSUInteger)o[51];
     return pass;
 }
 
@@ -471,6 +472,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         NSUInteger fg_pass_w = 0, fg_pass_h = 0, fg_pass_arr = 1;
         unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
         int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
+        uint32_t lamp_layers = 0, lamp_at = 0;          // grid-corners.h: the layers of this pass, and the next one's number
         const u64 *cur_begin = NULL, *prev_begin = NULL;
         const u64 *depth_gather = NULL;
         int adj = 0, adj_bar = 0;
@@ -1753,6 +1755,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 at_r_bound[0] = 1; at_r_bound[1] = 1;
                 pass_w = o[48];
                 pass_h = o[49];
+                lamp_layers = [device supportsVertexAmplificationCount:2] ? (uint32_t)gc_layers(o) : 0; lamp_at = 0;
+                if (lamp_layers) {
+                    static int said;
+                    if (!said++) fprintf(stderr, "winmac_metal: lamps are sorted into their grid on %u layers, %llux%llu cells (WINMAC_GRID_CORNER_LAYERS)\n", lamp_layers, o[48], o[49]);
+                }
                 cur_begin = o;
                 r_draws = 0;
                 if (fg_pass_capture_enabled() && !fg_temporal_seen) {
@@ -1802,6 +1809,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             case K_VIEWPORTS: {
                 if (len < 2 || !r4 || len != 2 + 3 * o[0] || o[0] > 16) { ok = 0; break; }
+                if (lamp_layers) {
+                    // What is drawn next goes to a layer of its own (grid-corners.h): each drawing at another corner comes with this command.
+                    const MTLVertexAmplificationViewMapping next = { 0, lamp_at++ % lamp_layers };
+                    [r4 setVertexAmplificationCount:1 viewMappings:&next];
+                }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *x = o + 1 + 3 * i;
                     cur_vps[i] = (MTLViewport){

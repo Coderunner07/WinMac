@@ -1784,6 +1784,21 @@ impl Recording {
         if layer { self.pass_rain.push(kept) } else { self.pass_wires.push(kept) }
     }
 
+    /// `WINMAC_GRID_CORNERS`: after a draw of `p` without a geometry program, which `emit` recorded, the same at the four
+    /// corners of a cell, where it sorts into cells (`crate::grid_corners`). Call right after the draw.
+    #[inline]
+    fn draw_corners(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
+        if !p.corners || self.viewports.is_empty() {
+            return;
+        }
+        for (x, y) in crate::grid_corners::CORNERS {
+            self.current.stream.viewports(&crate::metal::rain_layer::moved(&self.viewports, x, y));
+            emit(&mut self.current.stream);
+        }
+        // The next draw sets the title's own again (and gets a layer of its own, tools/metal/bridge/grid-corners.h).
+        self.pass_vp_dirty = true;
+    }
+
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
@@ -2624,6 +2639,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                     if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
+                    r.draw_corners(p, &emit);
                 }
             }
         }
@@ -2664,6 +2680,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
+                    r.draw_corners(p, &emit);
                 }
             }
         }
@@ -2679,6 +2696,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             if !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
             }
+            r.draw_corners(p, &emit);
         }
     });
 }
@@ -4504,6 +4522,7 @@ impl Recording {
         }
         if geometry.is_none() {
             self.keep_draw(p, &emit, layer);
+            self.draw_corners(p, &emit);
         }
         true
     }

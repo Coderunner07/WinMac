@@ -64,6 +64,10 @@ mod cloud_motion;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod cloud_program;
 
+// mac: `WINMAC_GRID_CORNERS`, off by default. Plain std but for a signature it reads, so its tests run everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+mod grid_corners;
+
 /// The game window's base caption: the version, and the Git revision that `tools/macos/winmac.sh` passes in
 /// `WINMAC_REVISION`. Read at run time, not built in: a built-in revision made every commit rebuild and relink
 /// the whole game (a single-threaded fat-LTO link of several minutes).
