@@ -192,7 +192,7 @@ static id<MTLSharedEvent> event;
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
-static int mfx_fg_enabled;
+static _Atomic int mfx_fg_enabled; // also read by a late look at the window (refit_layer)
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
