@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # AMD Redstone in the Metal 4 presenter (tools/metal/bridge/fg-redstone.h, fg-late.h, mtl4-fx.h), with the whole bridge in one file, a network of the
-# test's own that mixes two pictures half and half (redstone-stub.h) and a layer without a window. The bridge gets what a title sends: an upscale
+# test's own that mixes two pictures half and half (redstone-stub.sh) and a layer without a window. The bridge gets what a title sends: an upscale
 # with depth and motion, a picture of one colour, a HUD in a plane of its own, a present. What it gives to the window is read back. What has to hold: the
 # title's own pictures all come, once and in their order; one ahead of them lies between its two; the HUD has its own colour in both; nothing
 # is black and nothing stalls, whatever the network does; MetalFX makes the pictures where Redstone cannot, and F10 changes between them.
@@ -10,6 +10,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/winmac-redstone-present.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+sh "$ROOT/tools/macos/tests/redstone-stub.sh" > "$TMP/redstone-stub.h"
 sed -n '/^cat > "\$out\/winmac-family.h" <<.HEADER.$/,/^HEADER$/p' "$ROOT/tools/macos/metal-bridge.sh" | sed '1d;$d' > "$TMP/winmac-family.h"
 {
     sed -n '/^#import <AppKit\/AppKit.h>/,/^OBJC$/p' "$ROOT/tools/macos/metal-bridge.sh" | sed '$d'
@@ -349,7 +350,7 @@ int main(void)
 OBJC
 } > "$TMP/test.m"
 /usr/bin/clang -include "$TMP/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
-    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$ROOT/tools/macos/tests" -I"$ROOT" \
+    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$TMP" -I"$ROOT" \
     -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
     -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/test"
 run() {

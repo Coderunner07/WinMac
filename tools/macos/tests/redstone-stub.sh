@@ -1,3 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Not a test: prints the stand-in for AMD's network that redstone-handover.sh and redstone-present.sh are built with.
+cat <<'OBJC'
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A stand-in for AMD's network behind the functions of tools/metal/bridge/redstone.h, for tests: it mixes the two pictures half and half.
 // It keeps the rules the real one has: `before` is the `now` of the last call, a fresh start gives no picture, the acts come in their order.
@@ -139,3 +143,4 @@ int redstone_times(id<MTLCommandBuffer> cb, struct redstone_ahead *a, float t, i
 }
 float redstone_camera_share(void) { return 1; }
 const char *redstone_way(void) { return "the stand-in"; }
+OBJC
