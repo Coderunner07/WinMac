@@ -3134,6 +3134,9 @@ static _Atomic u64 tex_heap_free_gen = 1;
 #include "view-pool.h"
 
 static void conc_drop(u64 handle);
+static void rq_top_forget(u64 handle); // ray-queue.h, as the next two
+static void rq_program(NSString *json);
+static void rq_pipeline(id pipeline);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
@@ -3141,6 +3144,7 @@ static NTSTATUS release_handle(void *p)
     conc_drop(a->handle);
     (void)ps_take(a->handle);
     alias_forget(a->handle);
+    rq_top_forget(a->handle);
     shadowRelease(a->handle);
     pass_reuse_release(a->handle);
     @autoreleasepool {
@@ -3639,6 +3643,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         }
     }
     ir_inflight_release(key, owns_inflight);
+    rq_program(reflected);
 
     if (json) *json = reflected;
     NSError *error = nil;
@@ -3886,6 +3891,7 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        rq_pipeline(pipeline);
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                              a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;

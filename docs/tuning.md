@@ -1070,6 +1070,20 @@ measurement of time blocked on compilation.
   Replaces the main queue once, after `N` submissions, also with
   `WINMAC_MTL4_QUEUE_RECOVERY=0`; look for `mtl4 main queue replaced` in the log.
   Tested on Apple family 10 (M5 Pro) only.
+- **`WINMAC_MTL4_RT_QUEUE`** *(default `0`)*: With `RAYS=1`, ray tracing structures are built
+  on a third Metal 4 queue, beside render passes and programs that trace no rays; ray programs
+  wait for them. Bottom levels are built from the copies of their triangles that
+  `WINMAC_METAL_RT_POSITIONS_MB` keeps, so the game may write its own memory again meanwhile. One
+  without a copy, and calls that ask for a structure's size, win nothing. What the queue
+  did stands in the log once a minute (`mtl4 ray queue:`). Its GPU time is in that line only: neither the
+  counter's GPU time nor `WINMAC_METAL_GPU_TIMES` has it, so compare frame rates. If the GPU loses
+  a build, rays hit nothing until the game is started again (`mtl4 ray queue given up`), since a ray
+  in a structure that was never built can hang the GPU. `0` turns it off.
+  Applies to every Apple family with hardware rays; tested on family 10 (M5 Pro) only, with a small scene of its own
+  (`tools/macos/tests/ray-queue.sh`), and a real loss was never seen.
+- **`WINMAC_MTL4_TEST_RAY_QUEUE=<N>[:error]`** *(default `0`, off)*: For tests only. From the
+  `N`th command buffer of that queue on nothing is given to it, as if macOS had stopped it; with `:error` it
+  counts as failed.
 - **Note on `WINMAC_METAL_GPU_TIMES` with `WINMAC_METAL4_CMD=1`:** Metal 4
   `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
   in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution
