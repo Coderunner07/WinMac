@@ -115,6 +115,8 @@ static std::string shorter(std::string s) { return s.rfind("Redstone ", 0) == 0 
 @property(strong) id device;
 @end
 
+static const void *in_place = nullptr;          // what the last buffer without a copy of its own lies in, and what is called when it is gone
+static void (^in_place_free)(void *, NSUInteger) = nil;
 // A chip of family `family`. Texts with the word BROKEN are not compiled, programs with narrow in their name run 16 wide.
 @interface Chip : NSObject { @public int family, broken_check, fails; NSMutableArray *sources; NSMutableSet *macros; }
 @end
@@ -138,6 +140,7 @@ static std::string shorter(std::string s) { return s.rfind("Redstone ", 0) == 0 
 }
 - (id)newComputePipelineStateWithFunction:(Thing *)f error:(NSError **)e { (void)e; Thing *p = [Thing new]; p.label = f.label; p.threadExecutionWidth = [f.label containsString:@"narrow"] ? 16 : 32; p.maxTotalThreadsPerThreadgroup = 1024; return p; }
 - (id)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o { Thing *b = [Thing new]; b.device = self; b.length = n; b.label = @"plain"; if (!(o & MTLResourceStorageModePrivate)) b.data = [NSMutableData dataWithLength:n]; return b; }
+- (id)newBufferWithBytesNoCopy:(void *)p length:(NSUInteger)n options:(MTLResourceOptions)o deallocator:(void (^)(void *, NSUInteger))gone { (void)o; Thing *b = [Thing new]; b.device = self; b.length = n; in_place = p; in_place_free = gone; return b; }
 - (id)newBufferWithBytes:(const void *)p length:(NSUInteger)n options:(MTLResourceOptions)o { Thing *b = [self newBufferWithLength:n options:o]; memcpy(b.contents, p, n); b.label = @"const"; return b; }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d { Thing *t = [Thing new]; t.device = self; t.width = d.width; t.height = d.height; t.pixelFormat = d.pixelFormat; t.textureType = d.textureType; t.usage = d.usage; t.storageMode = d.storageMode; return t; }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)n { return s && !n && d.pixelFormat == MTLPixelFormatR16Float && d.storageMode == MTLStorageModeShared ? [self newTextureWithDescriptor:d] : nil; }
@@ -475,6 +478,19 @@ int main(int argc, char **argv)
             make_below(three()); [c->sources removeAllObjects];
             is(rs_neural_open(net, folder, below(), fields, why, sizeof why) && rs_neural(net) && c->sources.count == 1, std::string("the acts are opened, and only their own text is compiled: ") + why);
             is(!rs_neural_open(net, folder, below(), fields, why, sizeof why), "not twice");
+            {   // The weights as the file itself, for a net that only needs them now and then
+                id<MTLBuffer> copy = net->buffers[0];
+                NSString *const file = [folder stringByAppendingPathComponent:@"net.bin"];
+                NSData *const good = [NSData dataWithContentsOfFile:file];
+                NSMutableData *other = [good mutableCopy]; static_cast<char *>(other.mutableBytes)[7] ^= 1;
+                [other writeToFile:file atomically:YES];
+                why[0] = 0; is(!rs_weights_later(net, folder, why, sizeof why) && strstr(why, "net.bin is not the file") && net->buffers[0] == copy, std::string("a changed file: the net keeps its copy: ") + why);
+                [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+                why[0] = 0; is(!rs_weights_later(net, folder, why, sizeof why) && strstr(why, "net.bin is not there") && net->buffers[0] == copy, std::string("no file: ") + why);
+                [good writeToFile:file atomically:YES];
+                why[0] = 0; is(rs_weights_later(net, folder, why, sizeof why) && net->buffers[0] != copy && !why[0], std::string("the file in place of the copy: ") + why);
+                is(net->buffers[0].length == size_t(getpagesize()) && uintptr_t(in_place) % size_t(getpagesize()) == 0 && in_place_free && !memcmp(in_place, good.bytes, good.length), "whole pages, and the file is in them");
+            }
 
             act(1, -1, "act 1 before act 0");
             act(0, 0, "the first picture begins a history");

@@ -365,6 +365,8 @@ void open_engine(Pictures &with)
         char wrong[400] = "";
         if (!rs_neural_open(with.net, @(folder.c_str()), @(files.c_str()), surfaces, wrong, sizeof wrong)) { why = wrong[0] ? wrong : "no reason given"; with.engine = nullptr; }
         with.takes = tested_takes(files);
+        if (rs_neural(with.net) && on_m5() && !rs_weights_later(with.net, @(folder.c_str()), wrong, sizeof wrong))
+            fprintf(stderr, "winmac_metal: AMD Redstone keeps the weights of the graphics chip in memory: %s\n", wrong);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
     if (rs_neural(with.net)) fprintf(stderr, "winmac_metal: AMD Redstone's networks for %s are on the Neural Engine, opened in %.0f ms\n", size.c_str(), ms);

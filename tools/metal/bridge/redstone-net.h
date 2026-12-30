@@ -18,6 +18,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <vector>
 
 struct RSNet;
@@ -403,10 +405,10 @@ struct Shown {
 struct Folder {
     NSString *path = nil;
     std::map<std::string, std::string> sums;
-    static NSData *read(NSString *file, size_t most)
+    static NSData *read(NSString *file, size_t most, bool mapped = false)
     {
         NSNumber *size = [NSFileManager.defaultManager attributesOfItemAtPath:file.stringByResolvingSymlinksInPath error:nil][NSFileSize];
-        return size && size.unsignedLongLongValue <= most ? [NSData dataWithContentsOfFile:file] : nil;
+        return size && size.unsignedLongLongValue <= most ? [NSData dataWithContentsOfFile:file options:mapped ? NSDataReadingMappedAlways : 0 error:nil] : nil;
     }
     bool open(NSString *folder, std::string &why)
     {
@@ -421,11 +423,12 @@ struct Folder {
         why = r.wrong;
         return r.good();
     }
-    NSData *get(const std::string &name, std::string &why) const
+    // Mapped, it is the file itself: macOS reads the pages that are looked at, and may let go of them again.
+    NSData *get(const std::string &name, std::string &why, bool mapped = false) const
     {
         const auto sum = sums.find(name);
         if (sum == sums.end()) { why = name + " has no sum in redstone.json"; return nil; }
-        NSData *data = read([path stringByAppendingPathComponent:@(name.c_str())], 64 << 20);
+        NSData *data = read([path stringByAppendingPathComponent:@(name.c_str())], 64 << 20, mapped);
         if (!data.length) { why = name + " is not there or cannot be read"; return nil; }
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
         char hex[2 * sizeof digest + 1];
@@ -1024,6 +1027,29 @@ inline bool rs_neural_open(RSNet *net, NSString *redstone, NSString *folder, con
     }
 }
 inline bool rs_neural(const RSNet *net) { return net && !net->acts.steps.empty(); }
+
+// Behind rs_neural_open, for a net whose pictures go over the Neural Engine: the weights of the graphics chip's own way are then only needed when it has to step in. In place of the copy in
+// memory comes the file itself, so macOS reads them when the first such picture is made, and nothing else changes: that way stays ready, and cannot fail later. The file was held against its sum
+// here once more. install.sh puts a new folder in the place of an old one and never writes into a file, so what is mapped stays what it was. false: the net keeps its copy (`why`).
+inline bool rs_weights_later(RSNet *net, NSString *redstone, char *why, size_t n)
+{
+    using namespace rsnet;
+    @autoreleasepool {
+        std::string wrong;
+        Folder files;
+        NSData *weights = files.open(redstone, wrong) ? files.get(net->way.weights, wrong, true) : nil;
+        if (weights && weights.length != net->buffers[Weights].length) { wrong = "the weights have another size than before"; weights = nil; }
+        const size_t page = size_t(getpagesize());
+        if (weights && uintptr_t(weights.bytes) % page) { wrong = "the weights are not mapped"; weights = nil; }
+        id<MTLBuffer> b = weights ? [net->device newBufferWithBytesNoCopy:const_cast<void *>(weights.bytes) length:(weights.length + page - 1) / page * page options:MTLResourceStorageModeShared
+                                                              deallocator:^(void *, NSUInteger) { (void)weights; }] : nil;      // the block holds the file for as long as the buffer is there
+        if (!b) { say(why, n, wrong.empty() ? "the graphics chip does not take the file" : wrong); return false; }
+        b.label = @"Redstone weights";
+        madvise(const_cast<void *>(weights.bytes), weights.length, MADV_DONTNEED);      // the sum looked at all of it
+        net->buffers[Weights] = b;
+        return true;
+    }
+}
 
 // One act of a picture. Act 0 takes the place of rs_encode, with the same rules and the same answer, but the caller always hands over the last color: without it the picture begins a
 // history. The history moves on with it, so acts 1 and 2 may be left out: after a 0 there is nothing for them to show, and after a 1 when the Neural Engine is late. They may go to
