@@ -1018,23 +1018,31 @@ static BOOL present_mtl4_body_impl(
         const int ready = rs_decide(src, fg_snap_w, fg_snap_h);
         if (snap_kind == 2) {
             atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
-            if (ready && pipeline && rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, split, layered, frame_id, q4)) {
+            if (ready && pipeline && !rs_leaving && rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, split, layered, frame_id, q4)) {
                 fg_snap_w = fg_snap_h = 0;
-                present_src = rs.real;
-                made_overlay[0] = real_overlay = rs.overlay;
+                rs.asks = YES;
             }
         }
     }
+    if (!rs.asks && rs_busy()) {
+        // One without the network behind pictures that are still in the line. It is kept as well: it is shown in its turn, and the title may draw
+        // to its own texture again before that. And MetalFX has no turn yet: its way has waits between the queues, which must not meet the line.
+        atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
+        rs_taken = rl_place_free(-1, -1);
+        if (src && pipeline) rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, NO, NO, frame_id, q4);
+    }
+    if (rs.ours) {
+        present_src = rs.real;
+        made_overlay[0] = real_overlay = rs.overlay;
+        rs_lined = YES;
+    }
     static BOOL rs_was; // the picture before was Redstone's
-    if (!rs.ours) {
+    if (!rs.asks) {
         rs_forget();
         // What MetalFX has of the pictures before is old.
         if (rs_was) { atomic_store_explicit(&fg_prev_ready, 0, memory_order_release); fg_need_reset = 1; }
-        // This one is shown from the title's own texture, which must not wait behind the line until the title draws there again; and
-        // MetalFX's way has waits between the queues. So the line has to be through first.
-        if (atomic_load(&rl_under_way) && !rl_drain(0.2)) atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
     }
-    rs_was = rs.ours;
+    rs_was = rs.asks;
 
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
     if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && !rs.ours, 0)) {
@@ -1514,12 +1522,12 @@ static BOOL present_mtl4_body_impl(
     qg_tell(QG_MAIN, q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
     // So is a picture of Redstone's, and one that comes behind it while the line still has something to show.
-    const int in_turn = present_when_done() || rs.ours || atomic_load(&rl_under_way) || atomic_load(&present_line_has);
+    const int in_turn = present_when_done() || rs.ours || rs_busy();
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^leave_made)(void) = nil; // or this, when it is not shown after all
     void (^show_soon)(id<MTL4CommandQueue>) = nil, (^leave_soon)(void) = nil; // the same of one that waits for no network
+    if (rs.asks) rs_order(&rs, handoff_val, drawable, frame_id, rs_called);
     if (rs.ours) {
-        rs_order(&rs, handoff_val, drawable, frame_id, rs_called);
         if (rs.n) {
             disp_settled = YES; // drawn as it is, like the title's own (what else would mend it: see fg-redstone.h)
             fg_paced_real = 1;

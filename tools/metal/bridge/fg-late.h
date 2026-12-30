@@ -180,9 +180,12 @@ static void fl_begun(double from)
 // The copy: texel by texel, for whatever format the window has. Light of HDR and codes of any other go through as they are.
 static id<MTLRenderPipelineState> fl_program(MTLPixelFormat format)
 {
-    static NSMutableDictionary *all;
+    static NSMutableDictionary *all;                // under `lock`
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
     if (!all) all = [NSMutableDictionary new];
     id<MTLRenderPipelineState> p = all[@(format)];
+    pthread_mutex_unlock(&lock);
     if (p) return p;
     NSError *e = nil;
     id<MTLLibrary> const library = [device newLibraryWithSource:
@@ -195,8 +198,11 @@ static id<MTLRenderPipelineState> fl_program(MTLPixelFormat format)
     d.fragmentFunction = [library newFunctionWithName:@"f"];
     d.colorAttachments[0].pixelFormat = format;
     p = library ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
-    if (p) all[@(format)] = p;
-    else { static int said; if (!said++) fprintf(stderr, "winmac_metal: WINMAC_FG_LATE: no program for the window's format %lu: %s\n", (unsigned long)format, e.localizedDescription.UTF8String ?: "?"); }
+    if (p) {
+        pthread_mutex_lock(&lock);
+        all[@(format)] = p;
+        pthread_mutex_unlock(&lock);
+    } else { static int said; if (!said++) fprintf(stderr, "winmac_metal: WINMAC_FG_LATE: no program for the window's format %lu: %s\n", (unsigned long)format, e.localizedDescription.UTF8String ?: "?"); }
     return p;
 }
 static void fl_tells(WinMacLate *l, double time)
@@ -373,6 +379,27 @@ static id<CAMetalDrawable> fl_next(int row)
     l->picture = t;
     atomic_store(&fl_ever, 1);
     return (id)l;
+}
+// Whether all that went this way is with the window, or was left out.
+static int fl_over(void)
+{
+    pthread_mutex_lock(&fl_lock);
+    const int open = fl_open;
+    pthread_mutex_unlock(&fl_lock);
+    return !open;
+}
+// The program of the copy for the window's format, made in the background when it is first asked for: the first picture would wait for it. 0: not yet.
+static int fl_ready(void)
+{
+    static MTLPixelFormat asked;                    // the presenting thread's
+    static _Atomic unsigned long there;
+    const MTLPixelFormat format = layer.pixelFormat;
+    if (atomic_load(&there) == format) return 1;
+    if (asked != format) {
+        asked = format;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ if (fl_program(format)) atomic_store(&there, format); });
+    }
+    return 0;
 }
 // Until all that went this way is with the window, also what is still to be named to it. Whoever asks the window itself again comes behind them then. Not for ever: what is left after that is shown when it can be.
 static void fl_drain(void)

@@ -97,6 +97,7 @@ static struct new_buffer_args up;
 static int nr;                              // of the title's picture; its colour is level(nr)
 static int level(int n) { return 40 + n * 20 % 160; }
 static int first_of_run, seen_before, title_us = 6000;
+static double stood;                            // the longest time the title was in present() in this phase, ms
 enum { NO_HUD, OWN_PLANE, IN_PICTURE };         // the HUD: none, in a plane of its own, or drawn into the picture behind a copy of the scene (fg-ui-split.h)
 static void picture_(int with_hud)
 {
@@ -133,6 +134,7 @@ static void picture_(int with_hud)
         const u64 from = now_ns();
         present(&p);
         CHECK(p.ok, "picture %d was not presented", n);
+        if (n >= 12) stood = fmax(stood, (now_ns() - from) * 1e-6);
         CHECK(n < 12 || now_ns() - from < 500000000ull, "the title stood for %.0f ms at picture %d", (now_ns() - from) * 1e-6, n);
         usleep((useconds_t)title_us);
     }
@@ -173,7 +175,10 @@ static int looks(const char *name, int with_hud, int mixed)
 
     }
     CHECK(next == nr + 1, "%s: the last one shown is %d of %d", name, next - 1, nr);
-    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3);
+    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most, the title stood %.0f ms at most\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3, stood);
+    // Whatever changes hands: about one picture of a title of 30 a second. (With the GPU full of orders that are far too slow, two.)
+    CHECK(stood < (stub.rounds > 100000 ? 70 : 45), "%s: the title stood for %.0f ms", name, stood);
+    stood = 0;
     CHECK(gap < 0.3 || first_of_run < 12, "%s: a stall", name);     // (MetalFX's own programs are made in the first few)
     if (mixed) CHECK(metalfx <= made / 20, "%s: %d of the network's pictures are not between their two", name, metalfx);
     CHECK(!atomic_load(&stub.wrong), "%s: the network's rules were broken", name);
@@ -259,9 +264,12 @@ int main(void)
             begins(); for (int i = 0; i < 30; i++) picture_(1);
             looks("late: far too slow", 1, 0);
             stub.rounds = 50;
+            usleep(200000);
             // MetalFX, off and back: what went late is on the screen before what comes behind it.
-            f10(1); begins(); for (int i = 0; i < 40; i++) picture_(1); looks("late: F10: MetalFX", 1, 0);
-            CHECK(!rs_late && !fl_open);
+            f10(3); begins(); for (int i = 0; i < 40; i++) picture_(1); looks("late: chosen again", 1, 0);
+            f10(1); begins(); for (int i = 0; i < 40; i++) picture_(1);
+            const int made_by_metalfx = looks("late: F10: MetalFX", 1, 0) > 20;
+            CHECK(!rs_late && !fl_open && made_by_metalfx, "it is still the line's turn");
             f10(3); begins(); for (int i = 0; i < 60; i++) picture_(1); CHECK(looks("late: F10: AMD Redstone", 1, 0) > 40);
             f10(0); begins(); for (int i = 0; i < 20; i++) picture_(1); CHECK(!looks("late: F10: off", 1, 0));
             printf("redstone-present: PASS, the window asked late, %d pictures, Neural Engine %d\n", fg_pictures(), redstone_neural_asked());
