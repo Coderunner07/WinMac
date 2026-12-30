@@ -1517,18 +1517,13 @@ static BOOL present_mtl4_body_impl(
     const int in_turn = present_when_done() || rs.ours || atomic_load(&rl_under_way) || atomic_load(&present_line_has);
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^leave_made)(void) = nil; // or this, when it is not shown after all
+    void (^show_soon)(id<MTL4CommandQueue>) = nil, (^leave_soon)(void) = nil; // the same of one that waits for no network
     if (rs.ours) {
-        rs_order(&rs, handoff_val, itex != nil, frame_id, rs_called);
-        if (rs.made) {
-            disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
-            if (mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_redstone_disp")) {
-                fg_disp_ready = 1;
-                disp_out_c = rs.made;
-                disp_settled = YES; // drawn as it is, like the title's own (what else would mend it: see fg-redstone.h)
-                disp_half_dt = fmin(fmax(fg_ema_dt * 0.35, 0.004), 0.014);
-                fg_paced_real = 1;
-                fg_pace_dt = disp_half_dt;
-            } else rs.job->makes = NO;
+        rs_order(&rs, handoff_val, drawable, frame_id, rs_called);
+        if (rs.n) {
+            disp_settled = YES; // drawn as it is, like the title's own (what else would mend it: see fg-redstone.h)
+            fg_paced_real = 1;
+            fg_pace_dt = disp_half_dt = rs.gap;
         }
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
@@ -1541,9 +1536,16 @@ static BOOL present_mtl4_body_impl(
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
     int made_shown = 0;
-    __block double made_when = 0;
-    if (fg_disp_ready && itex) for (int made_i = 0; made_i < (disp_out2 ? 2 : 1); made_i++) {
-        if (made_i) {
+    if (rs.ours ? rs.n > 0 : fg_disp_ready && itex) for (int made_i = 0; made_i < (rs.ours ? rs.n : disp_out2 ? 2 : 1); made_i++) {
+        if (rs.ours) {
+            disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+            if (!mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_redstone_disp")) {
+                if (fl_is(rs.made[made_i].to)) [(WinMacLate *)(id)rs.made[made_i].to leftOut];
+                continue;
+            }
+            disp_out_c = rs.made[made_i].t;
+            itex = rs.made[made_i].to.texture;
+        } else if (made_i) {
             disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
             if (!mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_fg_disp")) break;
             disp_out_c = disp_out2;
@@ -1644,7 +1646,7 @@ static BOOL present_mtl4_body_impl(
         [at_f setTexture:(iscaled ?: disp_out_c).gpuResourceID atIndex:0];
         [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         if (a->overlay && overlay_pipeline) {
-            id<MTLTexture> ov = made_overlay[made_i] ?: OBJ(a->overlay);
+            id<MTLTexture> ov = (rs.ours ? rs.overlay : made_overlay[made_i]) ?: OBJ(a->overlay);
             if (ov) [disp_i_retain addObject:ov];
             [ienc setRenderPipelineState:over_pipe];
             [at_f setTexture:ov.gpuResourceID atIndex:0];
@@ -1673,8 +1675,10 @@ static BOOL present_mtl4_body_impl(
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
         __block u64 interp_commit_ns = now_ns();
         fg3_writes(writes);
+        id<CAMetalDrawable> made = rs.ours ? rs.made[made_i].to : drawable_interp;
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
+            fl_is_drawn(made, !fb.error);
             fg3_written(writes, fb.error != nil);
             al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
@@ -1685,7 +1689,7 @@ static BOOL present_mtl4_body_impl(
             }
             dispatch_semaphore_signal(isem);
         }];
-        if (set3 < 0 && !disp_bail_hold && spacing_enabled() && !rs.ahead) {
+        if (set3 < 0 && !disp_bail_hold && spacing_enabled() && !rs.ahead && !rs_late) {
             static BOOL was_spaced;
             if (disp_reset_fg) spacing_state = (SpacingGate){0};
             spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
@@ -1697,45 +1701,53 @@ static BOOL present_mtl4_body_impl(
                 fg_pace_dt = disp_half_dt;
             }
         }
-        if (before_fg && set3 < 0) pace_display(drawable_interp, frame_id, 1);
-        id<CAMetalDrawable> made = drawable_interp;
-        const u64 made_number = rs.job ? rs.number : 0;
-        const BOOL timed = rs.ahead != nil;
+        if (before_fg && set3 < 0 && drawable_interp) pace_display(drawable_interp, frame_id, 1);
+        const u64 made_number = rs.ours ? rs.made[made_i].number : 0;
+        const BOOL timed = rs.ahead || rs_late, of_window = made && !fl_is(made), of_redstone = rs.ours;
+        const double made_when = rs.ours ? rs.made[made_i].at : 0;
         void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
             interp_commit_ns = now_ns();
             idisp_gen = m4q_epoch(M4Q_SCREEN);
             if (made_number) [to waitForEvent:rs_event value:made_number]; // over: the line waited for it
-            if (made) [to waitForDrawable:made];
+            if (of_window) [to waitForDrawable:made];
             al_sends(frame_id, 0);
             if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
             [to commit:&cb_i4 count:1 options:iopts];
-            if (made) [to signalDrawable:made];
+            if (of_window) [to signalDrawable:made];
             const double when = made_when > 0 ? made_when : made && in_turn && !timed ? on_step_show(made, frame_id) : 0;
             if (when > 0) [made presentAtTime:when];
             else [made present];
+            if (of_redstone && !fl_counts(made)) atomic_fetch_add(&rs_seen, 1); // (one that may still be left out is counted by who shows it)
         };
         void (^show_first)(id<MTL4CommandQueue>) = show_made;
-        if (in_turn) show_made = show_first ? ^(id<MTL4CommandQueue> to) { show_first(to); show_it(to); } : show_it;
+        const BOOL is_soon = rs.quick && !made_i;
+        if (is_soon) show_soon = show_it;
+        else if (in_turn) show_made = show_first ? ^(id<MTL4CommandQueue> to) { show_first(to); show_it(to); } : show_it;
         else show_it(dq4);
-        if (rs.job) leave_made = ^{
-            if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
-            dispatch_semaphore_signal(isem);
-        };
-        else fg_note_shown();
+        if (rs.ours) {
+            void (^leave_first)(void) = leave_made;
+            void (^leave_it)(void) = ^{
+                if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
+                dispatch_semaphore_signal(isem);
+                if (!of_window) [(WinMacLate *)(id)made leftOut];
+            };
+            if (is_soon) leave_soon = leave_it;
+            else leave_made = leave_first ? ^{ leave_first(); leave_it(); } : leave_it;
+        } else fg_note_shown();
         made_shown++;
-    } else if (fg_disp_ready) {
+    } else if (fg_disp_ready && !rs.ours) {
         dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
     }
 
     // Stage 3b: real frame drawable blit on dedicated display queue dq4.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
+        void (^none)(void) = leave_made ?: ^{ };
         if (rs.ahead) {
-            rn_times(rs.ahead, rs_called, 0.004);
-            rn_send(present_line(), rs.ahead, leave_made, leave_made, ^(BOOL behind) { (void)behind; });
+            rn_send(present_line(), rs.ahead, leave_soon ? ^(BOOL well) { (void)well; leave_soon(); } : nil, none, none, ^(BOOL behind) { (void)behind; });
         } else if (rs.job) {
-            rs.job->made = ^{ leave_made(); };
-            rs.job->left = leave_made;
+            rs.job->made = none;
+            rs.job->left = none;
             rs.job->real = ^(BOOL behind) { (void)behind; };
             rl_send(present_line(), rs.job);
         } else if (show_made)
@@ -1866,8 +1878,13 @@ static BOOL present_mtl4_body_impl(
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     __block u64 real_commit_ns = now_ns();
     fg3_writes(writes);
+    rp_end bare_ends = rs.ours && !rs.job ? rs_bare(drawable, frame_id, rs_called) : nil; // no made one was wanted: the plan hears how the window does
+    const int first_order = rs_late && fl_first();
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
+        fl_is_drawn(drawable, !fb.error);
+        if (first_order) fl_begun(fb.GPUStartTime);
+        if (bare_ends) bare_ends(fb.GPUStartTime, fb.error ? 0 : fb.GPUEndTime);
         defer_unresident_drain(real_defer_unres);
         fg3_written(writes, fb.error != nil);
         al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
@@ -1891,21 +1908,15 @@ static BOOL present_mtl4_body_impl(
     u64 disp_done = ++mtl4_disp_val;
     // The next picture of Redstone's has places of its own that nobody reads any more, so the title's queue waits for nothing (redstone-line.h).
     if (!rs.ours) mtl4_disp_done_val = disp_done;
-    // Pictures that went over the Neural Engine have their times, and what comes behind one may not overtake it (fg-redstone-neural.h).
-    __block double real_when = 0;
-    if (rs.ahead) {
-        rn_times(rs.ahead, rs_called, fg_pace_dt);
-        made_when = rs.ahead->made_at;
-        real_when = rs.ahead->real_at;
-    } else if (rs.job && fg_paced_real) made_when = rn_after(0, fg_pace_dt);
-    else if (!fg_paced_real && set3 < 0) real_when = rn_after(0, 0.004);
+    // Redstone's pictures may have their times, and what comes behind one may not overtake it (fg-redstone-neural.h).
+    const double real_when = rs.n || rs.real_at > 0 ? rs.real_at : set3 < 0 && rs_choice.wanted && !fg_paced_real ? rn_alone(0.004) : 0;
     __block BOOL alone = NO; // the made picture that was to go ahead of it did not
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
-        if (drawable) [to waitForDrawable:drawable];
+        if (drawable && !fl_is(drawable)) [to waitForDrawable:drawable];
         al_sends(frame_id, 1);
         if (drawable && al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
         [to commit:&cb_r4 count:1 options:ropts];
-        if (drawable) [to signalDrawable:drawable];
+        if (drawable && !fl_is(drawable)) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
         if (real_when > 0) [drawable presentAtTime:real_when];
         else if (alone) [drawable present];
@@ -1922,17 +1933,18 @@ static BOOL present_mtl4_body_impl(
             what(to);
             pthread_mutex_unlock(&m4q_screen_commit);
         };
-        void (^made)(void) = ^{ on_screen(show_made); atomic_fetch_add(&rs_seen, 1); };
+        void (^made)(void) = ^{ if (show_made) on_screen(show_made); };
+        void (^left)(void) = ^{ if (leave_made) leave_made(); };
         void (^real)(BOOL) = ^(BOOL behind) {
             alone = !behind;
             rdisp_gen = m4q_epoch(M4Q_SCREEN);
             real_commit_ns = now_ns();
             on_screen(show);
         };
-        if (rs.ahead) rn_send(present_line(), rs.ahead, made, leave_made, real);
+        if (rs.ahead) rn_send(present_line(), rs.ahead, show_soon ? ^(BOOL well) { if (well) on_screen(show_soon); else leave_soon(); } : nil, made, left, real);
         else {
             rs.job->made = made;
-            rs.job->left = leave_made;
+            rs.job->left = left;
             rs.job->real = real;
             rl_send(present_line(), rs.job);
         }
@@ -1983,8 +1995,9 @@ static BOOL present_mtl4_body(
 static int mtl4_fx_enabled(void) { return 0; }
 static id mtl4_make_temporal_scaler(struct mfx_temporal_key key) { (void)key; return nil; }
 static void mtl4_fx_init(void) {}
-static int rs_presenting(void) { return 1; }
-static void rs_got_drawables(u64 called, u64 held) { (void)called; (void)held; }
+static int rs_presenting(int mine, int want) { (void)mine; return want; }
+static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real) { (void)asked; (void)want; (void)real; return NO; }
+static void rs_got_drawables(id<CAMetalDrawable> made, u64 held) { (void)made; (void)held; }
 static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,

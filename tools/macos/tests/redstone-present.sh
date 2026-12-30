@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# AMD Redstone in the Metal 4 presenter (tools/metal/bridge/fg-redstone.h, mtl4-fx.h), with the whole bridge in one file, a network of the
+# AMD Redstone in the Metal 4 presenter (tools/metal/bridge/fg-redstone.h, fg-late.h, mtl4-fx.h), with the whole bridge in one file, a network of the
 # test's own that mixes two pictures half and half (redstone-stub.h) and a layer without a window. The bridge gets what a title sends: an upscale
 # with depth and motion, a picture of one colour, a HUD in a plane of its own, a present. What it gives to the window is read back. What has to hold: the
 # title's own pictures all come, once and in their order; one ahead of them lies between its two; the HUD has its own colour in both; nothing
 # is black and nothing stalls, whatever the network does; MetalFX makes the pictures where Redstone cannot, and F10 changes between them.
-# macOS 26 on an Apple silicon Mac. Compiles the bridge once (about half a minute), then a few seconds of light GPU work.
+# macOS 26 on an Apple silicon Mac. Compiles the bridge once (about half a minute), then some two minutes of mostly light GPU work; its slow cases overload the GPU on purpose, so not beside a game that is timed.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/winmac-redstone-present.XXXXXX")
@@ -26,35 +26,60 @@ static void call(int n, void *a) { ((NTSTATUS (*)(void *))__wine_unix_call_funcs
 enum { IW = 128, IH = 72, W = 256, H = 144, MOST = 8192, AT = 256 };
 
 // What goes to the window: read instead of shown. `kind` 0 the drawable is presented at once, 1 at a time, 2 a while behind the one before.
-static struct { id tex; int kind; double at; } seen[MOST];
+static struct { double at, shows; } seen[MOST];
 static _Atomic int seen_n, copied_n;
 static id<MTLBuffer> pixels;
 static id<MTLSharedEvent> ready;
 static id<MTLCommandQueue> reads;
 static os_unfair_lock seen_lock = OS_UNFAIR_LOCK_INIT;
-static void look(id<CAMetalDrawable> d, int kind) API_AVAILABLE(macos(26.0))
+static const char told_key, time_key;
+static void look(id<CAMetalDrawable> d, int kind, double when) API_AVAILABLE(macos(26.0))
 {
     os_unfair_lock_lock(&seen_lock);
     const int n = atomic_fetch_add(&seen_n, 1);
     CHECK(n < MOST, "too many");
-    seen[n].kind = kind;
-    seen[n].at = now_ns() * 1e-9;
-    [(id<MTL4CommandQueue>)mtl4_disp_queue signalEvent:ready value:(u64)n + 1];
-    id<MTLCommandBuffer> cb = [reads commandBuffer];
-    [cb encodeWaitForEvent:ready value:(u64)n + 1];
+    // The screen: 120 steps a second, one picture each, 4 ms after the call at the soonest and not before its time.
+    static double last_shown;
+    const double now = seen[n].at = now_ns() * 1e-9, step = 1 / 120.0;
+    double shows = fmax(now + 0.004, last_shown + (kind == 2 ? fmax(when, step) : step) - 1e-4);
+    if (kind == 1) shows = fmax(shows, when);
+    shows = last_shown = seen[n].shows = ceil(shows / step - 1e-6) * step;
+    char thread[64] = "";
+    pthread_getname_np(pthread_self(), thread, sizeof thread);
+    const BOOL copied = !strcmp(thread, "winmac-window");      // by a queue of its own (fg-late.h): this comes behind it there
+    if (!copied) [(id<MTL4CommandQueue>)mtl4_disp_queue signalEvent:ready value:(u64)n + 1];
+    id<MTLCommandBuffer> cb = [copied ? fl_queue : reads commandBuffer];
+    if (!copied) [cb encodeWaitForEvent:ready value:(u64)n + 1];
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     id<MTLTexture> t = d.texture;
     // The middle, and the corner where the HUD is.
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(W / 2, H / 2, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:(NSUInteger)n * 2 * AT destinationBytesPerRow:AT destinationBytesPerImage:AT];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(8, 8, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:((NSUInteger)n * 2 + 1) * AT destinationBytesPerRow:AT destinationBytesPerImage:AT];
     [b endEncoding];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { CHECK(done.status == MTLCommandBufferStatusCompleted); (void)d; atomic_fetch_add(&copied_n, 1); }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { CHECK(done.status == MTLCommandBufferStatusCompleted); atomic_fetch_add(&copied_n, 1); }];
     [cb commit];
+    // The window has the picture until it shows, and then says so.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((shows - now) * 1e9)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        NSArray *all = objc_getAssociatedObject(d, &told_key);
+        objc_setAssociatedObject(d, &time_key, @(shows), OBJC_ASSOCIATION_RETAIN);
+        for (void (^h)(id<MTLDrawable>) in all) h(d);
+        objc_setAssociatedObject(d, &told_key, nil, OBJC_ASSOCIATION_RETAIN);
+    });
     os_unfair_lock_unlock(&seen_lock);
 }
-static void now_(id d, SEL s) { (void)s; if (@available(macOS 26.0, *)) look(d, 0); }
-static void at_(id d, SEL s, CFTimeInterval t) { (void)s; (void)t; if (@available(macOS 26.0, *)) look(d, 1); }
-static void behind_(id d, SEL s, CFTimeInterval t) { (void)s; (void)t; if (@available(macOS 26.0, *)) look(d, 2); }
+static void now_(id d, SEL s) { (void)s; if (@available(macOS 26.0, *)) look(d, 0, 0); }
+static void at_(id d, SEL s, CFTimeInterval t) { (void)s; if (@available(macOS 26.0, *)) look(d, 1, t); }
+static void behind_(id d, SEL s, CFTimeInterval t) { (void)s; if (@available(macOS 26.0, *)) look(d, 2, t); }
+static void hears_(id d, SEL s, id h)
+{
+    (void)s;
+    os_unfair_lock_lock(&seen_lock);
+    NSMutableArray *all = objc_getAssociatedObject(d, &told_key);
+    if (!all) objc_setAssociatedObject(d, &told_key, all = [NSMutableArray new], OBJC_ASSOCIATION_RETAIN);
+    [all addObject:[h copy]];
+    os_unfair_lock_unlock(&seen_lock);
+}
+static double time_(id d, SEL s) { (void)s; return [objc_getAssociatedObject(d, &time_key) doubleValue]; }
 
 static u64 words[4096], words_n;
 #define PUT(kind, ...) do { const u64 o_[] = { __VA_ARGS__ }; words[words_n++] = (u64)(kind) | (u64)(sizeof o_ / 8 + 1) << 16; memcpy(words + words_n, o_, sizeof o_); words_n += sizeof o_ / 8; } while (0)
@@ -116,14 +141,14 @@ static void begins(void) { first_of_run = nr + 1; }
 static int near_(int a, int b) { return abs(a - b) <= 2; }     // the scaler may be off by one
 static int looks(const char *name, int with_hud, int mixed)
 {
-    for (int i = 0; i < 2000 && (atomic_load(&rl_under_way) || atomic_load(&present_line_has)); i++) usleep(1000);
+    for (int i = 0; i < 2000 && (atomic_load(&rl_under_way) || atomic_load(&present_line_has) || fl_open); i++) usleep(1000);
     usleep(150000);
     for (int i = 0; i < 2000 && atomic_load(&copied_n) < atomic_load(&seen_n); i++) usleep(1000);
     const int all = atomic_load(&seen_n);
     CHECK(atomic_load(&copied_n) == all, "%s: a picture of the window was not read", name);
-    int next = first_of_run, made = 0, metalfx = 0;
-    double gap = 0;
-    for (int i = seen_before; i < all; i++) {
+    int next = first_of_run, made = 0, metalfx = 0, own = 0;
+    double gap = 0, uneven = 0;
+        for (int i = seen_before; i < all; i++) {
         const uint8_t *p = (const uint8_t *)pixels.contents + (NSUInteger)i * 2 * AT, *h = p + AT;
         CHECK(p[0] && p[3] == 255, "%s: picture %d of the window is black", name, i);
         if (with_hud) CHECK(near_(h[0], 10) && near_(h[1], 20) && near_(h[2], 250), "%s: the HUD of picture %d is %d %d %d", name, i, h[0], h[1], h[2]);
@@ -132,14 +157,22 @@ static int looks(const char *name, int with_hud, int mixed)
         const int sum = level(next) + level(next - 1);
         // A made one is the first of two for its number, and never the last of all.
         const int is_real = near_(p[0], level(next));
-        if (is_real && (i + 1 == all || !near_(((const uint8_t *)pixels.contents)[(NSUInteger)(i + 1) * 2 * AT], level(next)))) { next++; continue; }
-        CHECK(i + 1 < all && near_(((const uint8_t *)pixels.contents)[(NSUInteger)(i + 1) * 2 * AT], level(next)), "%s: picture %d of the window has %d; number %d should come", name, i, p[0], next);
+        if (is_real && (i + 1 == all || !near_(((const uint8_t *)pixels.contents)[(NSUInteger)(i + 1) * 2 * AT], level(next)))) {
+            // How even the pictures from the last real one to this one were on the screen.
+            const int k = i - own;
+            for (int j = own + 1; own >= seen_before && k > 1 && j <= i; j++) uneven = fmax(uneven, fabs(seen[j].shows - seen[j - 1].shows - (seen[i].shows - seen[own].shows) / k));
+            own = i;
+            next++;
+            continue;
+        }
+        const int low = level(next) < level(next - 1) ? level(next) : level(next - 1), high = level(next) + level(next - 1) - low;
+        CHECK(i + 1 < all && p[0] >= low - 2 && p[0] <= high + 2, "%s: picture %d of the window has %d; number %d should come", name, i, p[0], next);
         made++;
         if (abs(2 * p[0] - sum) > 4 || is_real) metalfx++;
 
     }
     CHECK(next == nr + 1, "%s: the last one shown is %d of %d", name, next - 1, nr);
-    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3);
+    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3);
     CHECK(gap < 0.3 || first_of_run < 12, "%s: a stall", name);     // (MetalFX's own programs are made in the first few)
     if (mixed) CHECK(metalfx <= made / 20, "%s: %d of the network's pictures are not between their two", name, metalfx);
     CHECK(!atomic_load(&stub.wrong), "%s: the network's rules were broken", name);
@@ -170,8 +203,9 @@ int main(void)
         id<CAMetalDrawable> one = [layer nextDrawable];
         CHECK(one, "the layer gives no drawable");
         Class k = object_getClass(one);
-        const struct { SEL s; IMP f; } with[3] = { { @selector(present), (IMP)now_ }, { @selector(presentAtTime:), (IMP)at_ }, { @selector(presentAfterMinimumDuration:), (IMP)behind_ } };
-        for (int i = 0; i < 3; i++) class_replaceMethod(k, with[i].s, with[i].f, method_getTypeEncoding(class_getInstanceMethod(k, with[i].s)));
+        const struct { SEL s; IMP f; } with[5] = { { @selector(present), (IMP)now_ }, { @selector(presentAtTime:), (IMP)at_ }, { @selector(presentAfterMinimumDuration:), (IMP)behind_ },
+            { @selector(addPresentedHandler:), (IMP)hears_ }, { @selector(presentedTime), (IMP)time_ } };
+        for (int i = 0; i < 5; i++) class_replaceMethod(k, with[i].s, with[i].f, method_getTypeEncoding(class_getInstanceMethod(k, with[i].s)));
         one = nil;
         up.len = 65536 * 4 * 16;
         call(16, &up);
@@ -203,6 +237,36 @@ int main(void)
         begins(); for (int i = 0; i < 150; i++) picture_(0);
         int made = looks("AMD Redstone", 0, 1);
         CHECK(made > 120, "%d made", made);
+        if (fl_asked()) {
+            // The window is asked late (fg-late.h), a title of 30 a second; the plan (redstone-pacing.h) learns the screen in the first of them.
+            atomic_store(&rp_least_ns, 8333333);
+            atomic_store(&rp_step_ns, 8333333);
+            stub.times = 1;
+            stub.neural = redstone_neural_asked();
+            stub.network_us = 4000;
+            title_us = 28000;
+            begins(); for (int i = 0; i < 120; i++) picture_(1);
+            looks("late: the plan learns", 1, 0);
+            begins(); for (int i = 0; i < 150; i++) picture_(1);
+            made = looks("late", 1, fg_pictures() < 3);
+            CHECK(made > (fg_pictures() < 3 ? 130 : 250), "%d made", made);
+            CHECK(fg_pictures() < 3 || stub.beside > 200, "%d beside the middle", stub.beside);
+            begins(); for (int i = 0; i < 90; i++) picture_(IN_PICTURE);
+            looks("late: a HUD in the picture", 1, 0);
+            // The pictures beside the middle cannot be made: the middle ones alone, or none, and all of the title's own.
+            stub.rounds = 400000;
+            begins(); for (int i = 0; i < 30; i++) picture_(1);
+            looks("late: far too slow", 1, 0);
+            stub.rounds = 50;
+            // MetalFX, off and back: what went late is on the screen before what comes behind it.
+            f10(1); begins(); for (int i = 0; i < 40; i++) picture_(1); looks("late: F10: MetalFX", 1, 0);
+            CHECK(!rs_late && !fl_open);
+            f10(3); begins(); for (int i = 0; i < 60; i++) picture_(1); CHECK(looks("late: F10: AMD Redstone", 1, 0) > 40);
+            f10(0); begins(); for (int i = 0; i < 20; i++) picture_(1); CHECK(!looks("late: F10: off", 1, 0));
+            printf("redstone-present: PASS, the window asked late, %d pictures, Neural Engine %d\n", fg_pictures(), redstone_neural_asked());
+            fflush(NULL);
+            _exit(0);
+        }
         if (redstone_neural_asked()) {
             // Both networks on the Neural Engine, played by the stand-in's sleep.
             stub.neural = 1;
@@ -292,7 +356,8 @@ run() {
     env WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_REDSTONE_FG=1 WINMAC_METAL_FPS_OVERLAY=0 WINMAC_METAL_PRESENT_FILTER=metalfx WINMAC_METALFX_FG_UI_SPLIT=1 WINMAC_METAL_NO_APP_NAP=0 "$@" "$TMP/test" 2> "$TMP/log" || { tail -40 "$TMP/log"; exit 1; }
     [ -z "${SHOW_LOG:-}" ] || grep -E 'Redstone|MetalFX makes|Validation' "$TMP/log" || true
 }
-run
-run WINMAC_REDSTONE_NEURAL=1
+run WINMAC_FG_LATE=0
+for pictures in 2 3 4; do for neural in 0 1; do run WINMAC_FG_PICTURES=$pictures WINMAC_REDSTONE_NEURAL=$neural; done; done
+run WINMAC_FG_LATE=0 WINMAC_REDSTONE_NEURAL=1
 grep -q 'computes on the graphics chip again, for 5 s' "$TMP/log" || { echo "late networks kept the pictures"; exit 1; }
 grep -q 'for good: the Neural Engine says: the test wants it' "$TMP/log" || { echo "a network that failed kept the pictures"; exit 1; }

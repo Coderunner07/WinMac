@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A made picture's way over the Neural Engine: who has it when, until when it may still be shown, and what happens if it is late. The graphics chip does its three acts (redstone-net.h), the Neural
-// Engine calculates both networks in between, and the title's own picture waits for none of it. Nothing in here knows Metal, Core ML or the window: fg-neural.h has the hands, and
+// Engine calculates both networks in between, and the title's own picture waits for none of it. Nothing in here knows Metal, Core ML or the window: fg-redstone-neural.h has the hands, and
 // tools/macos/tests/redstone-turn.sh has others and a clock of its own.
 //
 // There is one turn, for there is one set of buffers to work in:

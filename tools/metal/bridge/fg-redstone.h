@@ -14,12 +14,13 @@
 //                                              made picture as it is, so that it is neither smeared nor moved; in HDR10 by the HUD's own cover
 //   the HUD in a plane of its own (a->overlay)                          never in what the network sees, and drawn over both pictures
 //   the HUD's own motion (fg-overlay.h)                                 off: it lives in the settle step's order. Both pictures show the same HUD
-//   spacing, on-step                           on, for they go by what the window showed. Not over the Neural Engine, where a picture has
-//                                              times of its own (fg-redstone-neural.h)
-//   three pictures for one (fg-triple.h)       off: two at a third and two thirds come out of the settle step alone
+//   spacing, on-step                           only with WINMAC_FG_LATE=0 and on the GPU's own way. Else every picture has times of its own
+//                                              (fg-redstone-plan.h, fg-redstone-neural.h)
+//   three pictures for one (fg-triple.h)       off: two at a third and two thirds come out of the settle step alone. Redstone has WINMAC_FG_PICTURES
 //   WINMAC_METALFX_FG_HITCH_SKIP               off: behind a long gap the network begins a new history by itself
 #pragma once
 #include "redstone-line.h"
+#include "fg-redstone-plan.h"
 
 struct rs_texture { __strong id<MTLTexture> t; u64 is[4]; };
 struct rs_place {
@@ -31,7 +32,11 @@ struct rs_place {
 };
 // All under submit_lock.
 static struct rs_place rs_places[RL_PLACES];
-static struct rs_texture rs_out[RL_OUTS], rs_laid[RL_OUTS];
+static struct rs_texture rs_out[RL_OUTS], rs_row[RL_OUTS][2];     // the one in the middle; and those beside it, with more than one made picture ahead of a real one
+static struct rs_texture rs_laid[RL_OUTS][PLAN_MOST];              // each of them with the HUD on top
+static NSArray *rs_onto;                    // something to draw to for each made picture this one may have ahead of it: the window's, or WinMacLate
+static int rs_two = -1;                     // so many the plan wants (rp_two)
+static u64 rs_held;                         // how long the title waited for all that, ns
 static int rs_taken = -1;                   // the place with this picture's depth and motion, from the upscale to the present
 static int rs_before = -1;                  // the place of the picture before
 static BOOL rs_before_apart;                // that one has no HUD
@@ -47,12 +52,15 @@ static _Atomic int rs_seen;                 // made pictures that went to the wi
 struct rs_turn {
     BOOL ours;                              // Redstone's depth and motion are there for this picture
     int place, out;
+    int n;                                  // so many made pictures are to be shown ahead of the title's own
+    struct { __unsafe_unretained id<MTLTexture> t; __unsafe_unretained id<CAMetalDrawable> to; u64 number; double at; } made[PLAN_MOST];    // `number`: rs_event has it when that one is done; `at`: when it is to show, 0: at once
+    BOOL quick;                             // the first of them is done with the network's first act
+    double real_at, gap;                    // when the title's own is to show; 0: `gap` behind the made one, or at once without one
     BOOL apart, covered;                    // the network sees no HUD; and its cover is known
     WinMacRedHold *hold;                    // whoever draws from these textures keeps it
     WinMacRedJob *job;                      // nil: no order goes to the network, and the title's own is shown alone
     WinMacRedAhead *ahead;                  // or the picture goes over the Neural Engine, with `job` as its first act
-    id<MTLTexture> made, real, overlay;     // to be shown
-    u64 number;
+    id<MTLTexture> real, overlay;           // the title's own picture, and its HUD
 };
 
 static id<MTLTexture> rs_ensure(struct rs_texture *x, NSUInteger w, NSUInteger h, MTLPixelFormat format, MTLTextureUsage usage, NSMutableArray *keep)
@@ -212,8 +220,10 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     const u64 sent = now_ns();
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     al_sends(frame_id, 0);
+    const int first = fl_first();
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)keep; (void)writes;
+        if (first) fl_begun(fb.GPUStartTime);
         al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
         mtl4_slow_note("frame generation (the picture kept)", sent, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (fb.error) {
@@ -292,13 +302,14 @@ static BOOL rs_alike(const struct rs_place *p, const struct rs_place *b)
         && p->depth.t.width == b->depth.t.width && p->depth.t.height == b->depth.t.height;
 }
 // Encodes the network's order for this picture. `drawn`: mtl4_xev has that when the picture is kept; it was given to the title's queue
-// already. `shown`: there is a drawable for a made one. Afterwards t->job is what goes into the line, nil: nothing does; and t->made what
-// is to be shown ahead of the title's own, nil: nothing.
-static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id, u64 called)
+// already. rs_onto says for how many made ones there is something to draw to, and `real` is that of the title's own. Afterwards t->job is what
+// goes into the line, nil: nothing does; and t->made what is to be shown ahead of the title's own.
+static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64 frame_id, u64 called)
 {
     const struct rs_place *p = &rs_places[t->place];
     const int before = rs_before;
     const BOOL was_apart = rs_before_apart;
+    NSArray *const onto = rs_onto;
     rs_before = t->place;
     rs_before_apart = t->apart;
     if (!atomic_exchange(&fg_prev_ready, 1) || atomic_exchange(&rs_gap, 0)) rs_anew = 1;
@@ -314,13 +325,19 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id, u64
     t->hold = [WinMacRedHold now:t->place before:-1 out:-1];
     t->out = rl_out_free();
     // One with its HUD and one without are no pair, and neither are two of different sizes.
-    if (before < 0 || !shown || was_apart != t->apart || !rs_alike(p, &rs_places[before]) || t->out < 0 || !rs_queue || !rs_event) { rs_anew = 1; return; }
+    if (before < 0 || !onto.count || was_apart != t->apart || !rs_alike(p, &rs_places[before]) || t->out < 0 || !rs_queue || !rs_event) { rs_anew = 1; return; }
     const NSUInteger w = p->color.t.width, h = p->color.t.height;
     const MTLPixelFormat format = p->color.t.pixelFormat;
     NSMutableArray *keep = [NSMutableArray new];
     const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), laid = t->apart ? rs_ensure(&rs_laid[t->out], w, h, format, usage, keep) : nil;
-    if (!out || (t->apart && (!laid || !rs_lay_program()))) { rs_anew = 1; return; }
+    // More than one ahead of it, or one at another time than the middle, only where such pictures can be made (redstone_times_ready).
+    if (rs_late && fg_pictures() > 2 && rp_between >= 0) rp_between = redstone_times_ready(format, w, h);
+    const int most = !rs_late || rs_two < 1 ? 0 : (int)onto.count < 2 ? 1 : rp_between > 0 ? (int)onto.count : 0;
+    id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), beside[2] = { nil, nil };
+    BOOL there = out != nil && (!t->apart || rs_lay_program());
+    if (most > 1) for (int i = 0; i < 2; i++) there &= (beside[i] = rs_ensure(&rs_row[t->out][i], w, h, format, usage, keep)) != nil;
+    if (t->apart) for (int i = 0; i < (most > 1 ? most : 1); i++) there &= rs_ensure(&rs_laid[t->out][i], w, h, format, usage, keep) != nil;
+    if (!there) { rs_anew = 1; return; }
 
     id<MTLCommandBuffer> cb = [rs_queue commandBuffer];
     cb.label = @"AMD Redstone";
@@ -335,6 +352,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id, u64
     id<MTLFence> last = own;                            // behind the network's last step
     if (a) {
         for (int i = 0; i < 2; i++) a->acts[i] = [rs_queue commandBuffer];
+        a->front = dispatch_semaphore_create(0);
         last = [device newFence];
         if (!redstone_act(a->way, 1, a->acts[0], nil, why, sizeof why) || !redstone_act(a->way, 2, a->acts[1], last, why, sizeof why)) {
             redstone_let_go(a->way);
@@ -351,26 +369,105 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id, u64
     }
     if (fresh) { const unsigned broken = atomic_load(&rl_broken); rs_chain = (rs_chain > broken ? rs_chain : broken) + 1; }
     rs_anew = 0;
+
+    // The plan comes first: how far each made picture is between the two real ones is up to when it shows, and whether anybody would see it at all.
+    FGPair pair = { .many = made > 0 ? most : 0 };
+    if (made > 0 && rs_late && rs_two > 0) {
+        if (a) rn_plan(&pair, frame_id, called, rs_held, fresh);
+        else { rn_left(); rp_pair(&pair, frame_id, called, rs_held, 0, fresh, NULL); }
+    }
+    const int several = pair.planned && pair.row;       // else it is the one in the middle after all
     id<MTLCommandBuffer> const end = a ? a->acts[1] : cb;
-    if (made && laid) rs_lay(end, last, p, out, laid, t->covered);
-    t->number = ++rs_number;
-    [end encodeSignalEvent:rs_event value:t->number];
+    id<MTLSharedEvent> const event = rs_event;
+    int n = 0, used = 0;
+    static int failed;                                  // so many times in a row a picture beside the middle could not be made
+    // Adds the picture at `at` between the two, from `from`, done with `in` behind `fence_`; its HUD goes on top there as well.
+    void (^adds)(struct rs_turn *, int, id<MTLTexture>, id<MTLCommandBuffer>, id<MTLFence>) = ^(struct rs_turn *to, int as, id<MTLTexture> from, id<MTLCommandBuffer> in, id<MTLFence> fence_) {
+        id<MTLTexture> const laid = to->apart ? rs_laid[to->out][as].t : nil;
+        if (laid) rs_lay(in, fence_, p, from, laid, to->covered);
+        to->made[as].t = laid ?: from;
+        to->made[as].to = onto[(NSUInteger)as];
+    };
+    if (several && pair.quick) {
+        // The first of a row does without the networks: it is on the screen while they are at work.
+        if (redstone_times(cb, a->way, (float)pair.part[0], rs_places[before].color.t, p->color.t, nil, beside[0], own, why, sizeof why)) { adds(t, n++, beside[used++], cb, own); failed = 0; }
+        else {
+            failed++;
+            pair.quick = 0;
+            pair.n--;
+            for (int i = 0; i < pair.n; i++) { pair.at[i] = pair.at[i + 1]; pair.part[i] = pair.part[i + 1]; }
+        }
+    }
+    if (n) { t->quick = YES; t->made[0].number = ++rs_number; [cb encodeSignalEvent:event value:t->made[0].number]; }
+    if (several) {
+        for (int i = n; i < pair.n; i++) {
+            double part = pair.part[i];
+            id<MTLTexture> from = out;
+            const BOOL middle = fabs(part - 0.5) < 1e-6;
+            if (pair.many < 2 || (!middle && used > 1 && fabs(part - 0.5) < 0.2)) part = 0.5;       // both places are taken: then the one in the middle, a little beside its time
+            else if (!middle) {
+                from = used < 2 ? beside[used++] : nil;
+                const int good = from && redstone_times(end, a ? a->way : NULL, (float)part, rs_places[before].color.t, p->color.t, out, from, last, why, sizeof why);
+                failed = good ? 0 : failed + 1;
+                if (!good) continue;                    // nobody sees that one, and all else goes on
+            }
+            adds(t, n, from, end, last);
+            pair.at[n] = pair.at[i];
+            pair.part[n++] = part;
+        }
+        pair.n = n;
+        pair.made = n ? pair.at[0] : pair.real;
+        if (failed >= 6) { rp_between = -1; fprintf(stderr, "winmac_metal: AMD Redstone makes no more pictures at other times than the middle: %s\n", why); }
+    } else if (made > 0) { adds(t, 0, out, end, last); n = 1; }
+    t->n = n;
+    const u64 number = ++rs_number;
+    [end encodeSignalEvent:event value:number];
+    for (int i = t->quick; i < n; i++) t->made[i].number = number;
+
     WinMacRedHold *hold = t->hold = [WinMacRedHold now:t->place before:before out:t->out];
     if (a) for (int i = 0; i < 2; i++) [a->acts[i] addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; (void)hold; (void)keep; (void)last; }];
+
+    // When all of it is to show.
+    t->gap = rs_late && rs_two > 0 ? 0.7e-9 * atomic_load(&rp_least_ns) : fmin(fmax(fg_ema_dt * 0.35, 0.004), 0.014);
+    double until[PLAN_MOST] = { 0 };
+    pair.given = rl_now();
+    rp_end ends = nil;
+    void (^soon)(double) = nil;
+    if (made > 0 && rs_late && rs_two > 0) ends = rp_follow([onto subarrayWithRange:NSMakeRange(0, (NSUInteger)n)], real, &pair, &soon);
+    if (a) {
+        rn_times(a, called, &pair, until, t->gap);
+        for (int i = 0; i < n; i++) t->made[i].at = a->made_at[i];
+        t->real_at = a->real_at;
+    } else if (several) {
+        double at[PLAN_MOST];
+        rn_row(&pair, at, until, &t->real_at);
+        for (int i = 0; i < n; i++) t->made[i].at = at[i];
+    } else if (made > 0) {
+        t->made[0].at = rn_after(pair.planned ? plan_ask(&pair, pair.made) : 0, t->gap);
+        t->real_at = pair.planned ? rn_after(plan_ask(&pair, pair.real), t->gap) : 0;
+    }
+    for (int i = 0; several && i < n; i++) if (fl_is(t->made[i].to)) ((WinMacLate *)(id)t->made[i].to)->last = until[i];
+
     const double asked = called * 1e-9, given = rl_now();
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)hold; (void)keep; (void)own;
         // Metal calls this too for an order that is thrown away without having been handed over.
         if (done.status < MTLCommandBufferStatusCommitted) return;
         const BOOL well = done.status == MTLCommandBufferStatusCompleted;
-        al_pair_over(1, frame_id, done.GPUStartTime, done.GPUEndTime, well);
+        const double from = done.GPUStartTime, to = done.GPUEndTime;
+        al_pair_over(1, frame_id, from, to, well);
         rs_spent(done);
+        if (soon) soon(well ? to : 0);
         if (a) {
-            a->from[0] = done.GPUStartTime;
-            a->to[0] = done.GPUEndTime;
+            a->from[0] = from;
+            a->to[0] = to;
             atomic_store(&a->back[0], well ? 1 : -1);
+            dispatch_semaphore_signal(a->front);
             rn_part(a);
-        } else if (well && rn_on() && done.GPUStartTime > 0) rt_chip(&rn_turn, asked, given, done.GPUStartTime);     // what is known of the title's own work has to be of now
+            return;
+        }
+        if (ends) ends(from, well ? to : 0);
+        if (well && rn_on() && from > 0) rt_chip(&rn_turn, asked, given, from);     // what is known of the title's own work has to be of now
     }];
 
     WinMacRedJob *j = t->job = [WinMacRedJob new];
@@ -380,32 +477,71 @@ static void rs_order(struct rs_turn *t, u64 drawn, BOOL shown, u64 frame_id, u64
     // So long the title's own is held up at the most. It follows half a picture behind the made one as well, so a slow GPU shows both later.
     j->most = fmin(fmax(1.5 * fg_ema_dt, 0.05), 0.1);
     j->act = cb;
-    j->makes = made > 0;
+    j->makes = n > 0;
     j->chain = rs_chain;
     const uint32_t epoch = m4q_epoch(M4Q_MAIN);         // a queue given up raises its numbers too, for pictures that were never drawn
     j->good = ^BOOL { return m4q_epoch(M4Q_MAIN) == epoch && !atomic_load(&mtl4_gpu_halted) && !atomic_load(&mtl4_residency_released); };
     j->sends = ^{ al_sends(frame_id, 0); };
     const NSUInteger in_w = r.depth.width, in_h = r.depth.height;
     const float near_plane = fg_snap_near, far_plane = fg_snap_far, fov = fg_snap_fov;
-    void (^told)(int, double) = ^(int how, double took) { rs_tell(a != nil, how, took, w, h, (unsigned long)format, in_w, in_h, near_plane, far_plane, fov); };
-    t->made = made > 0 ? laid ?: out : nil;
+    const BOOL neural = a != nil;
+    void (^told)(int, double) = ^(int how, double took) {
+        if (!neural && how == RL_NEVER) { if (soon) soon(0); if (ends) ends(0, 0); }
+        rs_tell(neural, how, took, w, h, (unsigned long)format, in_w, in_h, near_plane, far_plane, fov);
+    };
     if (!a) { j->told = told; return; }
     a->first = j;
     a->hold = hold;
     a->told = told;
+    a->ends = ends;
     t->ahead = a;
 }
-
-// With every present, ahead of asking the window for drawables: the made ones the line has shown since the last, for the counter of this
-// thread. 0: no picture can be made ahead of this one, for the last is still on its way over the Neural Engine.
-static int rs_presenting(void)
+// The plan learns from a picture without a made one ahead of it, too: what the window does now says when to go on with them. Ahead of its commit; what comes back is to be called when its order is over.
+static rp_end rs_bare(id<CAMetalDrawable> real, u64 frame_id, u64 called)
 {
-    for (int n = atomic_exchange(&rs_seen, 0); n > 0; n--) fg_note_shown();
-    return !rs_choice.wanted || rn_free();
+    if (!rs_late || rs_two) return nil;
+    FGPair pair = { .planned = 0 };
+    rp_pair(&pair, frame_id, called, rs_held, 1, 0, NULL);
+    pair.given = rl_now();
+    return rp_follow(@[], real, &pair, NULL);
 }
+
+// With every present, ahead of asking for something to draw to: the made ones that were shown since the last, for the counter of this
+// thread; and how this one goes to the window. Returns whether a made picture can come ahead of it at all: not while the last one is still on
+// its way over the Neural Engine. `mine`: the Metal 4 presenter shows it.
 static u64 rs_called;                       // when the title called the present at work
-static void rs_got_drawables(u64 called, u64 held)
+static int rs_presenting(int mine, int want)
 {
-    rs_called = called;
-    if (rs_choice.wanted) rn_paced(called, held);
+    for (int n = atomic_exchange(&rs_seen, 0) + atomic_exchange(&fl_more, 0); n > 0; n--) fg_note_shown();
+    const BOOL late = mine && fl_asked() && rs_makes(&rs_choice);
+    if (late != rs_late) { rs_late = late; rn_anew(); if (!late) fl_drain(); }
+    rs_onto = nil;
+    rs_two = -1;
+    return want && (!rs_choice.wanted || rn_free());
+}
+// Something to draw to for a picture and all that may be made ahead of it, where the window is asked late; else NO, and the window is asked now. `real` stays nil if there is nothing.
+static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real)
+{
+    rs_called = asked;
+    if (!rs_late) return NO;
+    int bare = 0;
+    if (want) rs_two = rp_two(asked, &bare);
+    const u64 lets = fl_lets(bare);
+    const int made = !want || !rs_two ? 0 : rs_two > 1 ? rs_two : 1, all = made > 1 ? made + 1 : 2;
+    NSMutableArray *const onto = [NSMutableArray new];
+    for (int i = 0; i < made; i++) { id<CAMetalDrawable> const d = fl_next(all); if (d) [onto addObject:d]; else break; }
+    if (made > 1 && (int)onto.count < made) [onto removeAllObjects];
+    *real = fl_next(all);
+    rs_onto = onto;
+    rs_held = now_ns() - asked;
+    if (rs_choice.wanted) rn_paced(asked, rs_held - lets);
+    return YES;
+}
+// The usual way: the window has given its own.
+static void rs_got_drawables(id<CAMetalDrawable> made, u64 held)
+{
+    if (rs_late) return;
+    rs_onto = made ? @[ made ] : nil;
+    rs_held = held;
+    if (rs_choice.wanted) rn_paced(rs_called, held);
 }

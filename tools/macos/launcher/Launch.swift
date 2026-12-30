@@ -20,6 +20,7 @@ struct Option: Identifiable {
         case "WINMAC_KEYS": "On (default)"
         case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
         case "WINMAC_REDSTONE_NEURAL": "Automatic (default)"
+        case "WINMAC_FG_PICTURES": "2× (default)"
         default: "Default"
         }
     }
@@ -59,11 +60,14 @@ let generatedFrames = Option("METALFX_FG", "Frame generation", "0:Off|1:MetalFX|
     "Adds a made frame between two drawn ones, so motion looks smoother. MetalFX is Apple’s way, and recommended. AMD Redstone makes the frames with AMD’s network. At higher output sizes it costs more graphics time than MetalFX, unless the Neural Engine helps. Needs macOS 26, and FSR 4 or MetalFX temporal as the upscaler.")
 let redstoneNeural = Option("REDSTONE_NEURAL", "Neural Engine for Redstone", "0:Off",
     "Automatic lets the Neural Engine do AMD Redstone’s network, so the graphics chip has less to do. It needs Native ARM64 Wine and an M3 or newer, and is prepared for one output size at a time on Setup → AMD Redstone. Otherwise the graphics chip does all of it.")
+let redstonePictures = Option("FG_PICTURES", "Frame multiplier for Redstone", "3:Up to 3×|4:Up to 4×",
+    "How many frames AMD Redstone may show for each drawn one, as many as your screen has room for. 3× and 4× are meant for 120 Hz; at 60 Hz they change little. The game itself gets no faster, and each made frame takes some graphics time.")
 let display = [
     renderQuality,
     upscaler,
     generatedFrames,
     redstoneNeural,
+    redstonePictures,
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
@@ -595,6 +599,9 @@ struct Settings: Codable {
         if !options.contains(where: { $0.id == generatedFrames.id }) || !["3", nil].contains(values[generatedFrames.id]) || !neuralPossible {
             options.removeAll { $0.id == redstoneNeural.id }
         }
+        if !options.contains(where: { $0.id == generatedFrames.id }) || !["3", nil].contains(values[generatedFrames.id]) {
+            options.removeAll { $0.id == redstonePictures.id }
+        }
         return options
     }
 
@@ -613,6 +620,7 @@ struct Settings: Codable {
             }
             return "Turn on \(name("WINMAC_METALFX_FG")) first."
         }
+        if id == redstonePictures.id { return "Set \(generatedFrames.name) to AMD Redstone first." }
         if id == redstoneNeural.id {
             if !["3", nil].contains(values[generatedFrames.id]) || !active.contains(where: { $0.id == generatedFrames.id }) {
                 return "Set \(generatedFrames.name) to AMD Redstone first."
@@ -887,9 +895,9 @@ struct Settings: Codable {
     /// macOS gives the Neural Engine to no program under Rosetta.
     var neuralPossible: Bool { Self.neuralEngine && wineArm64 }
 
-    /// The output sizes AMD Redstone makes frames for (tools/macos/redstone/layout.py, without 1280 × 720, which the bridge refuses).
+    /// The output sizes AMD Redstone makes frames for (tools/macos/redstone/layout.py).
     static let redstoneSizes: Set = ["1920x1080", "2560x1440", "3840x2160", "1920x1200", "2560x1600", "3456x2160", "2560x1080",
-                                     "3440x1440", "3840x1600", "2304x1440", "1728x1080", "1664x936"]
+                                     "3440x1440", "3840x1600", "2304x1440", "1728x1080", "1664x936", "1280x720"]
     var outputSize: String { values["WINMAC_OUTPUT"] ?? "1920x1080" }
     /// The size to prepare the Neural Engine for, or nil where it would not be used.
     var neuralSize: String? { neuralPossible && Self.redstoneSizes.contains(outputSize) ? outputSize : nil }

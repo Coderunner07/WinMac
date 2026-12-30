@@ -424,8 +424,8 @@ struct LauncherTests {
         precondition(s.frameGenerationHint(redstone: .missing, chosen: true).hasPrefix("AMD Redstone is not installed"))
         precondition(s.frameGenerationHint(redstone: .missing, chosen: false).hasSuffix("install it on Setup → AMD Redstone."))
         precondition(s.frameGenerationHint(redstone: .ready, chosen: true) == generatedFrames.hint)
-        s.values["WINMAC_OUTPUT"] = "1280x720"
-        precondition(s.frameGenerationHint(redstone: .ready, chosen: true).hasPrefix("At 1280 × 720 MetalFX makes the frames") && s.neuralSize == nil)
+        s.values["WINMAC_OUTPUT"] = "1152x720"
+        precondition(s.frameGenerationHint(redstone: .ready, chosen: true).hasPrefix("At 1152 × 720 MetalFX makes the frames") && s.neuralSize == nil)
         s.values["WINMAC_OUTPUT"] = "2304x1440"
         precondition(s.neuralHint(.missing).hasPrefix("Not prepared for 2304 × 1440 yet") && s.neuralHint(.ready) == redstoneNeural.hint)
         // The sizes are the converter's own, without the one the bridge refuses.
@@ -435,8 +435,8 @@ struct LauncherTests {
                 let n = part.split { !$0.isNumber }.compactMap { Int($0) }
                 return n.count == 2 ? "\(n[0])x\(n[1])" : nil
             }
-        precondition(Set(sizes) == Settings.redstoneSizes.union(["1280x720"]), "\(sizes)")
-        for (size, _) in quick.first(where: { $0.id == "WINMAC_OUTPUT" })!.choices where size != "1280x720" {
+        precondition(Set(sizes) == Settings.redstoneSizes, "\(sizes)")
+        for (size, _) in quick.first(where: { $0.id == "WINMAC_OUTPUT" })!.choices {
             precondition(Settings.redstoneSizes.contains(size), size)
         }
 
