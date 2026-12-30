@@ -178,6 +178,19 @@ class Install(Base):
         self.assertTrue((self.folder/'neural/2304x1440').is_dir() and (self.folder/'mine.txt').is_file())
         self.assertIn('--neural 2304x1440', said)
 
+    def test_made_again(self):
+        """WinMac.app's Reinstall: out of its own folder, though it is good, without a download and with everything that was there"""
+        self.call('--yes')
+        self.fetched.clear()
+        (self.folder/'neural/2304x1440').mkdir(parents=True)
+        before = (self.folder/'redstone.json').stat().st_ino
+        code, said = self.call('--from', str(self.folder), '--yes')
+        self.assertEqual((code, self.fetched), (0, []), said)
+        self.assertNotEqual((self.folder/'redstone.json').stat().st_ino, before)
+        self.assertEqual((self.folder/'amd/LICENSE.txt').read_text(), 'the whole licence')
+        self.assertTrue((self.folder/'neural/2304x1440').is_dir() and (self.folder/'tool/spirv-cross').is_file())
+        self.assertEqual(self.call('--check')[0], 0)
+
     def test_damaged(self):
         self.call('--yes')
         self.fetched.clear()

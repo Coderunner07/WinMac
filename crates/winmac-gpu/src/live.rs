@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// One of the bridge's options, by its number there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Live {
-    /// MetalFX frame interpolation: 0 off, 1 on.
+    /// The pictures in between: 0 none, 1 MetalFX's, 3 AMD Redstone's (2 is the environment's choice).
+    /// The bridge answers with what it is then: 1 for a 3 without Redstone's files.
     FrameGeneration = 0,
     /// The frame-rate counter: 0 off, 1 on.
     FrameCounter = 1,

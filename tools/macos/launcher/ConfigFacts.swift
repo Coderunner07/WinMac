@@ -115,7 +115,7 @@ enum F10 {
 
     static let choices = [
         Choice(key: "upscaler", target: upscaler.id, values: same(["temporal", "spatial", "bilinear"])),
-        Choice(key: "frame_generation", target: "WINMAC_METALFX_FG", values: onOff, yields: true),
+        Choice(key: "frame_generation", target: "WINMAC_METALFX_FG", values: [("off", "0"), ("MetalFX", "1"), ("Redstone", "3")], yields: true),
         Choice(key: "frame_generation_cleanup", target: "WINMAC_METALFX_FG_CLEAN", values: onOff, yields: true),
         Choice(key: "present_filter", target: "WINMAC_METAL_PRESENT_FILTER", values: same(["nearest", "linear", "metalfx"])),
         Choice(key: "frame_counter", target: "WINMAC_METAL_FPS_OVERLAY", values: onOff),
@@ -177,7 +177,9 @@ enum F10 {
             let entry = line.trimmingCharacters(in: .whitespaces)
             guard let first = entry.first, !";#[".contains(first), let equals = entry.firstIndex(of: "=") else { continue }
             let value = entry[entry.index(after: equals)...].prefix { $0 != ";" && $0 != "#" }.trimmingCharacters(in: .whitespaces)
-            found[entry[..<equals].trimmingCharacters(in: .whitespaces)] = value.lowercased() == "default" ? nil : value
+            let key = entry[..<equals].trimmingCharacters(in: .whitespaces)
+            // An older file says "on" for the only maker of generated frames there was.
+            found[key] = value.lowercased() == "default" ? nil : key == "frame_generation" && value.lowercased() == "on" ? "MetalFX" : value
         }
         return found
     }

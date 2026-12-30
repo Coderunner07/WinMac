@@ -205,6 +205,8 @@ struct SetupGuide: View {
     // The optional FSR 4 step was put off. It stays on this page as one line and can be installed any time.
     @AppStorage("fsrSkipped") private var fsrSkipped = false
     @AppStorage("arm64Skipped") private var arm64Skipped = false
+    @AppStorage("redstoneSkipped") private var redstoneSkipped = false
+    @State private var confirmRedstone = false
 
     private var hasSource: Bool {
         fm.isReadableFile(atPath: root.appendingPathComponent("setup.sh").path)
@@ -217,7 +219,10 @@ struct SetupGuide: View {
                 setup
             } else {
                 // Also while the Wine of the settings is missing: FSR 4 belongs to the engine, which is there.
-                if (s.engineReady || !s.needsSetup) && !root.path.contains("/AppTranslocation/") { fsr }
+                if (s.engineReady || !s.needsSetup) && !root.path.contains("/AppTranslocation/") {
+                    fsr
+                    if fm.isReadableFile(atPath: root.appendingPathComponent("tools/macos/redstone/install.sh").path) { redstone }
+                }
                 if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
             }
         }
@@ -431,6 +436,129 @@ struct SetupGuide: View {
             Button("Download and install") { fsrSkipped = false; s.installFSR(); showSession() }
         } message: {
             Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v4.7 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
+        }
+    }
+
+    /// The optional AMD Redstone: another maker of generated frames beside MetalFX, which stays the default.
+    @ViewBuilder var redstone: some View {
+        let state = s.redstone
+        let tools = prerequisites?.tools
+        let action = state == .missing ? "Install" : state == .outdated ? "Update" : state == .broken ? "Repair" : "Reinstall"
+        Panel {
+            HStack {
+                Text("AMD Redstone").font(.title3.bold())
+                Text("Optional").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                if Settings.frameGeneration, state != .missing || redstoneSkipped {
+                    Button(action) { confirmRedstone = true }.disabled(s.running || tools != true)
+                }
+            }
+            if !Settings.frameGeneration {
+                Text("AMD Redstone needs macOS 26 or newer, like all frame generation.").foregroundStyle(.secondary)
+            } else if s.installingRedstone {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(Settings.redstoneStep(log: s.output)).fontWeight(.medium)
+                }
+                HStack {
+                    Text("Keep WinMac open.").font(.callout).foregroundStyle(.secondary)
+                    Button("View the log") { showSession() }.buttonStyle(.link)
+                }
+            } else {
+                if let failure = s.redstoneFailure {
+                    HStack {
+                        row(failure, false).fixedSize(horizontal: false, vertical: true)
+                        Button("View the log") { showSession() }.buttonStyle(.link)
+                    }
+                }
+                switch state {
+                case .ready:
+                    if s.redstoneChosen {
+                        row("Installed. It makes the frames of frame generation, and MetalFX steps in where it cannot.", true)
+                    } else {
+                        row("Installed. Choose AMD Redstone under Settings → Picture → Frame generation.", true)
+                        if s.settings.inactiveReason(generatedFrames.id) == nil {
+                            Button("Use AMD Redstone") { s.settings.choose(generatedFrames.id, "3") }
+                        }
+                    }
+                    neural
+                case .outdated:
+                    row("This version of WinMac prepares AMD Redstone in another way. Update it. What that needs is on this Mac already.", false)
+                case .broken:
+                    row("Some of its files are missing or changed, or it was not tested on this Mac. Repair it.", false)
+                case .missing where redstoneSkipped:
+                    Text("Skipped. MetalFX makes the frames of frame generation until you install it.").foregroundStyle(.secondary)
+                case .missing:
+                    Text("Makes the added frames of frame generation with AMD’s network instead of MetalFX. At higher output sizes it costs more graphics time than MetalFX, unless the Neural Engine helps. That needs Native ARM64 Wine and an M3 or newer. MetalFX stays the default until you choose AMD Redstone.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Installing downloads 37 MB from AMD and keeps about 35 MB in your Library folder.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if tools == false {
+                    row("Apple’s command line tools are missing. They are free, and WinMac needs them to convert AMD’s file on this Mac", false)
+                    command("xcode-select --install")
+                    Button("Check again") { revision += 1 }
+                }
+                if state == .missing && !redstoneSkipped {
+                    HStack {
+                        Button(s.redstoneFailure == nil ? "Install AMD Redstone" : "Try again") { confirmRedstone = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(s.running || tools != true)
+                        Button("Skip for now") { redstoneSkipped = true }
+                        if prerequisites == nil {
+                            ProgressView().controlSize(.small)
+                            Text("Checking this Mac…").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: s.redstoneTopic + "\(revision)") { await s.checkRedstone() }
+        .alert("\(action) AMD Redstone?", isPresented: $confirmRedstone) {
+            Button("Cancel", role: .cancel) {}
+            Button(state == .missing ? "Download and install" : action) { redstoneSkipped = false; s.installRedstone() }
+        } message: {
+            Text(redstoneQuestion)
+        }
+    }
+
+    /// Everything install.sh may load is named here: it is run with --yes and does not ask again.
+    private var redstoneQuestion: String {
+        let translator = "If no SPIRV-Cross on this Mac fits, its source code (3 MB, Apache licence 2.0) is downloaded from Khronos on GitHub and built here."
+        let engine = s.settings.neuralSize.map {
+            s.settings.values[redstoneNeural.id] == "0" ? "" : " Then it is prepared for the Neural Engine at \(Settings.sizeWords($0)), which can take a few minutes."
+        } ?? ""
+        let end = "\n\nWinMac checks every download before it uses it, and tests the result on the graphics chip." + engine + " Quit the game first. Keep WinMac open."
+        switch s.redstone {
+        case .missing:
+            return "WinMac does not contain AMD Redstone. This downloads one file of 37 MB and its licence text from AMD’s FidelityFX SDK on GitHub (MIT licence) and converts it on this Mac. AMD’s file is only read, never run, and deleted afterwards.\n\n"
+                + translator + " About 35 MB stay in \(s.settings.redstoneFolder.path)." + end
+        case .ready:
+            return "This makes AMD Redstone again from what is on this Mac. " + translator + end
+        case .outdated, .broken:
+            return "This uses what is on this Mac. Only if that is not enough, it downloads one file of 37 MB and its licence text from AMD’s FidelityFX SDK on GitHub (MIT licence) again. "
+                + translator + end
+        }
+    }
+
+    /// The Neural Engine is prepared for one output size at a time.
+    @ViewBuilder private var neural: some View {
+        if let size = s.settings.neuralSize, let state = s.redstoneNeural {
+            let words = Settings.sizeWords(size)
+            switch state {
+            case .ready: row("The Neural Engine is ready for \(words).", true)
+            case .failed: Text("The Neural Engine did not pass its test at \(words) with this macOS, so the graphics chip does all of it.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            case .missing:
+                Text("The Neural Engine is not prepared for your output size, \(words). Preparing it can take a few minutes and downloads nothing.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button("Prepare the Neural Engine") { s.prepareRedstoneNeural() }.disabled(s.running || prerequisites?.tools != true)
+            }
+        } else if s.settings.neuralSize == nil {
+            Text(!Settings.neuralEngine ? "The graphics chip does all of the work. The Neural Engine can help on an M3 or newer."
+                 : !s.settings.wineArm64 ? "With Native ARM64 Wine the Neural Engine can do AMD’s network. With Rosetta 2 the graphics chip does all of the work."
+                 : s.settings.redstoneSizeNote ?? "")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 

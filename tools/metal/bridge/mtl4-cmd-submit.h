@@ -703,6 +703,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     const u64 _mid_al = al_part(); \
     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
         al_part_over(_mid_al, fb.GPUStartTime, fb.GPUEndTime, !fb.error); \
+        rn_works(fb.GPUStartTime, fb.GPUEndTime); \
         atomic_fetch_sub(&cb_inflight, 1); \
         mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
         atomic_store(&cb_last_done_ns, now_ns()); \
@@ -2992,6 +2993,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
                 }
+                id<MTLTexture> title_mv = motion_tex; // for AMD Redstone, whose network finds the clouds by itself
                 // WINMAC_CLOUD_MOTION: the clouds of this picture over the title's motion, for all that follows here (cloud-motion.h).
                 if (umode == 0) {
                     if (cloud_lies && !cb_retain) cb_retain = [NSMutableArray new];
@@ -3567,7 +3569,45 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
                     if (depth_ok && sw >= 64 && sh >= 64
                         && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
-                        id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
+                        // Depth and motion in the network's own units, and none for MetalFX (fg-redstone.h).
+                        const int by_redstone = rs_makes(&rs_choice);
+                        id<MTLComputePipelineState> rspso = by_redstone && (title_mv.usage & MTLTextureUsageShaderRead) ? redstone_take_program(depth_is_r32f) : nil;
+                        if (rspso) {
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            id<MTLTexture> rs_d = nil, rs_m = nil;
+                            if (rs_take_place(sw, sh, cb_retain, &rs_d, &rs_m)) {
+                                const float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                struct redstone_take ta = redstone_take_args((uint32_t)sw, (uint32_t)sh, fg_mv_scale_custom ? fg_mv_sx : smv_sx,
+                                                                             fg_mv_scale_custom ? fg_mv_sy : smv_sy, cam_near, cam_far, (uflags & 0x8ull) != 0);
+                                M4_PREP_DISPATCH();
+                                if (ok) {
+                                    if (compute_dirty) {
+                                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                    }
+                                    [ce4 setComputePipelineState:rspso];
+                                    M4_RESET_C();
+                                    [at_c setTexture:depth_tex.gpuResourceID atIndex:0];
+                                    [at_c setTexture:title_mv.gpuResourceID atIndex:1];
+                                    [at_c setTexture:rs_d.gpuResourceID atIndex:2];
+                                    [at_c setTexture:rs_m.gpuResourceID atIndex:3];
+                                    [at_c setAddress:M4_TLAB(&ta, sizeof(ta)) atIndex:0];
+                                    [ce4 dispatchThreadgroups:MTLSizeMake((sw + 7) / 8, (sh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                    ce4_stages_dirty |= MTLStageDispatch;
+                                    compute_dirty = 1;
+                                    [cb_retain addObject:rs_d];
+                                    [cb_retain addObject:rs_m];
+                                    fg_snap_w = sw; fg_snap_h = sh;
+                                    fg_snap_mv_sx = smv_sx; fg_snap_mv_sy = smv_sy;
+                                    fg_snap_near = cam_near; fg_snap_far = cam_far;
+                                    fg_snap_fov = cam_fov; fg_snap_dt = cam_dt;
+                                    fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
+                                    fg_snap_reset = reset ? 1 : 0;
+                                    atomic_store_explicit(&fg_snap_valid, 2, memory_order_release);
+                                }
+                            }
+                        }
+                        id<MTLComputePipelineState> spso = by_redstone ? nil : mfx_fg_snap_pipeline(depth_is_r32f);
                         if (spso) {
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> snap_d = mfx_ensure_private_tex(
@@ -3894,6 +3934,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const u64 end_al = al_part();
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             al_part_over(end_al, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
+            rn_works(fb.GPUStartTime, fb.GPUEndTime);
             atomic_fetch_sub(&cb_inflight, 1);
             mtl4_slow_note("submit", end_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             atomic_store(&cb_last_done_ns, now_ns());

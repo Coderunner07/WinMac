@@ -1,0 +1,298 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# AMD Redstone in the Metal 4 presenter (tools/metal/bridge/fg-redstone.h, mtl4-fx.h), with the whole bridge in one file, a network of the
+# test's own that mixes two pictures half and half (redstone-stub.h) and a layer without a window. The bridge gets what a title sends: an upscale
+# with depth and motion, a picture of one colour, a HUD in a plane of its own, a present. What it gives to the window is read back. What has to hold: the
+# title's own pictures all come, once and in their order; one ahead of them lies between its two; the HUD has its own colour in both; nothing
+# is black and nothing stalls, whatever the network does; MetalFX makes the pictures where Redstone cannot, and F10 changes between them.
+# macOS 26 on an Apple silicon Mac. Compiles the bridge once (about half a minute), then a few seconds of light GPU work.
+set -eu
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/winmac-redstone-present.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+sed -n '/^cat > "\$out\/winmac-family.h" <<.HEADER.$/,/^HEADER$/p' "$ROOT/tools/macos/metal-bridge.sh" | sed '1d;$d' > "$TMP/winmac-family.h"
+{
+    sed -n '/^#import <AppKit\/AppKit.h>/,/^OBJC$/p' "$ROOT/tools/macos/metal-bridge.sh" | sed '$d'
+    cat <<'OBJC'
+#include "redstone-stub.h"
+#include <objc/runtime.h>
+uint32_t wm_dualsense_call(void *args) { (void)args; return 0; }
+#if !WINMAC_HAVE_MTL4FX
+int main(void) { return 77; }
+#else
+#define CHECK(x, ...) do { if (!(x)) { printf("redstone-present: line %d, %s: ", __LINE__, #x); printf("" __VA_ARGS__); printf("\n"); fflush(NULL); _exit(1); } } while (0)
+extern const void *__wine_unix_call_funcs[];
+static void call(int n, void *a) { ((NTSTATUS (*)(void *))__wine_unix_call_funcs[n])(a); }
+enum { IW = 128, IH = 72, W = 256, H = 144, MOST = 8192, AT = 256 };
+
+// What goes to the window: read instead of shown. `kind` 0 the drawable is presented at once, 1 at a time, 2 a while behind the one before.
+static struct { id tex; int kind; double at; } seen[MOST];
+static _Atomic int seen_n, copied_n;
+static id<MTLBuffer> pixels;
+static id<MTLSharedEvent> ready;
+static id<MTLCommandQueue> reads;
+static os_unfair_lock seen_lock = OS_UNFAIR_LOCK_INIT;
+static void look(id<CAMetalDrawable> d, int kind) API_AVAILABLE(macos(26.0))
+{
+    os_unfair_lock_lock(&seen_lock);
+    const int n = atomic_fetch_add(&seen_n, 1);
+    CHECK(n < MOST, "too many");
+    seen[n].kind = kind;
+    seen[n].at = now_ns() * 1e-9;
+    [(id<MTL4CommandQueue>)mtl4_disp_queue signalEvent:ready value:(u64)n + 1];
+    id<MTLCommandBuffer> cb = [reads commandBuffer];
+    [cb encodeWaitForEvent:ready value:(u64)n + 1];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    id<MTLTexture> t = d.texture;
+    // The middle, and the corner where the HUD is.
+    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(W / 2, H / 2, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:(NSUInteger)n * 2 * AT destinationBytesPerRow:AT destinationBytesPerImage:AT];
+    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(8, 8, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:((NSUInteger)n * 2 + 1) * AT destinationBytesPerRow:AT destinationBytesPerImage:AT];
+    [b endEncoding];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { CHECK(done.status == MTLCommandBufferStatusCompleted); (void)d; atomic_fetch_add(&copied_n, 1); }];
+    [cb commit];
+    os_unfair_lock_unlock(&seen_lock);
+}
+static void now_(id d, SEL s) { (void)s; if (@available(macOS 26.0, *)) look(d, 0); }
+static void at_(id d, SEL s, CFTimeInterval t) { (void)s; (void)t; if (@available(macOS 26.0, *)) look(d, 1); }
+static void behind_(id d, SEL s, CFTimeInterval t) { (void)s; (void)t; if (@available(macOS 26.0, *)) look(d, 2); }
+
+static u64 words[4096], words_n;
+#define PUT(kind, ...) do { const u64 o_[] = { __VA_ARGS__ }; words[words_n++] = (u64)(kind) | (u64)(sizeof o_ / 8 + 1) << 16; memcpy(words + words_n, o_, sizeof o_); words_n += sizeof o_ / 8; } while (0)
+static u64 bits(float a, float b) { uint32_t x, y; memcpy(&x, &a, 4); memcpy(&y, &b, 4); return (u64)x | (u64)y << 32; }
+static u64 texture_(MTLPixelFormat format, u64 w, u64 h)
+{
+    struct texture_args a = { .type = 2, .format = format, .width = w, .height = h, .depth = 1, .layers = 1, .levels = 1, .samples = 1, .usage = 7, .storage = 2 };
+    call(9, &a);
+    CHECK(a.ok);
+    return a.handle;
+}
+static u64 color, depth_, motion, scaled, pictures[3], hud, last_serials[3];
+static struct new_buffer_args up;
+static int nr;                              // of the title's picture; its colour is level(nr)
+static int level(int n) { return 40 + n * 20 % 160; }
+static int first_of_run, seen_before, title_us = 6000;
+enum { NO_HUD, OWN_PLANE, IN_PICTURE };         // the HUD: none, in a plane of its own, or drawn into the picture behind a copy of the scene (fg-ui-split.h)
+static void picture_(int with_hud)
+{
+    @autoreleasepool {
+        const int n = ++nr;
+        const u64 at = (u64)(n % 8) * 65536 * 4;
+        uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at);
+        const uint32_t v = (uint32_t)level(n);
+        for (int i = 0; i < W * H; i++) c[i] = v | v << 8 | v << 16 | 0xff000000u;
+        const u64 whole = at + 65536 * 4 * 8;
+        uint32_t *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
+        if (with_hud == IN_PICTURE) for (int i = 0; i < W * H; i++) l[i] = i % W < 32 && i / W < 32 ? 0xfffa140au : c[i];
+        const u64 to = pictures[n % 3];
+        // As a title does with its swap chain: it draws there again when the GPU is through with what it drew there last.
+        struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
+        call(8, &before);
+        words_n = 0;
+        PUT(K_TEMPORAL_UPSCALE, color, depth_, motion, 0, 0, scaled, (u64)IW | (u64)IH << 32, (u64)W | (u64)H << 32, (u64)IW | (u64)IH << 32, 0,
+            bits(1, 1), bits(1, 0), 0x8ull, bits(0.1f, 1000), bits(60, 1.0f / 30));
+        PUT(K_UPLOAD, up.handle, with_hud == IN_PICTURE ? whole : at, W * 4, W * 4 * H, to, 0, 0, 0, 0, 0, W, H, 1);
+        if (with_hud == IN_PICTURE) {
+            pthread_mutex_lock(&submit_lock);
+            id<MTLTexture> scene = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage, W, H, MTLPixelFormatBGRA8Unorm,
+                                                          MTLTextureUsageShaderRead | fg_ui_color_extra_usage, nil);
+            pthread_mutex_unlock(&submit_lock);
+            PUT(K_UPLOAD, up.handle, at, W * 4, W * 4 * H, (u64)(uintptr_t)(__bridge void *)scene, 0, 0, 0, 0, 0, W, H, 1);
+        }
+        struct submit_args s = { .stream = (u64)(uintptr_t)words, .words = words_n };
+        call(7, &s);
+        CHECK(s.ok, "stopped at word %llu", s.bad);
+        last_serials[n % 3] = s.serial;
+        if (with_hud == IN_PICTURE) fg_composite_target = OBJ(to);
+        struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0 };
+        const u64 from = now_ns();
+        present(&p);
+        CHECK(p.ok, "picture %d was not presented", n);
+        CHECK(n < 12 || now_ns() - from < 500000000ull, "the title stood for %.0f ms at picture %d", (now_ns() - from) * 1e-6, n);
+        usleep((useconds_t)title_us);
+    }
+}
+static void begins(void) { first_of_run = nr + 1; }
+// All that was presented since then. Returns how many made ones there were; `mixed`: they are the network's, between the two.
+static int near_(int a, int b) { return abs(a - b) <= 2; }     // the scaler may be off by one
+static int looks(const char *name, int with_hud, int mixed)
+{
+    for (int i = 0; i < 2000 && (atomic_load(&rl_under_way) || atomic_load(&present_line_has)); i++) usleep(1000);
+    usleep(150000);
+    for (int i = 0; i < 2000 && atomic_load(&copied_n) < atomic_load(&seen_n); i++) usleep(1000);
+    const int all = atomic_load(&seen_n);
+    CHECK(atomic_load(&copied_n) == all, "%s: a picture of the window was not read", name);
+    int next = first_of_run, made = 0, metalfx = 0;
+    double gap = 0;
+    for (int i = seen_before; i < all; i++) {
+        const uint8_t *p = (const uint8_t *)pixels.contents + (NSUInteger)i * 2 * AT, *h = p + AT;
+        CHECK(p[0] && p[3] == 255, "%s: picture %d of the window is black", name, i);
+        if (with_hud) CHECK(near_(h[0], 10) && near_(h[1], 20) && near_(h[2], 250), "%s: the HUD of picture %d is %d %d %d", name, i, h[0], h[1], h[2]);
+        else CHECK(near_(h[0], p[0]), "%s: the corner of picture %d is %d and not %d", name, i, h[0], p[0]);
+        if (i > seen_before) gap = fmax(gap, seen[i].at - seen[i - 1].at);
+        const int sum = level(next) + level(next - 1);
+        // A made one is the first of two for its number, and never the last of all.
+        const int is_real = near_(p[0], level(next));
+        if (is_real && (i + 1 == all || !near_(((const uint8_t *)pixels.contents)[(NSUInteger)(i + 1) * 2 * AT], level(next)))) { next++; continue; }
+        CHECK(i + 1 < all && near_(((const uint8_t *)pixels.contents)[(NSUInteger)(i + 1) * 2 * AT], level(next)), "%s: picture %d of the window has %d; number %d should come", name, i, p[0], next);
+        made++;
+        if (abs(2 * p[0] - sum) > 4 || is_real) metalfx++;
+
+    }
+    CHECK(next == nr + 1, "%s: the last one shown is %d of %d", name, next - 1, nr);
+    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3);
+    CHECK(gap < 0.3 || first_of_run < 12, "%s: a stall", name);     // (MetalFX's own programs are made in the first few)
+    if (mixed) CHECK(metalfx <= made / 20, "%s: %d of the network's pictures are not between their two", name, metalfx);
+    CHECK(!atomic_load(&stub.wrong), "%s: the network's rules were broken", name);
+    CHECK(!error_word || !atomic_load(error_word), "%s: %llu errors of the GPU", name, (unsigned long long)atomic_load(error_word));
+    seen_before = all;
+    return made;
+}
+static u64 f10(u64 value) { struct panel_args a = { .op = 2, .slot = 0, .value = value }; panel(&a); CHECK(a.ok); return a.value; }
+
+int main(void)
+{
+    @autoreleasepool {
+        if (@available(macOS 26.0, *)) { } else { puts("redstone-present: needs macOS 26; skipping"); return 0; }
+        static _Atomic u64 done, errors, gpu;
+        static struct init_args ia;
+        ia.abi = ABI; ia.completion = (u64)(uintptr_t)&done; ia.errors = (u64)(uintptr_t)&errors; ia.gpu_ns = (u64)(uintptr_t)&gpu;
+        call(0, &ia);
+        CHECK(ia.ok, "%s", ia.err);
+        if (!mtl4_cmd_active() || !mtl4_fx_enabled()) { puts("redstone-present: this Mac has no Metal 4 presenter; skipping"); return 0; }
+        layer = [CAMetalLayer new];
+        layer.device = device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = NO;
+        layer.drawableSize = CGSizeMake(W, H);
+        ready = [device newSharedEvent];
+        reads = [device newCommandQueue];
+        pixels = [device newBufferWithLength:MOST * 2 * AT options:MTLResourceStorageModeShared];
+        id<CAMetalDrawable> one = [layer nextDrawable];
+        CHECK(one, "the layer gives no drawable");
+        Class k = object_getClass(one);
+        const struct { SEL s; IMP f; } with[3] = { { @selector(present), (IMP)now_ }, { @selector(presentAtTime:), (IMP)at_ }, { @selector(presentAfterMinimumDuration:), (IMP)behind_ } };
+        for (int i = 0; i < 3; i++) class_replaceMethod(k, with[i].s, with[i].f, method_getTypeEncoding(class_getInstanceMethod(k, with[i].s)));
+        one = nil;
+        up.len = 65536 * 4 * 16;
+        call(16, &up);
+        CHECK(up.ok);
+        color = texture_(MTLPixelFormatRGBA16Float, IW, IH);
+        depth_ = texture_(MTLPixelFormatR32Float, IW, IH);
+        motion = texture_(MTLPixelFormatRG16Float, IW, IH);
+        scaled = texture_(MTLPixelFormatRGBA16Float, W, H);
+        for (int i = 0; i < 3; i++) pictures[i] = texture_(MTLPixelFormatBGRA8Unorm, W, H);
+        hud = texture_(MTLPixelFormatBGRA8Unorm, W, H);
+        // The HUD: a square in the corner, and nothing else.
+        uint32_t *c = (uint32_t *)(uintptr_t)up.cpu;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) c[y * W + x] = x < 32 && y < 32 ? 0xfffa140au : 0;
+        PUT(K_UPLOAD, up.handle, 0, W * 4, W * 4 * H, hud, 0, 0, 0, 0, 0, W, H, 1);
+        struct submit_args s = { .stream = (u64)(uintptr_t)words, .words = words_n };
+        call(7, &s);
+        struct wait_args w = { .serial = s.serial, .timeout_ms = 5000 };
+        call(8, &w);
+        CHECK(w.done >= s.serial);
+        stub.rounds = 50;
+        id<MTLCommandBuffer> warm = [reads commandBuffer];                // the stand-in's program, which the first picture must not wait for
+        stub_encode(warm, OBJ(pictures[0]), OBJ(pictures[1]), OBJ(hud), nil, nil);
+
+        // Being made in the background: MetalFX has the pictures meanwhile, and gives them away.
+        stub.ready = 0;
+        begins(); for (int i = 0; i < 40; i++) picture_(0);
+        looks("while it is being made", 0, 0);
+        stub.ready = 1;
+        begins(); for (int i = 0; i < 150; i++) picture_(0);
+        int made = looks("AMD Redstone", 0, 1);
+        CHECK(made > 120, "%d made", made);
+        if (redstone_neural_asked()) {
+            // Both networks on the Neural Engine, played by the stand-in's sleep.
+            stub.neural = 1;
+            stub.network_us = 1000;
+            title_us = 25000;
+            begins(); for (int i = 0; i < 100; i++) picture_(1);
+            made = looks("over the Neural Engine", 1, 1);
+            CHECK(made > 70 && rn_ever, "%d made", made);
+            // Networks that take far longer than there is time for, without having said so: made ones are left out, the title's own never wait, and the
+            // GPU has the next ones.
+            stub.slow_us = 40000;
+            begins(); for (int i = 0; i < 40; i++) picture_(1);
+            looks("networks that take 80 ms", 1, 1);
+            stub.slow_us = 0;
+            begins(); for (int i = 0; i < 60; i++) picture_(1);
+            made = looks("the GPU behind that", 1, 1);
+            CHECK(made > 40, "%d made", made);
+            usleep(5000000);
+            begins(); for (int i = 0; i < 40; i++) picture_(1);
+            looks("tried again behind a break", 1, 1);
+            stub.breaks = 1;
+            begins(); for (int i = 0; i < 40; i++) picture_(1);
+            made = looks("the Neural Engine refuses", 1, 1);
+            CHECK(made > 30 && rn_turn.never, "%d made", made);
+            puts("redstone-present: PASS over the Neural Engine");
+            fflush(NULL);
+            _exit(0);
+        }
+        begins(); for (int i = 0; i < 100; i++) picture_(1);
+        made = looks("with a HUD of its own", 1, 1);
+        CHECK(made > 90, "%d made", made);
+        begins(); for (int i = 0; i < 100; i++) picture_(IN_PICTURE);
+        made = looks("with a HUD in the picture", 1, 1);
+        CHECK(made > 90, "%d made", made);
+        // A larger window, so that MetalFX scales both for it; and with that made ones that never go to the window.
+        layer.drawableSize = CGSizeMake(2 * W, 2 * H);
+        begins(); for (int i = 0; i < 60; i++) picture_(OWN_PLANE);
+        made = looks("a larger window", 1, 1);
+        CHECK(made > 50 && fx4_scaler, "%d made", made);
+        stub.rounds = 400000;
+        begins(); for (int i = 0; i < 4; i++) picture_(OWN_PLANE);
+        looks("slow in a larger window", 1, 0);
+        stub.rounds = 50;
+        layer.drawableSize = CGSizeMake(W, H);
+        f10(0); f10(3);
+        // Refused pictures: those are missing, and after the third MetalFX has them for good.
+        stub.refuses = 25;
+        begins(); for (int i = 0; i < 120; i++) picture_(1);
+        looks("it refuses some", 1, 0);
+        CHECK(!rs_makes(&rs_choice));
+        stub.refuses = 0;
+        // F10: MetalFX, off, and Redstone again.
+        CHECK(f10(1) == 1);
+        begins(); for (int i = 0; i < 40; i++) picture_(1);
+        looks("F10: MetalFX", 1, 0);
+        CHECK(f10(0) == 0);
+        begins(); for (int i = 0; i < 40; i++) picture_(1);
+        CHECK(looks("F10: off", 1, 0) == 0);
+        CHECK(f10(3) == 3);
+        begins(); for (int i = 0; i < 80; i++) picture_(1);
+        CHECK(looks("F10: AMD Redstone", 1, 0) > 60);
+        CHECK(f10(2) == 3);
+        // It has no steps for this size any more: MetalFX at once.
+        stub.ready = -1;
+        begins(); for (int i = 0; i < 40; i++) picture_(1);
+        looks("refuses the size", 1, 0);
+        CHECK(!rs_makes(&rs_choice));
+        stub.ready = 1;
+        // Far too slow for the title: pictures of its own are held up for a bounded time, then MetalFX has the made ones.
+        stub.rounds = 400000;
+        begins(); for (int i = 0; i < 60; i++) picture_(1);
+        looks("far too slow", 1, 0);
+        CHECK(!rs_makes(&rs_choice));
+        puts("redstone-present: PASS");
+        fflush(NULL);
+        _exit(0);
+    }
+}
+#endif
+OBJC
+} > "$TMP/test.m"
+/usr/bin/clang -include "$TMP/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
+    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$ROOT/tools/macos/tests" -I"$ROOT" \
+    -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
+    -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/test"
+run() {
+    env WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_REDSTONE_FG=1 WINMAC_METAL_FPS_OVERLAY=0 WINMAC_METAL_PRESENT_FILTER=metalfx WINMAC_METALFX_FG_UI_SPLIT=1 WINMAC_METAL_NO_APP_NAP=0 "$@" "$TMP/test" 2> "$TMP/log" || { tail -40 "$TMP/log"; exit 1; }
+    [ -z "${SHOW_LOG:-}" ] || grep -E 'Redstone|MetalFX makes|Validation' "$TMP/log" || true
+}
+run
+run WINMAC_REDSTONE_NEURAL=1
+grep -q 'computes on the graphics chip again, for 5 s' "$TMP/log" || { echo "late networks kept the pictures"; exit 1; }
+grep -q 'for good: the Neural Engine says: the test wants it' "$TMP/log" || { echo "a network that failed kept the pictures"; exit 1; }
