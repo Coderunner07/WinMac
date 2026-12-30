@@ -314,6 +314,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # family 9 (M3 Max) and family 10 (M5 Pro); not on families 7 and 8, and the GPU time is not measured.
   # SMOOTH=0, KNEE=1 and EDGE=0 bring the old ones back.
   d WINMAC_WIRE_OVERLAY_SMOOTH 1;   d WINMAC_WIRE_OVERLAY_KNEE 4;   d WINMAC_WIRE_OVERLAY_EDGE 1
+  # Near clouds tell the upscaler and frame generation where they were: the title's motion picture has only the turn of
+  # the camera for the sky, so a cloud flown past was looked for in the wrong place and flickered. Every Apple family; not
+  # yet played on any. Changes no shader. 0 turns it off.
+  d WINMAC_CLOUD_MOTION 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.

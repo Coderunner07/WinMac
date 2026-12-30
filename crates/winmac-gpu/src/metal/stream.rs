@@ -92,6 +92,8 @@ pub(crate) enum Kind {
     ClearRect = 44,
     /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// `WINMAC_CLOUD_MOTION`: keeps where the title's clouds were for the upscale that follows ([`Stream::cloud_motion`]).
+    CloudMotion = 47,
     /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaled output ([`Stream::rain_resolve`]).
     RainResolve = 48,
     /// `WINMAC_CONES_SMOOTH`: smooths the contact darkening right after its pass ([`Stream::smooth_cones`]).
@@ -891,6 +893,13 @@ impl Stream {
         self.push(Kind::RainResolve, &[r.layer, r.dst, size, pair(r.jitter[0], r.jitter[1]), pair(r.scale[0], r.scale[1]), pair(r.near, r.edge), r.depth_resource_id, pair(r.look[0], r.look[1])]);
     }
 
+    /// `WINMAC_CLOUD_MOTION`: `motion` holds where each point of the title's clouds was in the picture before (parts of the
+    /// picture across and down, distance) and `light` what they let through, both of one size, smaller than the picture. They
+    /// are copied here, for the next [`Stream::temporal_upscale`]. Outside a render pass.
+    pub(crate) fn cloud_motion(&mut self, motion: Handle, light: Handle) {
+        self.push(Kind::CloudMotion, &[motion, light]);
+    }
+
     /// `WINMAC_CONES_SMOOTH`: smooths `cones` over neighbours whose `depth` lies on one plane with a pixel's, to
     /// `tolerance` of it, in twice `rounds` steps of 3 x 3; `swap`: 8 s in 16 only. Outside a render pass.
     pub(crate) fn smooth_cones(&mut self, cones: Handle, depth: Handle, size: [u32; 2], tolerance: f32, rounds: u32, swap: bool) {
@@ -1311,6 +1320,15 @@ mod tests {
             }
             assert_eq!(stream.bytes, expected);
         }
+    }
+
+    /// The library reads the kind, three words and two textures (`K_CLOUD_MOTION`).
+    #[test]
+    fn the_clouds_go_to_the_library_as_two_textures() {
+        let mut stream = Stream::default();
+        stream.cloud_motion(77, 88);
+        stream.barrier();
+        assert_eq!(stream.words(), [47 | (3u64 << 16), 77, 88, Stream::BARRIER_WORD]);
     }
 
     #[test]

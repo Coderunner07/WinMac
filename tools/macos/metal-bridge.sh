@@ -182,7 +182,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 44
+#define ABI 45
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3984,6 +3984,7 @@ static void mtl4_fill_color_attachments(MTL4RenderPipelineColorAttachmentDescrip
 #include "wire-overlay.h"
 #include "cones-smooth.h"
 #include "character-graph.h"
+#include "cloud-motion.h"
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -4476,6 +4477,7 @@ enum {
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
     K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
+    K_CLOUD_MOTION = 47, // WINMAC_CLOUD_MOTION (cloud-motion.h): where the title's clouds were, the light they let through (textures of one size)
     K_RAIN_RESOLVE = 48, // WINMAC_RAIN_LAYER (wire-overlay.h)
     K_SMOOTH_CONES = 49, // cones-smooth.h
     K_CHARACTER_GRAPH = 51, // character-graph.h
@@ -6691,6 +6693,26 @@ static NTSTATUS submit(void *p)
                     : rain_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
                 break;
             }
+            case K_CLOUD_MOTION: {
+                // WINMAC_CLOUD_MOTION (cloud-motion.h): where the title's clouds were, kept for this picture's upscale.
+                if (len != 3) { ok = 0; break; }
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLTexture> cloud_mv = o[0] ? OBJ(o[0]) : nil, cloud_light = o[1] ? OBJ(o[1]) : nil;
+                id<MTLTexture> kept = cloud_keep_in(cloud_mv, cloud_light, cb_retain);
+                if (!kept) break;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                [compute setComputePipelineState:cloud_pso[CLOUD_KEEP]];
+                [compute setTexture:cloud_mv atIndex:0];
+                [compute setTexture:cloud_light atIndex:1];
+                [compute setTexture:kept atIndex:2];
+                [compute dispatchThreadgroups:MTLSizeMake((kept.width + 7) / 8, (kept.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                compute_dirty = 0;
+                cloud_lies = now_ns();
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
@@ -6795,6 +6817,28 @@ static NTSTATUS submit(void *p)
                 if (color_view != color_tex) {
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
+                }
+                // WINMAC_CLOUD_MOTION: the clouds of this picture over the title's motion, for all that follows here (cloud-motion.h).
+                if (umode == 0) {
+                    if (cloud_lies && !cb_retain) cb_retain = [NSMutableArray new];
+                    struct cloud_args ca;
+                    id<MTLTexture> laid = cloud_lay_in(&ca, depth_tex, motion_tex, in_w, in_h, mvx, mvy, cam_near, uflags, cb_retain);
+                    if (laid) {
+                        COMPUTE
+                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        RESET_COMPUTE_CACHE();
+                        [compute setComputePipelineState:cloud_lay_pso(depth_tex)];
+                        [compute setTexture:motion_tex atIndex:0];
+                        [compute setTexture:depth_tex atIndex:1];
+                        [compute setTexture:cloud_kept atIndex:2];
+                        [compute setTexture:laid atIndex:3];
+                        [compute setBytes:&ca length:sizeof(ca) atIndex:0];
+                        [compute dispatchThreadgroups:MTLSizeMake((in_w + 7) / 8, (in_h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        compute_dirty = 0;
+                        motion_tex = laid;
+                    }
+                    cloud_picture(laid != nil);
                 }
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
