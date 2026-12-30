@@ -12,7 +12,7 @@ export WINMAC_PREWARM_WINDOW=0
 cat > fake-wine <<'RUN'
 #!/bin/bash
 set -eu
-[[ $WINMAC_PREWARM == auto && $# == 6 && $* == 'app translate --cache --jobs 4 Test Pack' ]]
+[[ $WINMAC_PREWARM == auto && $# == 6 && $* == 'app translate --cache --jobs 4 Test Pack' ]] || exit 1
 case "$RESULT" in
     cold|cached)
         n=0
@@ -29,7 +29,12 @@ exit "$STATUS"
 RUN
 chmod +x fake-wine
 run() { WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh ./fake-wine app "Test Pack" 4; }
+touch -t 202001010000 target/prewarm.OldLog12 target/prewarm-window.old
+touch target/prewarm.NewLog12
 RESULT=fresh STATUS=0 run
+# Logs older than two days go; newer ones and other files stay.
+[[ ! -e target/prewarm.OldLog12 && -e target/prewarm.NewLog12 && -e target/prewarm-window.old ]] ||
+    { echo "The old preparation log is still there, or another file is gone" >&2; exit 1; }
 RESULT=ready STATUS=0 run
 grep -q '^WINMAC_END 0' target/prewarm.*
 if RESULT=empty STATUS=0 run; then exit 1; fi
@@ -50,13 +55,13 @@ for i in {1..30}; do
     [[ -s target/shown ]] && break
     sleep 0.1
 done
-[[ $(cat target/shown) == cold ]]
+[[ $(cat target/shown) == cold ]] || exit 1
 
 # Native ARM64 mode (empty wine arg) and Metal compute-PSO progress trigger.
 cat > fake-native <<'NATIVE'
 #!/bin/bash
 set -eu
-[[ $WINMAC_PREWARM == auto && $# == 5 && $* == 'translate --cache --jobs 4 Test Pack' ]]
+[[ $WINMAC_PREWARM == auto && $# == 5 && $* == 'translate --cache --jobs 4 Test Pack' ]] || exit 1
 case "$RESULT" in
     metal_warm)
         echo "test: 4 of 10 containers (40%), 2 s; all files so far: 4 cached, 0 translated, 0 refused; metal: 2 IR, 0 compute"
@@ -73,13 +78,13 @@ NATIVE
 chmod +x fake-native
 rm -f target/shown
 RESULT=metal_warm WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh "" ./fake-native "Test Pack" 4
-[[ ! -s target/shown ]]
+[[ ! -s target/shown ]] || exit 1
 RESULT=metal_cold WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh "" ./fake-native "Test Pack" 4
 for i in {1..30}; do
     [[ -s target/shown ]] && break
     sleep 0.1
 done
-[[ $(cat target/shown) == metal_cold ]]
+[[ $(cat target/shown) == metal_cold ]] || exit 1
 
 # Every pipeline failed: not a finished preparation. A few that fail are.
 native() { WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh "" ./fake-native "Test Pack" 4; }
