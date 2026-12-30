@@ -340,6 +340,7 @@ struct SavedConfig: Codable, Identifiable, Equatable {
         out.extra = current.extra.filter { !ConfigMapping.shareable($0.key) }.merging(extra) { _, saved in saved }
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
         out.migrateGameApp() // one saved while the switch was a custom value
+        out.migrateCacheDirectory()
         return out
     }
 

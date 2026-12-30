@@ -441,8 +441,12 @@ struct Settings: Codable {
 
     // Shader cache paths could previously be saved as an All switches override.
     mutating func migrateCacheDirectory() {
-        if let old = extra.removeValue(forKey: "WINMAC_CACHE_DIR"), cacheDir.isEmpty, let path = Self.macPath(old) {
+        guard let old = extra["WINMAC_CACHE_DIR"] else { return }
+        if !cacheDir.isEmpty || old.isEmpty {
+            extra.removeValue(forKey: "WINMAC_CACHE_DIR")
+        } else if let path = Self.macPath(old) {
             cacheDir = path
+            extra.removeValue(forKey: "WINMAC_CACHE_DIR")
         }
     }
 
@@ -717,12 +721,35 @@ struct Settings: Codable {
         return false
     }
 
-    static func pathsOverlap(_ first: String, _ second: String) -> Bool {
-        let a = URL(fileURLWithPath: first).resolvingSymlinksInPath().path.lowercased()
-        let b = URL(fileURLWithPath: second).resolvingSymlinksInPath().path.lowercased()
+    private static func isCaseSensitive(_ url: URL) -> Bool {
+        var cur = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: cur.path) {
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            cur = parent
+        }
+        return (try? cur.resolvingSymlinksInPath().resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? false
+    }
+
+    static func pathsOverlap(_ first: String, _ second: String, caseSensitive: Bool? = nil) -> Bool {
+        let aURL = URL(fileURLWithPath: first).resolvingSymlinksInPath()
+        let bURL = URL(fileURLWithPath: second).resolvingSymlinksInPath()
+        let sensitive = caseSensitive ?? (isCaseSensitive(aURL) && isCaseSensitive(bURL))
+        let a = sensitive ? aURL.path : aURL.path.lowercased()
+        let b = sensitive ? bURL.path : bURL.path.lowercased()
         let aPrefix = a == "/" ? "/" : a + "/"
         let bPrefix = b == "/" ? "/" : b + "/"
         return a == b || a.hasPrefix(bPrefix) || b.hasPrefix(aPrefix)
+    }
+
+    func cacheProblem(root: URL, savesFolder: URL? = nil) -> String? {
+        if let issue = Self.directoryProblem(cacheDir, root: root, savesFolder: savesFolder) { return issue }
+        if cacheDir.isEmpty, let legacy = extra["WINMAC_CACHE_DIR"], !legacy.isEmpty {
+            return "Saved WINMAC_CACHE_DIR override (\(legacy)) could not be mapped to a Mac folder. "
+                + "Choose a Mac folder in Setup → Shader cache, or click Use default to clear it."
+        }
+        return nil
     }
 
     static func directoryProblem(_ path: String, root: URL, savesFolder: URL? = nil) -> String? {
@@ -756,7 +783,7 @@ struct Settings: Codable {
                 return "Choose a readable path for \(file)."
             }
         }
-        if let issue = Self.directoryProblem(cacheDir, root: root, savesFolder: savesFolder) { return issue }
+        if let issue = cacheProblem(root: root, savesFolder: savesFolder) { return issue }
         if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
             for file in ["x86_64-unix/winmac_metal.so", "x86_64-windows/winmac_metal.dll"] {
                 if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-speaker-trial/" + file).path) {
@@ -1069,6 +1096,7 @@ struct LaunchProfile {
         settings.folder = current.folder
         settings.profile = current.profile
         settings.cacheDir = current.cacheDir
+        settings.extra["WINMAC_CACHE_DIR"] = current.cacheDir.isEmpty ? current.extra["WINMAC_CACHE_DIR"] : nil
         return settings
     }
 }

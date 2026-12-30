@@ -91,7 +91,7 @@ final class Session: ObservableObject {
     private var launchEnvironment: [String: String] { settings.process(root: root).environment ?? [:] }
     /// False when WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml keep saves elsewhere.
     var savesShared: Bool { SavesFolder.used(by: launchEnvironment, root: root) }
-    var activeSavesFolder: URL? { savesShared ? savesFolder : nil }
+    var activeSavesFolder: URL? { SavesFolder.effective(environment: launchEnvironment, root: root) }
     var cacheFolderURL: URL? {
         guard !settings.cacheDir.isEmpty else { return nil }
         var isDir: ObjCBool = false
@@ -143,6 +143,7 @@ final class Session: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath() else { return }
         if let issue = Settings.directoryProblem(url.path, root: root, savesFolder: activeSavesFolder) { error = issue; return }
         settings.cacheDir = url.path
+        settings.extra["WINMAC_CACHE_DIR"] = nil
     }
 
     private func moveSaves(_ arguments: [String]) {
