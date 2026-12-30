@@ -31,6 +31,7 @@ struct rs_place {
     struct rs_texture overlay;              // the title's HUD where that has a plane of its own. It draws the next one there while this one may still wait for its turn
 };
 // All under submit_lock.
+enum { RS_IN_LINE = 3 };
 static struct rs_place rs_places[RL_PLACES];
 static struct rs_texture rs_out[RL_OUTS], rs_row[RL_OUTS][2];     // the one in the middle; and those beside it, with more than one made picture ahead of a real one
 static struct rs_texture rs_laid[RL_OUTS][PLAN_MOST];              // each of them with the HUD on top
@@ -46,11 +47,14 @@ static id<MTLCommandQueue> rs_queue;
 static id<MTLSharedEvent> rs_event;         // reaches a made picture's number when that is done
 static u64 rs_number;
 static _Atomic int rs_queue_lost;           // the GPU lost an order of it: macOS may run nothing more of that queue
+static BOOL rs_lined;                         // a picture went through the line since it was last found empty. The presenting thread's, like the next one
+static unsigned rs_leaving;                 // so many pictures in a row were shown in the line's turn though Redstone makes them no more
 static _Atomic int rs_seen;                 // made pictures that went to the window since the last present, for the counter
 
 @class WinMacRedAhead;
 struct rs_turn {
-    BOOL ours;                              // Redstone's depth and motion are there for this picture
+    BOOL ours;                              // this picture is kept in a place of ours, and shown from there in its turn
+    BOOL asks;                              // and the network is asked for one ahead of it: Redstone's depth and motion are there
     int place, out;
     int n;                                  // so many made pictures are to be shown ahead of the title's own
     struct { __unsafe_unretained id<MTLTexture> t; __unsafe_unretained id<CAMetalDrawable> to; u64 number; double at; } made[PLAN_MOST];    // `number`: rs_event has it when that one is done; `at`: when it is to show, 0: at once
@@ -125,6 +129,8 @@ static id<MTLComputePipelineState> rs_lay_program(void)
 static BOOL rs_take_place(NSUInteger w, NSUInteger h, NSMutableArray *keep, id<MTLTexture> __strong *depth, id<MTLTexture> __strong *motion)
 {
     if (fg_ui_split_enabled) rs_lay_program();
+    // With so many in the line the network is behind: one more would only wait there, and keep two places meanwhile.
+    if (atomic_load(&rl_under_way) >= RS_IN_LINE) return NO;
     if (rs_taken < 0) rs_taken = rl_place_free(rs_before, -1);
     if (rs_taken < 0) return NO;
     struct rs_place *p = &rs_places[rs_taken];
@@ -236,6 +242,7 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     mtl4_last_on_m3 = 0;
     t->ours = YES;
     t->place = at;
+    t->hold = [WinMacRedHold now:at before:-1 out:-1];
     t->apart = split;
     t->real = to;
     t->overlay = over;
@@ -474,8 +481,9 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     j->after = mtl4_xev;
     j->value = drawn;
     j->limit = mtl4_wait_secs();
-    // So long the title's own is held up at the most. It follows half a picture behind the made one as well, so a slow GPU shows both later.
-    j->most = fmin(fmax(1.5 * fg_ema_dt, 0.05), 0.1);
+    // So long the title's own is held up at the most: one picture of the title's. An order that takes longer than that never keeps up anyway.
+    j->most = fmin(fmax(fg_ema_dt, 1 / 60.0), 0.05);
+    j->due = rs_late && t->real_at > 0 ? t->real_at - 0.002 : 0;
     j->act = cb;
     j->makes = n > 0;
     j->chain = rs_chain;
@@ -506,17 +514,52 @@ static rp_end rs_bare(id<CAMetalDrawable> real, u64 frame_id, u64 called)
     return rp_follow(@[], real, &pair, NULL);
 }
 
+// Whether something of ours is still on its way, so that nothing may go to the window past it.
+static BOOL rs_busy(void) { return atomic_load(&rl_under_way) || (!present_when_done() && atomic_load(&present_line_has)); }
+// And whether all of it is with the window: at once, or after `seconds` at the most.
+static BOOL rs_settled(double seconds)
+{
+    const double until = rl_now() + seconds;
+    for (;; al_sleep(0.0002)) {
+        if (!rs_busy() && fl_over()) return YES;
+        if (rl_now() >= until) return NO;
+    }
+}
+// A place for a picture that has to wait in the line. It must not wait in the title's own texture: the title draws there again, and then a later
+// picture shows too early. So with all of them taken the title waits for one, for one picture of its own at the most. -1: there is none.
+static int rs_place_soon(void)
+{
+    const double until = rl_now() + fmin(fg_ema_dt, 1 / 30.0);
+    for (;; al_sleep(0.0002)) {
+        const int at = rl_place_free(-1, -1);
+        if (at >= 0 || rl_now() >= until) return at;
+    }
+}
 // With every present, ahead of asking for something to draw to: the made ones that were shown since the last, for the counter of this
 // thread; and how this one goes to the window. Returns whether a made picture can come ahead of it at all: not while the last one is still on
 // its way over the Neural Engine. `mine`: the Metal 4 presenter shows it.
+//
+// When Redstone makes them no more (MetalFX's turn, F10, a break) its last pictures are still on their way, and what comes behind them must not
+// overtake. The title is not held up for that: the next ones go the same way as before, without a made one ahead of them, until all of it is with
+// the window. A title that keeps the GPU busy always has one on its way when it presents; so every eighth waits for that, for one picture of the
+// title's at the most.
 static u64 rs_called;                       // when the title called the present at work
 static int rs_presenting(int mine, int want)
 {
     for (int n = atomic_exchange(&rs_seen, 0) + atomic_exchange(&fl_more, 0); n > 0; n--) fg_note_shown();
-    const BOOL late = mine && fl_asked() && rs_makes(&rs_choice);
-    if (late != rs_late) { rs_late = late; rn_anew(); if (!late) fl_drain(); }
-    rs_onto = nil;
+    rs_onto = nil;                          // what the last one did not need is nobody's any more
     rs_two = -1;
+    const BOOL makes = rs_makes(&rs_choice), late = mine && makes && fl_asked() && fl_ready();
+    if (late && !rs_late) { rs_late = YES; rn_anew(); }
+    if (!mine && rs_late) { fl_drain(); rs_late = NO; rn_anew(); }      // a picture that is recorded: Metal 3 draws it, and only to the window's own
+    if (rs_lined || rs_late) {
+        if (makes && late == rs_late) rs_leaving = 0;
+        else if (rs_settled(++rs_leaving % 8 ? 0 : fmin(fg_ema_dt, 1 / 30.0))) {
+            if (rs_late) { fl_drain(); rs_late = NO; rn_anew(); }
+            rs_lined = NO;
+            rs_leaving = 0;
+        } else want = 0;
+    }
     return want && (!rs_choice.wanted || rn_free());
 }
 // Something to draw to for a picture and all that may be made ahead of it, where the window is asked late; else NO, and the window is asked now. `real` stays nil if there is nothing.
@@ -526,12 +569,13 @@ static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong 
     if (!rs_late) return NO;
     int bare = 0;
     if (want) rs_two = rp_two(asked, &bare);
-    const u64 lets = fl_lets(bare);
+    const double until = fl_until(asked * 1e-9);
+    const u64 lets = fl_lets(bare, until);
     const int made = !want || !rs_two ? 0 : rs_two > 1 ? rs_two : 1, all = made > 1 ? made + 1 : 2;
     NSMutableArray *const onto = [NSMutableArray new];
-    for (int i = 0; i < made; i++) { id<CAMetalDrawable> const d = fl_next(all); if (d) [onto addObject:d]; else break; }
-    if (made > 1 && (int)onto.count < made) [onto removeAllObjects];
-    *real = fl_next(all);
+    // A made one is worth no waiting beyond that, and gives back what it has: the title's own needs it.
+    for (int i = 0; i < made; i++) { id<CAMetalDrawable> const d = fl_next(all, until, 0); if (d) [onto addObject:d]; else { [onto removeAllObjects]; break; } }
+    *real = fl_next(all, until, 1);
     rs_onto = onto;
     rs_held = now_ns() - asked;
     if (rs_choice.wanted) rn_paced(asked, rs_held - lets);

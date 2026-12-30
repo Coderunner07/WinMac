@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # How a picture of AMD Redstone gets to the window (tools/metal/bridge/redstone-line.h), with a network of the test's own that mixes the two
-# pictures (redstone-stub.h) and real queues: two of Metal 4 for the title and the window, one of Metal 3 between them. A few thousand
+# pictures (redstone-stub.sh) and real queues: two of Metal 4 for the title and the window, one of Metal 3 between them. A few thousand
 # pictures as they come, then with a network that is too slow, one that refuses, orders that are lost, and a title's picture that never
 # ends. What has to hold: the title's own pictures are all shown, once and in their order; a made one has the colour between its two and
 # stands ahead of the second; nothing waits for longer than it may; no place is written while somebody still reads it.
@@ -10,6 +10,7 @@ set -eu
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/winmac-redstone-handover.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+sh "$REPO/tools/macos/tests/redstone-stub.sh" > "$TMP/redstone-stub.h"
 cat > "$TMP/test.m" <<'OBJC'
 #include <stdatomic.h>
 static _Atomic int loses;           // the next order of the network counts as lost
@@ -211,6 +212,6 @@ int main(void)
     return 0;
 }
 OBJC
-/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function -Werror -iquote "$REPO/tools/metal/bridge" -iquote "$REPO/tools/macos/tests" \
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function -Werror -iquote "$REPO/tools/metal/bridge" -iquote "$TMP" \
     -x objective-c "$TMP/test.m" -framework Foundation -framework Metal -o "$TMP/test"
 "$TMP/test"

@@ -12,7 +12,8 @@
 // One thing the window did beside that has to be done here: by keeping its pictures back it held up a title that keeps the GPU busy all the time. Without that such a title runs ahead of the screen for as long as
 // there are textures, and what the player does shows twice as late. See fl_lets.
 //
-// It costs one copy for each picture that shows, and memory for as many as are drawn and not copied yet: 6 textures, 8 or 10 with more than one made picture ahead of each real one (WINMAC_FG_PICTURES).
+// It costs one copy for each picture that shows, and memory for as many as are drawn and not copied yet: 6 textures, 8 or 10 with more than one made picture ahead of each real one (WINMAC_FG_PICTURES), and two or more
+// besides while the GPU draws nothing for longer than a picture of the title's.
 //
 // With more than one there may be no time to spare on the screen: one that is late pushes all behind it. So each of those is named with the time until which it is worth while, and one that is not with the window by
 // then is left out. The title's own never is.
@@ -22,8 +23,9 @@
 #include "redstone-deadline.h"
 #include "redstone-pacing.h"
 
-enum { FL_PAIRS = 6, FL_MOST = 2 * (PLAN_MOST + 1) + 2 };
+enum { FL_PAIRS = 6, FL_MOST = 2 * (PLAN_MOST + 1) + 4 };          // so many textures at the most: two pairs, one that is being copied, and two or more that only the title's own may have
 #define FL_SHARE 0.7                                // of the time from one pair to the next the title is held from when the GPU began with the one before. The window did so for about as much
+#define FL_MOST_HELD 1.25                           // and for so many pictures of its own at the most, whatever the GPU does
 #define FL_HOLD 0.040                               // s of it at the most
 #define FL_LOST 1.0                                 // s
 
@@ -65,7 +67,6 @@ static unsigned fl_handed, fl_through;              // pairs whose first order w
 static double fl_began, fl_pace;                    // when it began with the last of them, and how far apart these are
 static int fl_new;                                  // a pair begins, and none of its orders is with the GPU. The presenting thread's
 static struct { __strong id<MTLTexture> of; int used; } fl_places[FL_MOST];
-static dispatch_semaphore_t fl_free;                // counts the places
 static int fl_taken;                                // so many are used. Under fl_lock
 static _Atomic int fl_more;                         // so many made ones of those that may be left out have come to the window since the counter looked
 static id<MTLCommandQueue> fl_queue;
@@ -135,7 +136,6 @@ static double fl_clock(void) { return now_ns() * 1e-9; }
     }
     pthread_mutex_unlock(&fl_lock);
     if (gone) unresident(gone);
-    if (was >= 0) dispatch_semaphore_signal(fl_free);
 }
 // It is not to show after all: who wanted to hear when it did hears that, as from one of the window's. What it is drawn to stays taken for as long as somebody has it: the order that draws it may be on its way.
 - (void)leftOut
@@ -180,9 +180,12 @@ static void fl_begun(double from)
 // The copy: texel by texel, for whatever format the window has. Light of HDR and codes of any other go through as they are.
 static id<MTLRenderPipelineState> fl_program(MTLPixelFormat format)
 {
-    static NSMutableDictionary *all;
+    static NSMutableDictionary *all;                // under `lock`
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
     if (!all) all = [NSMutableDictionary new];
     id<MTLRenderPipelineState> p = all[@(format)];
+    pthread_mutex_unlock(&lock);
     if (p) return p;
     NSError *e = nil;
     id<MTLLibrary> const library = [device newLibraryWithSource:
@@ -195,8 +198,11 @@ static id<MTLRenderPipelineState> fl_program(MTLPixelFormat format)
     d.fragmentFunction = [library newFunctionWithName:@"f"];
     d.colorAttachments[0].pixelFormat = format;
     p = library ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
-    if (p) all[@(format)] = p;
-    else { static int said; if (!said++) fprintf(stderr, "winmac_metal: WINMAC_FG_LATE: no program for the window's format %lu: %s\n", (unsigned long)format, e.localizedDescription.UTF8String ?: "?"); }
+    if (p) {
+        pthread_mutex_lock(&lock);
+        all[@(format)] = p;
+        pthread_mutex_unlock(&lock);
+    } else { static int said; if (!said++) fprintf(stderr, "winmac_metal: WINMAC_FG_LATE: no program for the window's format %lu: %s\n", (unsigned long)format, e.localizedDescription.UTF8String ?: "?"); }
     return p;
 }
 static void fl_tells(WinMacLate *l, double time)
@@ -302,32 +308,39 @@ static void *fl_thread(void *none)
     return NULL;
 }
 // Ahead of a pair, on the title's thread: until the GPU has begun with the pair before and FL_SHARE of the time from one to the next has passed. It is at the title's work for this pair by then, and there is enough of
-// that left for the title to be back with the next. After a second it goes on whatever is the matter, as with the window. Returns the ns it took.
+// that left for the title to be back with the next. It never takes longer than about one picture of the title's: where the GPU is busy with something else for longer, there are textures left for the title to go on.
+// Returns the ns it took.
 // `bare`: the title fills the screen by itself (plan_bare). Then all of its pictures have to be with the window first, and that has to have another one: what the title waited for before there were textures of our own.
-static u64 fl_lets(int bare)
+static double fl_until(double called)               // so long the title is held at the most, for all of this together
+{
+    pthread_mutex_lock(&fl_lock);
+    const double until = called + (fl_pace > 0 ? fmin(fmax(FL_MOST_HELD * fl_pace, 0.010), FL_HOLD) : FL_HOLD);
+    pthread_mutex_unlock(&fl_lock);
+    return until;
+}
+static u64 fl_lets(int bare, double until)
 {
     const u64 began = now_ns();
-    const double until = began * 1e-9 + FL_LOST;
     pthread_mutex_lock(&fl_lock);
     fl_ahead = bare;
     while (((int)(fl_handed - fl_through) > 0 || (bare && fl_open > 0)) && fl_clock() < until) fl_wait(fmax(0.0001, until - fl_clock()));
-    fl_through = fl_handed;                         // one that never came back holds up nobody twice
-    const double left = fl_began + fmin(FL_SHARE * fl_pace, FL_HOLD) - fl_clock();
+    fl_through = fl_handed;                         // one that is late, or never comes back, holds up nobody twice
+    const double left = fmin(fl_began + fmin(FL_SHARE * fl_pace, FL_HOLD), until) - fl_clock();
     pthread_mutex_unlock(&fl_lock);
     if (left > 0) al_sleep(fmin(left, FL_HOLD));
     fl_new = 1;
     return now_ns() - began;
 }
-// In place of -[CAMetalLayer nextDrawable], on the title's thread: it waits until one of the textures is free, for a second at the most. `row`: so many pictures this one of the title's gets, its own as well. Where there
+// In place of -[CAMetalLayer nextDrawable], on the title's thread: it waits until one of the textures is free, until `until`. Behind that there is none for a made picture; for the title's own (`own`) there are spare
+// ones, so it only stands on if all of those are taken as well, for a second at the most. `row`: so many pictures this one of the title's gets, its own as well. Where there
 // are fewer of them than there could be not all textures are used either: on a screen that is a little slower than the title they fill up, and each is a picture more that the title runs ahead.
-static id<CAMetalDrawable> fl_next(int row)
+static id<CAMetalDrawable> fl_next(int row, double until, int own)
 {
     static dispatch_once_t once;
     static int thread;
     dispatch_once(&once, ^{
         pthread_t th;
         fl_due = [NSMutableArray new];
-        fl_free = dispatch_semaphore_create(fg_pictures() > 2 ? 2 * fg_pictures() + 2 : FL_PAIRS);
         fl_queue = [device newCommandQueueWithMaxCommandBufferCount:8];
         fl_queue.label = @"winmac.window";
         thread = fl_queue && !pthread_create(&th, NULL, fl_thread, NULL);
@@ -339,17 +352,19 @@ static id<CAMetalDrawable> fl_next(int row)
     const NSUInteger w = (NSUInteger)size.width, h = (NSUInteger)size.height;
     const MTLPixelFormat format = layer.pixelFormat;
     if (!w || !h) return nil;
-    const double until = fl_clock() + FL_LOST;
-    if (dispatch_semaphore_wait(fl_free, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FL_LOST * 1e9)))) return nil;
+    const int usual = fg_pictures() > 2 ? MAX(FL_PAIRS, 2 * row + 2) : FL_PAIRS;
+    const double lost = fl_clock() + FL_LOST;
     int place = -1;
     pthread_mutex_lock(&fl_lock);
-    while (fg_pictures() > 2 && fl_taken >= MAX(FL_PAIRS, 2 * row + 2) && fl_clock() < until) fl_wait(fmax(0.0001, until - fl_clock()));
+    while (fl_taken >= usual && fl_clock() < until) fl_wait(fmax(0.0001, until - fl_clock()));
+    while (own && fl_taken >= FL_MOST && fl_clock() < lost) fl_wait(fmax(0.0001, lost - fl_clock()));
+    if (fl_taken >= (own ? FL_MOST : usual)) { pthread_mutex_unlock(&fl_lock); return nil; }
     for (int pass = 0; pass < 2 && place < 0; pass++)                  // one that is there already, else any
         for (int i = 0; i < FL_MOST && place < 0; i++) {
             id<MTLTexture> const t = fl_places[i].of;
             if (!fl_places[i].used && (pass || (t && t.width == w && t.height == h && t.pixelFormat == format))) place = i;
         }
-    if (place < 0) { pthread_mutex_unlock(&fl_lock); dispatch_semaphore_signal(fl_free); return nil; }
+    if (place < 0) { pthread_mutex_unlock(&fl_lock); return nil; }
     fl_places[place].used = 1;
     fl_taken++;
     fl_going = 0;
@@ -373,6 +388,27 @@ static id<CAMetalDrawable> fl_next(int row)
     l->picture = t;
     atomic_store(&fl_ever, 1);
     return (id)l;
+}
+// Whether all that went this way is with the window, or was left out.
+static int fl_over(void)
+{
+    pthread_mutex_lock(&fl_lock);
+    const int open = fl_open;
+    pthread_mutex_unlock(&fl_lock);
+    return !open;
+}
+// The program of the copy for the window's format, made in the background when it is first asked for: the first picture would wait for it. 0: not yet.
+static int fl_ready(void)
+{
+    static MTLPixelFormat asked;                    // the presenting thread's
+    static _Atomic unsigned long there;
+    const MTLPixelFormat format = layer.pixelFormat;
+    if (atomic_load(&there) == format) return 1;
+    if (asked != format) {
+        asked = format;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ if (fl_program(format)) atomic_store(&there, format); });
+    }
+    return 0;
 }
 // Until all that went this way is with the window, also what is still to be named to it. Whoever asks the window itself again comes behind them then. Not for ever: what is left after that is shown when it can be.
 static void fl_drain(void)

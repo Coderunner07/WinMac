@@ -29,7 +29,7 @@
 #define RL_WELL(done) ((done).status == MTLCommandBufferStatusCompleted)
 #endif
 
-enum { RL_PLACES = 5, RL_OUTS = 3 };
+enum { RL_PLACES = 8, RL_OUTS = 3 };        // a place is only made when it is needed: usually three or four. The rest is for orders that take far too long
 static _Atomic int rl_place_holds[RL_PLACES], rl_out_holds[RL_OUTS];
 
 @interface WinMacRedHold : NSObject { @public int place[2], out; }
@@ -74,6 +74,7 @@ enum { RL_SHOWN, RL_BEGINS, RL_LATE, RL_LOST, RL_NEVER };   // what became of a 
     uint64_t value;                 // has reached that
     double limit;                   // s it is waited for at the most; behind that the title's own is shown all the same
     double most;                    // s the title's own waits for the made one behind its own work, at the most
+    double due;                     // but until then in any case: it is not to show sooner anyway. 0: nobody planned that
     id<MTLCommandBuffer> act;       // the network's order, committed here; nil: there is none
     BOOL makes;                     // it makes a picture. Else it begins a history, and nobody waits for it
     unsigned chain;                 // goes up with every fresh start of the network's history
@@ -121,7 +122,7 @@ static void rl_goes(WinMacRedJob *a, id<MTLCommandBuffer> act)
 static void rl_run(WinMacRedJob *a)
 {
     const BOOL there = [a->after waitUntilSignaledValue:a->value timeoutMS:(uint64_t)(a->limit * 1e3)];
-    const double begun = rl_now(), until = begun + a->most;
+    const double begun = rl_now(), until = fmax(begun + a->most, fmin(a->due, begun + 0.1));
     int how = RL_NEVER;
     double took = 0;
     // The network works in one set of buffers: the order before has to be over. It is, unless that one was late.

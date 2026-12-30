@@ -135,9 +135,10 @@ static struct al_picture *al_of(unsigned nr) { return &al_ring[nr % AL_RING]; }
 #include "fg-redstone-plan.h"
 
 static _Atomic int heard;
+static double until_ = 1e12; static int own_ = 1;
 static id<CAMetalDrawable> takes(int number, int row)
 {
-    id<CAMetalDrawable> d = fl_next(row);
+    id<CAMetalDrawable> d = fl_next(row, until_, own_);
     if (d) { ((Texture *)(id)d.texture).number = number; [d addPresentedHandler:^(id<MTLDrawable> x) { (void)x; atomic_fetch_add(&heard, 1); }]; }
     return d;
 }
@@ -158,7 +159,7 @@ int main(void)
         // Pairs of a title of 40 a second: the made one at once, the real one half a picture later. The real one is drawn first.
         const int pairs = 200;
         for (int i = 0; i < pairs; i++) @autoreleasepool {
-            fl_lets(0);
+            fl_lets(0, fl_until(fl_clock()));
             CHECK(fl_first() && !fl_first());
             id<CAMetalDrawable> a = takes(2 * i + 1, 2), b = takes(2 * i + 2, 2);
             CHECK(a && b, "pair %d", i);
@@ -208,21 +209,22 @@ int main(void)
         settles();
         CHECK(shown_n == from + 1 && shown_[from] == 3 && atomic_load(&heard) == 3 && shown_at[from] - began < 1.5, "%d shown, %d heard, after %.2f s", shown_n - from, heard, shown_at[from] - began);
 
-        // The first order of a pair never comes back: the title goes on after a second, and is not held for it again.
-        fl_lets(0); fl_first();
+        // The first order of a pair never comes back: the title goes on after about a picture, and is not held for it again.
+        fl_lets(0, fl_until(fl_clock())); fl_first();
         began = fl_clock();
-        fl_lets(0);
-        CHECK(fl_clock() - began > 0.9 && fl_clock() - began < 1.3);
+        fl_lets(0, fl_until(began));
+        CHECK(fl_clock() - began > 0.008 && fl_clock() - began < 0.06, "%.3f", fl_clock() - began);
         fl_first(); fl_begun(fl_clock());
         began = fl_clock();
-        fl_lets(0);
-        CHECK(fl_clock() - began < 0.1, "%.3f", fl_clock() - began);
+        fl_lets(0, fl_until(began));
+        CHECK(fl_clock() - began < 0.06, "%.3f", fl_clock() - began);
 
         // A window that is covered gives nothing: the title gets no texture after a second at the most, and all comes back when it does.
         from = shown_n;
         atomic_store(&gives_nothing, 1);
         int none = 0;
-        for (int i = 0; i < 9; i++) @autoreleasepool {
+        until_ = 0;                                 // nobody has time
+        for (int i = 0; i < FL_MOST + 2; i++) @autoreleasepool {
             began = fl_clock();
             id<CAMetalDrawable> d = takes(i, 2);
             CHECK(fl_clock() - began < 1.5, "the title stood for %.2f s", fl_clock() - began);
@@ -235,6 +237,41 @@ int main(void)
         CHECK(fl_open == 0 && fl_taken == 0, "%d open, %d taken", fl_open, fl_taken);
         fl_drain();
         CHECK(atomic_load(&resident) == 0, "%d textures are still in the list of memory", resident);
+
+        // The GPU draws nothing for 84 ms, then one after the other: a title of 30 a second goes on. No present holds it for longer than its limit, all its own pictures show, and made ones give way.
+        // Then a title that keeps the GPU busy for 40 ms of each 43: it is held as by the window, and not one made picture is given up for that.
+        for (int busy = 0; busy < 2; busy++) {
+            from = shown_n;
+            __block double chip = fl_clock() + (busy ? 0 : .084);
+            double most = 0;
+            int gave_up = 0;
+            const int all = busy ? 60 : 12;
+            for (int i = 0; i < all; i++) @autoreleasepool {
+                const double called = fl_clock(), until = fl_until(called);
+                fl_lets(0, until);
+                until_ = until; own_ = 0;
+                id<CAMetalDrawable> a = takes(3000 + i, 2);
+                own_ = 1;
+                id<CAMetalDrawable> b = takes(4000 + i, 2);
+                CHECK(b, "the title's own picture %d got nothing to draw to", i);
+                most = fmax(most, fl_clock() - called);
+                gave_up += !a;
+                const int first = fl_first();
+                chip = fmax(chip, fl_clock()) + (busy ? .040 : .002);
+                const double done = chip;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((done - fl_clock()) * 1e9)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ if (first) fl_begun(done); fl_is_drawn(b, 1); });
+                if (a) { drawn(a, done + .008 - fl_clock()); [a present]; }
+                [b presentAfterMinimumDuration:busy ? .018 : .012];
+                usleep(busy ? 3000 : 30000);
+            }
+            until_ = 1e12;
+            settles();
+            int own = 0;
+            for (int i = from; i < shown_n; i++) if (shown_[i] >= 4000) { CHECK(shown_[i] == 4000 + own, "%d", shown_[i]); own++; }
+            printf("redstone-late: %s: the title stood %.0f ms at most, %d of %d made pictures given up\n", busy ? "the GPU busy for 40 ms a picture" : "the GPU draws nothing for 84 ms", most * 1e3, gave_up, all);
+            CHECK(own == all && most < FL_HOLD + .006, "%d of %d, %.3f", own, all, most);
+            if (busy) CHECK(!gave_up);
+        }
 
         // The plan's bookkeeping: rows of up to three, some left out. Each pair is told once, and the plan learns the screen.
         atomic_store(&rp_least_ns, 8333333); atomic_store(&rp_step_ns, 4166667);
@@ -269,7 +306,7 @@ int main(void)
         CHECK(rp_plan.nr == 2000 && fabs(rp_plan.took - 1 / 30.0) < .001, "%u pairs, %.4f", rp_plan.nr, rp_plan.took);
         if (fg_pictures() > 2) CHECK(several > 1500, "%d rows, %d of several", rows, several);
         else CHECK(!several);
-        printf("redstone-late: PASS (%d of 9 pictures got no texture while the window gave none; %d of 2000 pairs had several made ones)\n", none, several);
+        printf("redstone-late: PASS (%d of 14 pictures got no texture while the window gave none; %d of 2000 pairs had several made ones)\n", none, several);
         fflush(NULL);
         _exit(0);
     }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # AMD Redstone in the Metal 4 presenter (tools/metal/bridge/fg-redstone.h, fg-late.h, mtl4-fx.h), with the whole bridge in one file, a network of the
-# test's own that mixes two pictures half and half (redstone-stub.h) and a layer without a window. The bridge gets what a title sends: an upscale
+# test's own that mixes two pictures half and half (redstone-stub.sh) and a layer without a window. The bridge gets what a title sends: an upscale
 # with depth and motion, a picture of one colour, a HUD in a plane of its own, a present. What it gives to the window is read back. What has to hold: the
 # title's own pictures all come, once and in their order; one ahead of them lies between its two; the HUD has its own colour in both; nothing
 # is black and nothing stalls, whatever the network does; MetalFX makes the pictures where Redstone cannot, and F10 changes between them.
@@ -10,6 +10,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/winmac-redstone-present.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+sh "$ROOT/tools/macos/tests/redstone-stub.sh" > "$TMP/redstone-stub.h"
 sed -n '/^cat > "\$out\/winmac-family.h" <<.HEADER.$/,/^HEADER$/p' "$ROOT/tools/macos/metal-bridge.sh" | sed '1d;$d' > "$TMP/winmac-family.h"
 {
     sed -n '/^#import <AppKit\/AppKit.h>/,/^OBJC$/p' "$ROOT/tools/macos/metal-bridge.sh" | sed '$d'
@@ -96,6 +97,9 @@ static struct new_buffer_args up;
 static int nr;                              // of the title's picture; its colour is level(nr)
 static int level(int n) { return 40 + n * 20 % 160; }
 static int first_of_run, seen_before, title_us = 6000;
+// How long the title stood in each present() of this phase. Told apart when the GPU's own times are known: what a single order of the network kept it busy meanwhile, and the rest, which is waiting of ours or of the window.
+static struct stand { int nr; double from, to; } stands[4096];
+static int stands_n;
 enum { NO_HUD, OWN_PLANE, IN_PICTURE };         // the HUD: none, in a plane of its own, or drawn into the picture behind a copy of the scene (fg-ui-split.h)
 static void picture_(int with_hud)
 {
@@ -132,6 +136,9 @@ static void picture_(int with_hud)
         const u64 from = now_ns();
         present(&p);
         CHECK(p.ok, "picture %d was not presented", n);
+        const u64 to_ = now_ns();
+        CHECK(stands_n < 4096);
+        if (n >= 12) stands[stands_n++] = (struct stand){ n, from * 1e-9, to_ * 1e-9 };
         CHECK(n < 12 || now_ns() - from < 500000000ull, "the title stood for %.0f ms at picture %d", (now_ns() - from) * 1e-6, n);
         usleep((useconds_t)title_us);
     }
@@ -172,7 +179,17 @@ static int looks(const char *name, int with_hud, int mixed)
 
     }
     CHECK(next == nr + 1, "%s: the last one shown is %d of %d", name, next - 1, nr);
-    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3);
+    double stood = 0, busy = 0, ours = 0;
+    int worst = 0;
+    for (int i = 0; i < stands_n; i++) {
+        const double all_ = stands[i].to - stands[i].from, chip = stub_busy(stands[i].from, stands[i].to);
+        if (all_ > stood) { stood = all_; busy = chip; }
+        if (all_ - chip > ours) { ours = all_ - chip; worst = stands[i].nr; }
+    }
+    stands_n = 0;
+    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most, the title stood %.1f ms at most (%.1f of it one order of the network), %.1f beside such an order\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3, stood * 1e3, busy * 1e3, ours * 1e3);
+    // Beside a single order that the GPU is at it may stand for one picture of the screen. The window itself gives a pair its two pictures one after the other, so where the title asks it directly that is one more.
+    CHECK(ours < (rs_late ? 1 : 2) / 120.0 + 0.001, "%s: the title stood for %.1f ms beside an order of the network, at picture %d", name, ours * 1e3, worst);
     CHECK(gap < 0.3 || first_of_run < 12, "%s: a stall", name);     // (MetalFX's own programs are made in the first few)
     if (mixed) CHECK(metalfx <= made / 20, "%s: %d of the network's pictures are not between their two", name, metalfx);
     CHECK(!atomic_load(&stub.wrong), "%s: the network's rules were broken", name);
@@ -258,9 +275,12 @@ int main(void)
             begins(); for (int i = 0; i < 30; i++) picture_(1);
             looks("late: far too slow", 1, 0);
             stub.rounds = 50;
+            usleep(200000);
             // MetalFX, off and back: what went late is on the screen before what comes behind it.
-            f10(1); begins(); for (int i = 0; i < 40; i++) picture_(1); looks("late: F10: MetalFX", 1, 0);
-            CHECK(!rs_late && !fl_open);
+            f10(3); begins(); for (int i = 0; i < 40; i++) picture_(1); looks("late: chosen again", 1, 0);
+            f10(1); begins(); for (int i = 0; i < 40; i++) picture_(1);
+            const int made_by_metalfx = looks("late: F10: MetalFX", 1, 0) > 20;
+            CHECK(!rs_late && !fl_open && made_by_metalfx, "it is still the line's turn");
             f10(3); begins(); for (int i = 0; i < 60; i++) picture_(1); CHECK(looks("late: F10: AMD Redstone", 1, 0) > 40);
             f10(0); begins(); for (int i = 0; i < 20; i++) picture_(1); CHECK(!looks("late: F10: off", 1, 0));
             printf("redstone-present: PASS, the window asked late, %d pictures, Neural Engine %d\n", fg_pictures(), redstone_neural_asked());
@@ -340,6 +360,17 @@ int main(void)
         begins(); for (int i = 0; i < 60; i++) picture_(1);
         looks("far too slow", 1, 0);
         CHECK(!rs_makes(&rs_choice));
+        // That change again and again: whether a place is free for a picture then is a matter of a few ms.
+        for (int again = 0; again < 8; again++) {
+            stub.rounds = 50;
+            usleep(300000);
+            f10(0); f10(3);
+            begins(); for (int i = 0; i < 20; i++) picture_(1);
+            looks("chosen again", 1, 0);
+            stub.rounds = 400000;
+            begins(); for (int i = 0; i < 50; i++) picture_(1);
+            looks("far too slow, again", 1, 0);
+        }
         puts("redstone-present: PASS");
         fflush(NULL);
         _exit(0);
@@ -349,7 +380,7 @@ int main(void)
 OBJC
 } > "$TMP/test.m"
 /usr/bin/clang -include "$TMP/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
-    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$ROOT/tools/macos/tests" -I"$ROOT" \
+    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$TMP" -I"$ROOT" \
     -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
     -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/test"
 run() {

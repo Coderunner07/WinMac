@@ -1,3 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Not a test: prints the stand-in for AMD's network that redstone-handover.sh and redstone-present.sh are built with.
+cat <<'OBJC'
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A stand-in for AMD's network behind the functions of tools/metal/bridge/redstone.h, for tests: it mixes the two pictures half and half.
 // It keeps the rules the real one has: `before` is the `now` of the last call, a fresh start gives no picture, the acts come in their order.
@@ -5,6 +9,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include "redstone.h"
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -23,6 +28,16 @@ static struct {
     int asked, networks;
 } stub = { .ready = 1 };
 static const void *stub_last;
+enum { STUB_ORDERS = 4096 };
+static struct { double from, to; } stub_orders[STUB_ORDERS];       // when the GPU was at each of them (s)
+static _Atomic int stub_orders_n;
+// The longest time a single one of them kept the GPU busy between `from` and `to`.
+static double stub_busy(double from, double to)
+{
+    double most = 0;
+    for (int i = 0; i < STUB_ORDERS && i < atomic_load(&stub_orders_n); i++) most = fmax(most, fmin(to, stub_orders[i].to) - fmax(from, stub_orders[i].from));
+    return most;
+}
 static id<MTLComputePipelineState> stub_mix;
 struct redstone_ahead { __unsafe_unretained id<MTLTexture> now, before, out; int next; };
 
@@ -39,6 +54,12 @@ static int stub_encode_at(id<MTLCommandBuffer> cb, float t, id<MTLTexture> now, 
         stub_mix = lib ? [cb.device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"mix_two"] error:&e] : nil;
         if (!stub_mix) { printf("stub: %s\n", e.localizedDescription.UTF8String); return 0; }
     }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted) return;
+        const int n = atomic_fetch_add(&stub_orders_n, 1) & (STUB_ORDERS - 1);
+        stub_orders[n].from = done.GPUStartTime;
+        stub_orders[n].to = done.GPUEndTime;
+    }];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     if (wait) [e waitForFence:wait];
     [e setComputePipelineState:stub_mix];
@@ -139,3 +160,4 @@ int redstone_times(id<MTLCommandBuffer> cb, struct redstone_ahead *a, float t, i
 }
 float redstone_camera_share(void) { return 1; }
 const char *redstone_way(void) { return "the stand-in"; }
+OBJC
