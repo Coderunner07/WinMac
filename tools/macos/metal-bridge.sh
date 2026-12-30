@@ -88,6 +88,33 @@ if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
     set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
 fi
 
+# AMD's frame generation beside Apple's (redstone.h). Nothing of AMD's is built in: it reads the folder that tools/macos/redstone/install.sh
+# makes on each Mac, and without that folder it says so and does nothing. A Mac that cannot build it gets a bridge that says that instead.
+redstone="$tmp_dir/redstone.o"
+redstone_none="$tmp_dir/redstone-none.o"
+redstone_flags=
+[ "$clang_arch" != arm64 ] || redstone_flags="-ffp-contract=off"
+/usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O2 -fobjc-arc -fvisibility=hidden -Wall \
+    -x objective-c -c "$bridge/redstone-none.h" -o "$redstone_none"
+if ! /usr/bin/clang++ -arch "$clang_arch" $redstone_flags -std=c++20 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden -Wall \
+    -x objective-c++ -c "$bridge/redstone-glue.h" -o "$redstone" 2> "$tmp_dir/redstone.log"; then
+    echo "AMD Redstone is not in this bridge, frame generation stays with MetalFX: $(grep -m1 'error' "$tmp_dir/redstone.log" || echo 'clang++ did not run')" >&2
+    redstone="$redstone_none"
+fi
+set -- "$@" -x none "$redstone" -lc++
+# Its two networks on the Neural Engine: a library of its own beside the bridge, opened with WINMAC_REDSTONE_NEURAL alone.
+# Only for arm64: macOS gives the Neural Engine to no program under Rosetta. Never leave an old one beside a new bridge.
+engine="$out/$unix_dir/redstone-engine.dylib"
+rm -f "$engine"
+if [ "$clang_arch" = arm64 ] && [ "$redstone" != "$redstone_none" ]; then
+    if sh "$(dirname "$0")/redstone/engine.sh" "$tmp_dir/redstone-engine.dylib" 2> "$tmp_dir/redstone.log"; then
+        codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$tmp_dir/redstone-engine.dylib" 2>/dev/null || codesign -s - -f "$tmp_dir/redstone-engine.dylib" 2>/dev/null
+        mv -f "$tmp_dir/redstone-engine.dylib" "$engine"
+    else
+        echo "AMD Redstone computes on the graphics chip alone with this bridge: $(grep -m1 'error' "$tmp_dir/redstone.log" || echo 'its library for the Neural Engine was not built')" >&2
+    fi
+fi
+
 # The launcher needs the same family before the title chooses its output size.
 cat > "$out/winmac-family.h" <<'HEADER'
 #import <Metal/Metal.h>
@@ -9359,12 +9386,15 @@ nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_uni
 mv -f "$so_tmp" "$so"
 
 if [ "$clang_arch" = x86_64 ]; then
+    # This one only prepares shaders and shows no pictures.
+    /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -fvisibility=hidden -Wall \
+        -x objective-c -c "$bridge/redstone-none.h" -o "$tmp_dir/redstone-native.o"
     /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
         -iquote "$(dirname "$0")/../metal/frame-replay" \
         -iquote "$(dirname "$0")/../metal/bridge" \
         -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
         -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-        -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+        -I"$(dirname "$0")/../.." -x none "$tmp_dir/redstone-native.o" -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
     codesign -s - -f "$dylib" 2>/dev/null
     nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
 else
