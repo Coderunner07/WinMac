@@ -419,6 +419,17 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # With hardware rays the top-level structures are updated where they stand, 12 times in a row at most, in place of
   # being built each frame. Measured on Apple family 10 (M5 Pro) only.
   if [ "$fg_family" = 1010 ] && [ "${WINMAC_METAL_RT:-}" = only ]; then d WINMAC_METAL_RT_TOP_REFIT 12; fi
+  # Hardware rays build their structures on a Metal 4 queue of their own, beside passes that need none (ray-queue.h). On for
+  # every Apple family; run on family 10 (M5 Pro) only. 0 turns it off.
+  # Against GPU stops in ray work, seen on Apple family 9 (M3, M4) only: a command buffer that traces rays, and the two after
+  # it, go to the GPU when the one before is done, and rays never begin an encoder. Not run on that family here, and not
+  # proven to help. 0 turns each off.
+  case "${WINMAC_METAL_RT:-}" in only|1)
+    d WINMAC_MTL4_RT_QUEUE 1
+    if [ "$fg_family" = 1009 ]; then
+      d WINMAC_MTL4_TURNS 2; d WINMAC_MTL4_RAY_START 6; d WINMAC_MTL4_RAY_START_AFTER_ERROR 8
+    fi ;;
+  esac
   d WINMAC_METAL_REFLECTION_OPT 1
   d WINMAC_SHADOW_26 1
   # Metal 4: command queue with inline MetalFX, exact-box blit coalescing, Metal 4 pipeline compiler (families 7 and 8
