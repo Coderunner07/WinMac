@@ -371,6 +371,9 @@ Fsr4InputSurface surface(id<MTLTexture> tex) {
     return {uint32_t(tex.width), uint32_t(tex.height), 0, 0};
 }
 
+// What an exception says. Not every one has a reason.
+const char *why(NSException *e) { return e.reason.UTF8String ?: e.name.UTF8String; }
+
 bool readable(id<MTLTexture> t) {
     return t && !t.framebufferOnly && (!t.usage || (t.usage & MTLTextureUsageShaderRead));
 }
@@ -542,7 +545,7 @@ static int encode_guarded(id cb, id key, id<MTLDevice> device, bool m4, const Wi
             return skip(e.what());
         }
     } @catch (NSException *exception) {
-        return skip(exception.reason.UTF8String);
+        return skip(why(exception));
     }
 }
 
@@ -605,7 +608,7 @@ void winmac_fsr4_prepare(id<MTLDevice> device, NSString *path) {
                 skip(e.what());
             }
         } @catch (NSException *exception) {
-            skip(exception.reason.UTF8String);
+            skip(why(exception));
         }
         if (ok) {
             // The stream starts as new: its targets and slots were the dropped buffer's.
@@ -628,7 +631,7 @@ int winmac_fsr4_encode_mtl4(id cb4, id key, id<MTLDevice> device, const WinMacFS
     return encode_guarded(cb4, key, device, true, f);
 }
 
-int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags) {
+static int encode_scaler(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags) {
     if (!scaler) return winmac_fsr4_encode_frame(cb, nullptr);
     if (scaler.reactiveMaskTexture) {
         std::lock_guard<std::mutex> lock(gate);
@@ -668,6 +671,16 @@ int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, 
     f.jitteredMV = !!(flags & 4);
     f.autoExposure = f.exposure == nil;
     return winmac_fsr4_encode_frame(cb, &f);
+}
+
+int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, uint64_t flags) {
+    // MetalFX picks the class behind the protocol of a scaler, and one that does not answer to all of it raises. Nobody else catches that.
+    @try {
+        return encode_scaler(cb, scaler, flags);
+    } @catch (NSException *exception) {
+        std::lock_guard<std::mutex> lock(gate);
+        return skip(why(exception));
+    }
 }
 SOURCE
 
