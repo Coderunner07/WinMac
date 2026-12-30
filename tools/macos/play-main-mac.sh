@@ -287,6 +287,7 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
   # Only a caller-supplied switch takes precedence over settings.ini.
   export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
+  [ -z "${WINMAC_REDSTONE_FG:-}" ] || export WINMAC_METALFX_FG_EXPLICIT=1
   d WINMAC_METALFX_FG 1
   # A wrap that overlaps no other is added without the lock that every heap slot built on a recording thread reads,
   # and on which those threads stood. 0 turns it off.
@@ -344,6 +345,20 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     fg_family=0
   done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # AMD Redstone, a second maker of generated frames beside MetalFX (WINMAC_REDSTONE_FG=1; tools/macos/redstone/README.md).
+  # MetalFX stays the default on every Apple family. The folder is named whenever it is there, so that F10 can choose it.
+  # Where it was chosen, its two networks run on the Neural Engine on Apple family 9 and later if they were made for that
+  # (install.sh --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU. Only under native
+  # ARM64 Wine: macOS gives the Neural Engine to no program under Rosetta.
+  redstone_dir="${WINMAC_REDSTONE_ROOT:-${HOME:-}/Library/Application Support/WinMac/redstone}"
+  if [ -f "$redstone_dir/redstone.json" ]; then
+    d WINMAC_REDSTONE_ROOT "$redstone_dir"
+    if [ "${WINMAC_REDSTONE_FG:-0}" = 1 ] && [ "$fg_family" -ge 1009 ] && [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ -d "$redstone_dir/neural" ]; then
+      d WINMAC_REDSTONE_NEURAL 1
+    fi
+  elif [ "${WINMAC_REDSTONE_FG:-0}" = 1 ]; then
+    echo "AMD Redstone was asked for and is not set up: MetalFX makes the generated frames. Setup: sh tools/macos/redstone/install.sh" >&2
+  fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
   # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved

@@ -43,6 +43,14 @@ fn explicit_frame_options_override_only_their_own_saved_choice() {
     }
 }
 
+#[test]
+fn frame_generation_takes_the_old_word_and_the_makers() {
+    let s = SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+    let value = |text| parse(s, text).unwrap().map(|i| s.choices[i].value);
+    assert_eq!([value("off"), value("on"), value("metalfx"), value("Redstone"), value("default")], [Some(0.), Some(1.), Some(1.), Some(3.), None]);
+    assert_eq!([value("0"), value("1"), value("3")], [Some(0.), Some(1.), Some(3.)]);
+}
+
 struct Opt {
     def: &'static Setting,
     /// The choice for this run. None uses the launcher's value.
@@ -80,6 +88,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     let raw = match def.target {
         Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
+        Target::FrameGeneration if env("WINMAC_REDSTONE_FG").as_deref() == Some("1") => "3".to_owned(),
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::AntiLag => env("WINMAC_ANTI_LAG")?,
@@ -144,6 +153,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     }
     // Older profiles saved the single dispatch option as "on".
     if s.key == "dualsense_scanner" && value.eq_ignore_ascii_case("on") {
+        return s.choices.iter().position(|c| c.value == 1.).map(Some);
+    }
+    // And MetalFX was the only maker of generated frames.
+    if s.key == "frame_generation" && value.eq_ignore_ascii_case("on") {
         return s.choices.iter().position(|c| c.value == 1.).map(Some);
     }
     let n = value.parse::<f64>().ok()?;
@@ -279,7 +292,8 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler => upscaler_status(),
         Target::FrameGeneration => match live::state(Live::FrameGeneration) {
             Some((_, false)) => "Not on this Mac: MetalFX frame interpolation needs macOS 26.".to_owned(),
-            Some((1, true)) => "On: needs the temporal upscaler, and shows while the world is drawn.".to_owned(),
+            Some((3, true)) => "On, by AMD Redstone; MetalFX where it cannot. Needs the temporal upscaler.".to_owned(),
+            Some((1, true)) => "On, by MetalFX: needs the temporal upscaler, and shows while the world is drawn.".to_owned(),
             Some((_, true)) => "Off.".to_owned(),
             None => String::new(),
         },
