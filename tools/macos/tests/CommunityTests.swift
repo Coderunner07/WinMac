@@ -29,17 +29,17 @@ struct CommunityTests {
         var expected = local
         expected.values[fg] = nil
         expected.values.merge(source.values) { _, v in v }
-        try ConfigFile.export(expected, to: file)
+        let supported = ConfigFile.Support(fsrInstalled: true, reducedGrid: true, hardwareRays: true)
+        let unsupported = ConfigFile.Support(fsrInstalled: false, reducedGrid: false, hardwareRays: false)
+        try ConfigFile.export(expected, support: supported, to: file)
         let data = try Data(contentsOf: file)
-        try ConfigFile.export(source, to: file)
+        try ConfigFile.export(source, support: supported, to: file)
         let clean = try Data(contentsOf: file)
         precondition(data == clean, "private settings leaked")
         let exported = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let fields = exported["values"] as! [String: Any]
         precondition(fields.count == 20 && fields[fg] is NSNull && fields["RAYS"] as? String == "compute")
         let doc = try ConfigFile.read(file)
-        let supported = ConfigFile.Support(fsrInstalled: true, reducedGrid: true, hardwareRays: true)
-        let unsupported = ConfigFile.Support(fsrInstalled: false, reducedGrid: false, hardwareRays: false)
         func preview(_ doc: ConfigFile, fsr: Bool = true, grid: Bool = true) throws -> ConfigFile.Preview {
             try doc.preview(local, support: .init(fsrInstalled: fsr, reducedGrid: grid, hardwareRays: true))
         }
@@ -62,7 +62,7 @@ struct CommunityTests {
         var dormant = local
         dormant.values["WINMAC_METALFX_FG_CLEAN"] = "1"
         dormant.values[upscaler.id] = "fsr4-lite"
-        try ConfigFile.export(dormant, to: file)
+        try ConfigFile.export(dormant, support: supported, to: file)
         let active = try preview(ConfigFile.read(file))
         precondition(active.changes.isEmpty)
 
@@ -120,12 +120,50 @@ struct CommunityTests {
         Settings.proLook = false
         fails { _ = try preview(pro) }
         fails { _ = try look.confirmed(local, support: supported) }
+
+        // Simulate a default export on macOS 26 and its import on macOS 15.
+        let cleanup = "WINMAC_METALFX_FG_CLEAN"
+        try ConfigFile.export(Settings(), support: supported, to: file)
+        let modernDefaults = try ConfigFile.read(file)
+        let enable = try preview(patch(#""WINMAC_METALFX_FG":"1""#))
         Settings.frameGeneration = false
-        fails { _ = try preview(patch(#""WINMAC_METALFX_FG":"0""#)) }
-        fails { _ = try reset.confirmed(local, support: supported) }
+        let cleared = try modernDefaults.preview(dormant, support: unsupported)
+        precondition(Set(cleared.changes.map(\.id)) == [fg, cleanup, upscaler.id])
+        let confirmed = try cleared.confirmed(dormant, support: unsupported)
+        precondition(confirmed.settings.values[fg] == nil && confirmed.settings.values[cleanup] == nil)
+        let omitted = try patch(#""RAYS":"compute""#).preview(dormant, support: unsupported)
+        precondition(omitted.settings.values[fg] == "0" && omitted.settings.values[cleanup] == "1")
+        for key in [fg, cleanup] {
+            for value in ["\"0\"", "\"1\"", "false", "1"] {
+                fails { _ = try preview(patch("\"\(key)\":\(value)")) }
+            }
+        }
+        fails { _ = try enable.confirmed(local, support: supported) }
+        let older = try preview(doc)
+        precondition(older.settings.values == expected.values && older.changes.contains { $0.id == fg })
         Settings.frameGeneration = true
         fails { _ = try patch(#""RAYS":"1""#).preview(local, support: unsupported) }
-        fails { _ = try preview(patch(#""WINMAC_OUTPUT":"2304x1440","WINMAC_FIDELITYFX_METALFX":"fsr4-full""#)) }
+
+        // Full models round-trip at 1080p. The next larger menu size is valid only with other upscalers.
+        var boundary = source
+        for model in ["fsr4-full", "fsr4-full-exact", "fsr4-full-lossy", "fsr4-full-rg"] {
+            boundary.values[upscaler.id] = model
+            boundary.values[output] = "1920x1080"
+            try ConfigFile.export(boundary, support: supported, to: file)
+            let imported = try ConfigFile.read(file).preview(Settings(), support: supported)
+            precondition(imported.settings.values == boundary.values)
+            let savedFile = try Data(contentsOf: file)
+            boundary.values[output] = "2304x1440"
+            fails { try ConfigFile.export(boundary, support: supported, to: file) }
+            let afterFailure = try Data(contentsOf: file)
+            precondition(savedFile == afterFailure)
+            fails { _ = try preview(patch(#""WINMAC_OUTPUT":"2304x1440","WINMAC_FIDELITYFX_METALFX":"\#(model)""#)) }
+        }
+        boundary.values[upscaler.id] = "fsr4-lite-pixfix"
+        try ConfigFile.export(boundary, support: supported, to: file)
+        let lite = try ConfigFile.read(file).preview(Settings(), support: supported)
+        precondition(lite.settings.values == boundary.values)
+        fails { try ConfigFile.export(source, support: unsupported, to: file) }
         var newer = local
         newer.folder = "/new/location"
         newer.extra["WINMAC_PRIVATE"] = "new"
@@ -155,7 +193,7 @@ struct CommunityTests {
         let restored = profile.restore(defaults.data(forKey: profile.key))
         precondition(restored.values == expected.values && restored.extra == local.extra)
         precondition(restored.exe == local.exe && restored.folder == local.folder && restored.profile == local.profile && restored.keepLog)
-        try ConfigFile.export(restored, to: file)
+        try ConfigFile.export(restored, support: supported, to: file)
         let roundTrip = try Data(contentsOf: file)
         precondition(roundTrip == data)
         try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
@@ -163,7 +201,7 @@ struct CommunityTests {
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
         defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
-        fails { try ConfigFile.export(local, to: file) }
+        fails { try ConfigFile.export(local, support: supported, to: file) }
         let unchanged = try Data(contentsOf: file)
         precondition(unchanged == data)
         print("Configuration file tests passed")

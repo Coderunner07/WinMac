@@ -64,7 +64,9 @@ Omitted keys keep their current values.
 ```
 
 Each value is a launcher menu choice string or `null` for the launcher default. Export skips inactive
-controls and writes `null` for active choices left at default. Only these graphics keys are accepted.
+controls and writes `null` for active choices left at default. Import can clear an inactive choice with
+`null`, even on a Mac that cannot enable it. Export checks the same combinations as import before
+writing the file. Only these graphics keys are accepted.
 
 - Console and lighting — `WINMAC_CONSOLE`, `RAYS`.
 - Display — `WINMAC_OUTPUT`, `WINMAC_UPSCALER_MODE`, `WINMAC_FIDELITYFX_METALFX`, `WINMAC_METALFX_FG`,

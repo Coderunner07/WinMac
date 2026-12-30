@@ -422,7 +422,7 @@ struct ConfigFile: Encodable {
         }
     }
 
-    static func export(_ settings: Settings, to url: URL) throws {
+    static func export(_ settings: Settings, support: Support, to url: URL) throws {
         var values: [String: String?] = [:]
         // The launcher keeps dormant frame-generation choices when their controls are disabled.
         for option in settings.active where allowed.contains(option.id) {
@@ -431,9 +431,12 @@ struct ConfigFile: Encodable {
             try validate(value, for: option)
             values.updateValue(value, forKey: option.id)
         }
+        let file = ConfigFile(values: values)
+        // Only write a file that could be imported on this Mac.
+        _ = try file.preview(settings, support: support)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(ConfigFile(values: values)).write(to: url, options: .atomic)
+        try encoder.encode(file).write(to: url, options: .atomic)
     }
 
     static func read(_ url: URL) throws -> ConfigFile {
@@ -525,7 +528,8 @@ struct ConfigFile: Encodable {
             throw CommunityError(message: configText("This output size requires Series X.", "此输出分辨率需要 Series X。"))
         }
         let active = Set(next.active.map(\.id))
-        for key in values.keys where !active.contains(key) {
+        // A null only removes a saved choice, even when its control is unavailable on this Mac.
+        for (key, value) in values where value != nil && !active.contains(key) {
             throw CommunityError(message: configText("Unavailable with these settings: ", "当前组合无法使用：") + key)
         }
         if let console = next.values["WINMAC_CONSOLE"], values.keys.contains("WINMAC_CONSOLE"),

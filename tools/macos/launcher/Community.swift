@@ -497,7 +497,7 @@ struct ConfigsPage: View {
                                    "仅导出图形选项。路径、控制设置、Wine 和自定义开关仅保留在本机。")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try ConfigFile.export(s.settings, to: url)
+            try ConfigFile.export(s.settings, support: s.configSupport, to: url)
             store.message = configText("Graphics configuration exported.", "已导出图形配置。")
         } catch { s.error = error.localizedDescription }
     }
