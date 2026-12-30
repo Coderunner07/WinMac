@@ -435,15 +435,31 @@ struct Settings: Codable {
             .appendingPathComponent("src/fsr41x/fsr41x_reduced_grid.h").path)
     }
 
-    func upscalerHint(fsrInstalled: Bool) -> String {
+    func upscalerHint(fsrInstalled: Bool, fsrCost: String? = nil) -> String {
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
+        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : fsrCost ?? Self.fsrSlowerHint) }
         return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
             + "To use FSR 4, which keeps thin details steady in motion, install it on Setup → FSR 4 upscaler."
     }
 
     /// Said on M1 to M4, where FSR 4 is the default as on M5 and costs more.
     static let fsrSlowerHint = " On M1 to M4 FSR 4 costs more GPU time than on M5: choose MetalFX temporal if the frame rate matters more."
+
+    /// The same with this Mac's own numbers, where the FSR 4 install measured them (tools/macos/fsr4/tune.sh writes the
+    /// file beside the bridge). Nil without them, or if they are from another chip.
+    static func fsrCost(root: URL, chip: String? = nil) -> String? {
+        var size = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        var name = [CChar](repeating: 0, count: size + 1)
+        sysctlbyname("machdep.cpu.brand_string", &name, &size, nil, 0)
+        guard let data = try? Data(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-ways.json")),
+              let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              result["chip"] as? String == chip ?? String(cString: name),
+              let times = result["metalfx"] as? [String: Any],
+              let fsr = times["fsr4_ms"] as? Double, let metalfx = times["metalfx_ms"] as? Double, fsr > metalfx else { return nil }
+        return String(format: " Measured on this Mac from 1280 × 720 to 1920 × 1080: FSR 4 Lite takes %.1f ms of GPU time a frame, MetalFX temporal %.1f ms. Choose MetalFX temporal if the frame rate matters more.",
+                      locale: Locale(identifier: "en_US_POSIX"), fsr, metalfx)
+    }
 
     /// Native ARM64 Wine requires macOS 27 (for Apple's cross-architecture-support entitlement).
     /// A variable so that the launcher test covers both cases on any Mac.
@@ -790,7 +806,9 @@ struct Settings: Codable {
               fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
         let built = min(dll, so)
         for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
-                       "tools/macos/fsr4/simd_kernels.py", "tools/metal/fsr4/simd_kernels.metal",
+                       "tools/macos/fsr4/simd_kernels.py", "tools/macos/fsr4/ways.py", "tools/macos/fsr4/ways_text.py",
+                       "tools/macos/fsr4/net.py", "tools/macos/fsr4/net_text.py", "tools/macos/fsr4/inline_steps.py",
+                       "tools/metal/fsr4/simd_kernels.metal",
                        "tools/metal/fsr4/simd_epilogue.h", "tools/metal/fg-projection/projected.h"] {
             if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
         }
