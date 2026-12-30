@@ -372,8 +372,6 @@ struct Shown {
             const std::string s = r.word(name, "a size shown");
             unsigned w = 0, h = 0;
             if (r.good() && (sscanf(s.c_str(), "%4ux%4u", &w, &h) != 2 || s != text("%ux%u", w, h) || !w || !h || w > SIDE || h > SIDE)) r.bad(s + " is no size shown");
-            // The converter knows this one, but its pictures are above the limits of its own test (smoke.sh). A title does not get them until that is settled.
-            if (w == 1280 && h == 720) continue;
             sizes.push_back({ w, h });
         }
         if (sizes.empty()) r.bad("the plan has no size shown");

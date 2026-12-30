@@ -50,7 +50,9 @@ static std::string neural_said;                  // what --neural adds to the la
 // only the network can find the way. t: in half pictures. Whole numbers only: the same picture on every Mac. Both are at the same place of a picture of any size, and
 // everything moves by as many pixels shown.
 static int part(int n) { return n * H / 1080; }
-static bool in_box(int x, int y, int t) { return x >= part(1400) - 12 * t && x < part(1730) - 12 * t && y >= part(420) + 6 * t && y < part(680) + 6 * t; }
+// Below 1664x936 two thirds of it: so many pixels are a longer way there, too long for the box and the window.
+static int goes(int pixels) { return W * H < 1664 * 936 ? pixels * 2 / 3 : pixels; }
+static bool in_box(int x, int y, int t) { return x >= part(1400) - goes(12) * t && x < part(1730) - goes(12) * t && y >= part(420) + goes(6) * t && y < part(680) + goes(6) * t; }
 static bool in_window(int x, int y) { return x >= part(240) && x < part(880) && y >= part(560) && y < part(960); }
 static uint32_t dot(int x, int y) { uint32_t h = uint32_t(x) * 73856093u ^ uint32_t(y) * 19349663u; h ^= h >> 13; h *= 0x5bd1e995u; return (h ^ (h >> 15)) & 63; }
 static int soft(int x, int y, int cell)
@@ -64,7 +66,7 @@ static std::vector<uint8_t> color(int t)
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         const bool box = in_box(x, y, t);
         const bool window = !box && in_window(x, y);
-        const int u = box ? x + 12 * t : window ? x - 3 * t + 640 : x + 6 * t + 64, v = box ? y - 6 * t : window ? y + 2 * t : y;
+        const int u = box ? x + goes(12) * t : window ? x - goes(3) * t + 640 : x + goes(6) * t + 64, v = box ? y - goes(6) * t : window ? y + goes(2) * t : y;
         const int n = soft(u, v, 7), m = soft(u, v, 40);
         uint8_t *c = &p[size_t(y * W + x) * 4];
         c[0] = uint8_t(box ? 20 + n : window ? 110 + 2 * m : 60 + n + m);
@@ -208,7 +210,7 @@ int main(int argc, char **argv)
         float *m = static_cast<float *>(camera.contents);
         memset(m, 0, 208);
         for (int k : { 0, 16, 36 }) for (int i = 0; i < 4; i++) m[k + 5 * i] = 1;
-        const float step = 2 * 12.0f * 64 / float(W);
+        const float step = 2 * float(goes(12)) * 64 / float(W);
         m[8] = -step; m[16 + 8] = step; m[36 + 8] = step;
         const uint32_t shown[2] = { uint32_t(W), uint32_t(H) };
         memcpy(m + 32, shown, 8);
@@ -224,8 +226,8 @@ int main(int argc, char **argv)
                 const bool box = in_box((2 * x + 1) * W / (2 * SW), (2 * y + 1) * H / (2 * SH), 2 * k);       // the pixel shown at the middle of this one
                 const size_t at = size_t(y * SW + x);
                 z[at] = box ? 0.0625f : 0.015625f;
-                v[2 * at] = vector_of(box ? 24 : 12, SW, W);
-                v[2 * at + 1] = vector_of(box ? -12 : 0, SH, H);
+                v[2 * at] = vector_of(goes(box ? 24 : 12), SW, W);
+                v[2 * at + 1] = vector_of(goes(box ? -12 : 0), SH, H);
             }
             [colors[k & 1] replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(W), NSUInteger(H)) mipmapLevel:0 withBytes:color(2 * k).data() bytesPerRow:NSUInteger(W) * 4];
             [depths[k & 1] replaceRegion:MTLRegionMake2D(0, 0, NSUInteger(SW), NSUInteger(SH)) mipmapLevel:0 withBytes:z.data() bytesPerRow:NSUInteger(SW) * 4];

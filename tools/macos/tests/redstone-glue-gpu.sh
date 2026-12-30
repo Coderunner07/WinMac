@@ -56,10 +56,8 @@ int main(int argc, char **argv)
         id<MTLComputePipelineState> take = nil;
         for (int i = 0; i < 5000 && !(take = redstone_take_program(1)); i++) usleep(2000);
         if (!take) no("no program for depth and motion");
-        is(redstone_ready(MTLPixelFormatBGRA8Unorm, 1280, 720, 1280, 720, why, sizeof why) == -1 || !shown_read.load(), "1280x720 is refused");
-        why[0] = 0;
         if (until(^{ return redstone_ready(MTLPixelFormatBGRA8Unorm, W, H, RW, RH, why, sizeof why); }, 90) != 1) no(why);
-        is(redstone_ready(MTLPixelFormatBGRA8Unorm, 1280, 720, 1280, 720, why, sizeof why) == -1, "1280x720 is refused, with a reason");
+        is(redstone_ready(MTLPixelFormatBGRA8Unorm, 1000, 700, 1000, 700, why, sizeof why) == -1 && why[0], "a size nobody converted is refused, with a reason");
 
         id<MTLTexture> color[2] = { texture(device, MTLPixelFormatBGRA8Unorm, W, H), texture(device, MTLPixelFormatBGRA8Unorm, W, H) }, out = texture(device, MTLPixelFormatBGRA8Unorm, W, H), early = texture(device, MTLPixelFormatBGRA8Unorm, W, H);
         id<MTLTexture> raw_depth = texture(device, MTLPixelFormatR32Float, RW, RH), raw_motion = texture(device, MTLPixelFormatRG16Float, RW, RH), depth = texture(device, MTLPixelFormatR32Float, RW, RH), motion = texture(device, MTLPixelFormatRG16Float, RW, RH);
