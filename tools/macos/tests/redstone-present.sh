@@ -447,6 +447,42 @@ static void hdr10(void)
     _exit(0);
 }
 
+// Orders for the window that fail (failed-pictures.h): every `fails_each`th, 0: none. What the bridge is told of every one of them comes through here.
+static _Atomic int fails_each, told_n, failed_n;
+static NSError *test_error(id<MTL4CommitFeedback> told)
+{
+    const int n = atomic_fetch_add(&told_n, 1), each = atomic_load(&fails_each);
+    if (told.error || !each || n % each) return told.error;
+    atomic_fetch_add(&failed_n, 1);
+    return [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:nil];
+}
+// MetalFX draws straight to the window's pictures, and a fifth of that fails. With WINMAC_HIDE_FAILED_PICTURES only what failed before anybody knew of a failure may show, without it all of them do.
+static void failures(void)
+{
+    title_us = 9000;
+    stub.ready = 1;
+    f10(1);
+    for (int i = 0; i < 60; i++) picture_(1);
+    through();
+    CHECK(!rs_makes(&rs_choice) && !atomic_load(&failed_n) && !atomic_load(&fp_line_has), "something is held though nothing failed");
+    int from = through(), told = atomic_load(&told_n);
+    for (int i = 0; i < 40; i++) picture_(1);
+    int all = through();
+    CHECK(all - from == atomic_load(&told_n) - told && all - from > 60, "%d shown of %d drawn", all - from, atomic_load(&told_n) - told);
+    atomic_store(&told_n, 0);
+    atomic_store(&fails_each, 5);
+    for (int i = 0; i < 60; i++) picture_(1);
+    from = all;
+    all = through();
+    const int drawn = atomic_load(&told_n), failed = atomic_load(&failed_n), bad = all - from - (drawn - failed);
+    printf("redstone-present: %d pictures drawn straight to the window, %d of them failed, %d of those were shown (WINMAC_HIDE_FAILED_PICTURES %s)\n", drawn, failed, bad, fp_on() ? "on" : "off");
+    CHECK(drawn > 90 && failed >= drawn / 5);
+    if (fp_on()) CHECK(bad >= 1 && bad <= 2 && bad == atomic_load(&fp_shown_bad) && atomic_load(&fp_let_go) == failed - bad);
+    else CHECK(bad == failed, "then the run with it says nothing");
+    fflush(NULL);
+    _exit(0);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -494,6 +530,7 @@ int main(void)
         id<MTLCommandBuffer> warm = [reads commandBuffer];                // the stand-in's program, which the first picture must not wait for
         stub_encode(warm, OBJ(pictures[0]), OBJ(pictures[1]), OBJ(hud), nil, nil);
 
+        if (getenv("TEST_FAILS")) failures();
         ten_format = getenv("TEST_TEN") ? atoi(getenv("TEST_TEN")) : 0;
         if (ten_format) {
             if (!hdr_on()) { puts("redstone-present: SKIPPED, HDR10: no screen of this Mac shows HDR now"); fflush(NULL); _exit(0); }
@@ -643,7 +680,8 @@ int main(void)
 #endif
 OBJC
 } > "$TMP/test.m"
-/usr/bin/clang -include "$TMP/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
+printf '#import <Metal/Metal.h>\nstatic NSError *test_error(id<MTL4CommitFeedback> told) API_AVAILABLE(macos(26.0));\n#define FP_ERROR(told) test_error(told)\n' > "$TMP/errors.h"
+/usr/bin/clang -include "$TMP/winmac-family.h" -include "$TMP/errors.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
     -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$TMP" -I"$ROOT" \
     -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
     -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/test"
@@ -653,6 +691,7 @@ run() {
 }
 # The title's HDR10 pictures first: RGB10A2 and BGR10A2. Where no screen shows HDR now the test says SKIPPED.
 for ten in 90 94; do for late in 0 1; do run TEST_TEN=$ten WINMAC_HDR=1 WINMAC_FG_LATE=$late; run TEST_TEN=$ten TEST_LARGER=1 WINMAC_HDR=1 WINMAC_FG_LATE=$late; done; done
+for hides in 0 1; do run TEST_FAILS=1 WINMAC_FG_LATE=0 WINMAC_HIDE_FAILED_PICTURES=$hides; done
 run WINMAC_FG_LATE=0
 for pictures in 2 3 4; do for neural in 0 1; do run WINMAC_FG_PICTURES=$pictures WINMAC_REDSTONE_NEURAL=$neural; done; done
 run WINMAC_FG_LATE=0 WINMAC_REDSTONE_NEURAL=1
