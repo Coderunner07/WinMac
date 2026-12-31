@@ -31,6 +31,11 @@ enum { RT_FREE, RT_ACT0, RT_NET1, RT_ACT1, RT_NET2, RT_ACT2, RT_GONE };
 // rt_job.is: it may still be shown; the chip draws it; it was shown; it was left out before the chip drew it; it came too late.
 enum { RT_OPEN, RT_DRAWS, RT_SHOWN, RT_LEFT, RT_LATE };
 enum { RT_LATELY = 120, RT_LOOKS = 60, RT_ROW = 3, RT_MANY = 6, RT_SHORT = 20, RT_LEARNS = 8, RT_MINUTE = 4096, RT_PACES = 6 };
+enum { RT_WANTS = 600 };                            // so many of the last pictures say what the plan has to add to when it expects one to be done (rt_adds):
+#define RT_ADDS 0.003                               // s, this at the least,
+#define RT_ADDS_MOST 0.008                          // and this at the most, for the player sees all of it that much later
+#define RT_ADDS_STEP 0.002                          // at once behind one that was late, up to what it would have needed,
+#define RT_ADDS_BACK 0.00002                        // and so much less with each one that was not, down to what 995 of 1000 needed
 #define RT_HANGS 1.0                                // s behind its time: a Neural Engine that is not back by then does not come back
 #define RT_MOST 0.035                               // s behind the first act that somebody waits for a made picture at the most: the title's own is on the screen that much later
 #define RT_REST 5.0                                 // s of a break after it was late too often; twice as long each time it happens again soon, up to RT_LONGEST
@@ -57,6 +62,7 @@ struct rt_job {
     double at;                                      // or when it would have been, as far as anybody knows
     int unseen;                                     // told ahead: none of what it makes is to show, so nobody waits for it, and what becomes of it says nothing
     double second;                                  // from handing over the second act until the chip was through with it
+    double added; int planned;                      // what the plan added to when it expected it to be done (rt_adds), and whether there was a plan
     int failed, unbegun;                            // the chip lost an act of it; or it was given up before the first act was over, and nobody knows how long the rest would have taken
 };
 // What the log is told of a minute.
@@ -77,6 +83,7 @@ struct rt {
     int waits_told;                                 // the line says too how long the second act lay there before the chip had time for it. The bridge sets it on Apple family 10 (M5) alone
     int late;                                       // the window is asked for its pictures only when they are drawn (fg-late.h), so both networks may take longer
     double stays, stay, back;                       // until when the chip has it at the least once the title is too fast, how long that was the last time, and when the Neural Engine had it again
+    float wants[RT_WANTS]; unsigned wanted; double adds;    // what each of the last pictures would have needed of that to be just in time, and what the next one gets
     struct rt_sum sum;
 };
 #define RT_INIT { .lock = OS_UNFAIR_LOCK_INIT }
@@ -229,13 +236,41 @@ static void rt_line(struct rt *t, double now, char *to, size_t room)
         if (t->waits_told) snprintf(held, sizeof held, "; the second act waited %.2f ms for the graphics chip", s->held * c);
         if (s->hurried) snprintf(hurried, sizeof hurried, " (%d of them with too little time)", s->hurried);
         snprintf(to, room, "AMD Redstone over the Neural Engine (%.0f s): %d pictures, %d shown, %d late%s, %d not begun because the one before was not over; done %.2f ms after the chip began (95 of 100 within %.2f), "
-                 "%.2f ms ahead of time; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f%s",
-                 now - s->since, s->n, s->shown, s->late, hurried, s->none, s->done * c, k ? (double)s->each[(k * 95 + 99) / 100 - 1] * 1e3 : 0.0, s->left * d,
+                 "%.2f ms ahead of time, for which the plan adds %.1f; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f%s",
+                 now - s->since, s->n, s->shown, s->late, hurried, s->none, s->done * c, k ? (double)s->each[(k * 95 + 99) / 100 - 1] * 1e3 : 0.0, s->left * d, fmax(t->adds, RT_ADDS) * 1e3,
                  s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->net[0] * d, s->net[1] * d, held);
         t->lines++;
     }
     memset(s, 0, sizeof *s);
     s->since = now;
+}
+
+// What the plan adds to when it expects a picture to be done. That moment is a guess of when the chip is through with the title's work, which may be off by some ms either way, and one that comes too late is not shown.
+static double rt_adds(struct rt *t)
+{
+    os_unfair_lock_lock(&t->lock);
+    const double x = fmax(t->adds, RT_ADDS);
+    os_unfair_lock_unlock(&t->lock);
+    return x;
+}
+// One had `added` and was done `left` ahead of its time, less than 0: behind it. The lock is held.
+static void rt_was(struct rt *t, double added, double left)
+{
+    const double want = added - left;
+    t->wants[t->wanted++ % RT_WANTS] = (float)want;
+    const unsigned n = t->wanted < RT_WANTS ? t->wanted : RT_WANTS, but = n / 200;     // 995 of 1000: without the `but` longest ones
+    float most[RT_WANTS / 200 + 1];
+    unsigned have = 0;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned k = have < but + 1 ? have++ : but + 1;
+        if (k == but + 1) { if (t->wants[i] <= most[but]) continue; k = but; }
+        for (; k > 0 && most[k - 1] < t->wants[i]; k--) most[k] = most[k - 1];
+        most[k] = t->wants[i];
+    }
+    const double enough = fmin(fmax(n < RT_LEARNS ? 0 : most[but] + 0.0005, RT_ADDS), RT_ADDS_MOST);
+    t->adds = fmax(t->adds, RT_ADDS);
+    if (left < 0) t->adds = fmax(t->adds, fmin(fmin(want + 0.0005, t->adds + RT_ADDS_STEP), RT_ADDS_MOST));
+    else t->adds = fmax(enough, t->adds - RT_ADDS_BACK);
 }
 
 // Until when it is worth while to wait for the turn: no made picture is asked for without it, and until then the window has none to give back anyway. 0: it is free, or gone.
@@ -419,6 +454,9 @@ static void rt_run(struct rt *t, struct rt_job *j, const struct rt_hands *h, voi
             t->sum.net[1] += net[1];
             t->nets += 0.05 * (fmin(net[0] + net[1], 2 * t->nets) - t->nets);       // one long picture says nothing: it counts as twice the usual at the most
         }
+        // Of one that was given up nobody knows when it would have been done: the usual time behind its first act, and if not even that was over, behind now.
+        const double about = j->ready ? j->ready : fmax(now, (first > 0 ? begun : now) + t->usual);
+        if (j->planned && !broken && !j->failed && t->seen > RT_LEARNS) rt_was(t, j->added, j->last - about);
         const int hurried = t->late && !shows && !j->unseen && !broken && !j->failed && t->usual > 0 && (first <= 0 || j->last - begun < 1.1 * t->usual + 0.0005);
         if (j->ready) t->usual += (t->usual > 0 ? 0.1 : 1) * (j->ready - begun - t->usual);
         t->sum.hurried += hurried;

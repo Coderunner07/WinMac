@@ -12,6 +12,7 @@ clang -std=c11 -O1 -Wall -Werror -Wno-unused-function -fsanitize=bounds -fsaniti
 #include "tools/metal/bridge/redstone-pacing.h"
 #include "tools/metal/bridge/anti-lag.h"
 #include "tools/metal/bridge/redstone-choice.h"
+#include "tools/metal/bridge/redstone-turn.h"
 
 // `step`, `least`: what macOS says of a screen. What it does: it changes at multiples of `real` (0: at any time), a picture shows `way` after it is done at
 // the soonest, and is given back `back` before the one after it shows. `later`: a time asked for comes one whole picture later (in a window). `asked`: that long
@@ -140,12 +141,14 @@ typedef struct {
     int ramp;                   // it goes from the one rate to the other little by little, and back
     double less;                // the plan is told a pace that is short of the title's by so much of it
     double lies;                // the network's order lies up to so long behind work of the title's next picture before the GPU has time for it, and nobody knows for how long
+    double spread, soon;        // when the GPU is through with the title's work is told with an error of about `spread`, and `soon` too early; `adds`: the plan adds what it learned of that (rt_adds)
+    int adds;
     int line;                   // who makes the next one is up to redstone-choice.h, with what the line gives up (redstone-line.h): 1 with the time the plan has for the real one, 2 without
 } Title;
 // real ones a second, and all; ms from the call to the screen, in the first third of the time and in the last; ms between two pictures at the most, and how uneven; made ones left out a second; how often their number changed
 // how long after the call the first made one shows; how far what is seen on a made one is from where it belongs at that time, on average (nothing, where fewer than half were in a row); and how often the first one did
 // without the networks
-typedef struct { double rate, all, first, last, most, uneven, left; int changes; double soon, beside; int quick; double shift; int late; double jerk, leap, wide; int gave, swaps; } Row;       // and what the plan takes for the window's doing in the end, ms, and how many made ones were planned for a time at which they were not done
+typedef struct { double rate, all, first, last, most, uneven, left; int changes; double soon, beside; int quick; double shift; int late; double jerk, leap, wide; int gave, swaps; double given_up, ahead, added; } Row;       // and what the plan takes for the window's doing in the end, ms, and how many made ones were planned for a time at which they were not done
 // `jerk`: from one picture to the next the world goes on by the title's clock and the screen by its own. How far these are apart, on average, ms; `leap`: the same from one real one to the next, at the most. `wide`: how many pictures a
 // second stand for more than one and a half of the screen's.
 static int blindfold;                   // the rule is told that every picture showed when it was to
@@ -180,7 +183,10 @@ static Row row(Title t, Screen s, int most, double seconds)
     struct rs_choice choice = RS_CHOICE_INIT;
     const struct rs_size size = { 80, 2304, 1440, 1536, 960 };
     char said[400];
-    int gave = 0, swaps = 0;
+    int gave = 0, swaps = 0, planned_n = 0, given_up = 0;
+    double ahead_of = 0, added = 0;
+    static struct rt turn;
+    turn = (struct rt)RT_INIT;
     rs_choose(&choice, 1);
     rs_next(&choice, 0, size, 1, "", said, sizeof said);
     for (int i = 0; i < ALL && tick < 1 + seconds; i++) {
@@ -206,6 +212,8 @@ static Row row(Title t, Screen s, int most, double seconds)
         const double act = begun + .0005, done = t.nets > 0 ? fmax(act, engine) + t.nets * (1.05 + .15 * even()) + .0015 + ahead : begun + .002 + ahead;
         engine = done;
         plan.sure = t.nets > 0 && !(t.lies > 0) ? act + t.nets * 1.05 + .0025 : 0;
+        const double add = t.adds ? rt_adds(&turn) : 0;
+        if (t.spread > 0) plan.sure += add - t.soon + t.spread * noise();
         p->early = t.nets > 0 && t.first > 0 ? act + t.first : 0;
         plan.sure_took = (plan.took > 0 ? plan.took : 1 / 30.0) * (1 - t.less);
         const int planned = !unknown[i] && plan_pair(&plan, p, called, returned - called + (t.amiss && i % t.amiss >= t.amiss - 5 ? .5 / t.rate : 0), !many, !i), row = p->row, made = !many ? 0 : !row ? 1 : t.none && i % t.none == t.none - 1 ? (p->n = 0) : p->n, broken = t.lost && i % t.lost == t.lost - 1;
@@ -213,6 +221,11 @@ static Row row(Title t, Screen s, int most, double seconds)
         p->begun = begun;
         p->ready = done;
         if (called > BEGINS && row && p->n && p->at[p->quick ? p->n - 1 : 0] < done) late++;
+        if (t.spread > 0 && planned && made) {
+            const double until = plan_last(&plan, p->real);
+            rt_was(&turn, add, until - done);
+            if (called > BEGINS + 5) { planned_n++; given_up += done > until; ahead_of += until - done; added += add; }
+        }
         // What the line (redstone-line.h) or the turn on the Neural Engine (redstone-turn.h) gives up, and whose turn it is for that.
         const double waits = t.nets > 0 ? planned ? plan_last(&plan, p->real) : 1e9
                                         : fmax(begun + fmin(fmax(1 / t.rate, 1 / 60.0), .05), t.line == 1 && planned ? fmin(plan_ask(p, p->real) - .002, begun + .1) : 0);
@@ -273,7 +286,7 @@ static Row row(Title t, Screen s, int most, double seconds)
         const int third = (int)((called - BEGINS) * 3 / (seconds + 1 - BEGINS));
         if (third != 1) { sum[third > 1] += real - called; n[third > 1]++; }
     }
-    return (Row){ reals / (to - from), all / (to - from), sum[0] / n[0] * 1e3, sum[1] / n[1] * 1e3, longest * 1e3, uneven / reals * 1e3, left / (to - from), changes, soon / fmax(1, firsts) * 1e3, 2 * seen < firsts ? 0 : beside / fmax(1, seen) * 1e3, quicks, plan.shift * 1e3, late, jerk / jerks * 1e3, leap * 1e3, wide / (to - from), gave, swaps };
+    return (Row){ reals / (to - from), all / (to - from), sum[0] / n[0] * 1e3, sum[1] / n[1] * 1e3, longest * 1e3, uneven / reals * 1e3, left / (to - from), changes, soon / fmax(1, firsts) * 1e3, 2 * seen < firsts ? 0 : beside / fmax(1, seen) * 1e3, quicks, plan.shift * 1e3, late, jerk / jerks * 1e3, leap * 1e3, wide / (to - from), gave, swaps, 1e2 * given_up / fmax(1, planned_n), ahead_of / fmax(1, planned_n) * 1e3, added / fmax(1, planned_n) * 1e3 };
 }
 
 static int bad;
@@ -572,6 +585,22 @@ static void rows(void)
         if (lies < 2) holds(r.changes <= 1, "it goes to and fro", title, fast[s].name, most, r, r);
         holds(!r.swaps, "MetalFX gets the pictures without need", title, fast[s].name, most, r, r);
         if (lies < 2) holds(r.all > (most + 1) * r.rate * .95, "made pictures are missing", title, fast[s].name, most, r, r);
+    }
+    // The same title over the Neural Engine, as in a drive on a screen of 120 Hz: there the picture was done 5.3 ms ahead of its time on average, and 5 of 100 came too late (measured). How the error was spread is not
+    // known, so there are three of them. With what the plan learns of it fewer than 5 of 1000 are late, for 5 ms at the most, the title's pace is the same and the pictures are no less even.
+    for (int s = 0; s < 3; s++) for (int wide = 0; wide < 3; wide++) {
+        Title t = { .bound = 1, .rate = 23, .chip = .0405, .wild = .1, .nets = .0078, .any = 1, .spread = (const double[3]){ .0060, .0085, .0111 }[wide], .soon = .0105 };
+        const Row was = row(t, fast[s], 1, 200);
+        t.adds = 1;
+        const Row r = row(t, fast[s], 1, 200);
+        char title[100];
+        snprintf(title, sizeof title, "23 a second, the plan is off by %.1f ms or so", t.spread * .289e3);
+        if (getenv("SHOW")) printf("%-28s %s: %.1f of 100 too late, %.1f ms ahead of time, uneven by %.2f, real %.1f, %.2f a second; with %.1f ms added %.2f of 100, %.1f ahead, uneven by %.2f, real %.1f, %.2f a second\n", fast[s].name, title,
+                                   was.given_up, was.ahead, was.uneven, was.last, was.rate, r.added, r.given_up, r.ahead, r.uneven, r.last, r.rate);
+        holds(!s || (was.given_up > 4 && was.ahead < 7), "the stand-in does not show what was measured", title, fast[s].name, 1, was, r);
+        holds(r.given_up < .5, "made pictures come too late", title, fast[s].name, 1, r, was);
+        holds(r.last < was.last + 5 && r.first < was.first + 5, "it costs more than 5 ms", title, fast[s].name, 1, r, was);
+        holds(r.uneven <= was.uneven && fabs(r.rate - was.rate) < .001 * was.rate, "less even, or another pace", title, fast[s].name, 1, r, was);
     }
 }
 static void check(int good, const char *what, const char *screen, double rate, Result r, Result other)
