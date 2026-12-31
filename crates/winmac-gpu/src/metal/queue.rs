@@ -587,9 +587,14 @@ fn pump(s: &mut State) -> u32 {
                 if !prelude.is_empty() {
                     batch_words.stream(prelude);
                 }
-                // `WINMAC_WIRE_OVERLAY`: the frame's first wire coverage starts from none.
-                if let Some(clear) = segment.wire_cover.and_then(super::wire_overlay::submitted) {
-                    batch_words.stream(clear);
+                // `WINMAC_WIRE_OVERLAY`: the frame's first wire coverage starts from none, and its wires are moved
+                // against the jitter of the upscale that comes next here.
+                let mut wires_to = None;
+                if let Some((clear, moved)) = segment.wire_cover.map(super::wire_overlay::submitted) {
+                    if let Some(clear) = clear {
+                        batch_words.stream(clear);
+                    }
+                    wires_to = segment.stream.wires_elsewhere(moved).then_some(moved);
                 }
                 // The title addresses it names, where they are mapped now;
                 // skip re-resolution when no active mapping changed since recording
@@ -614,9 +619,20 @@ fn pump(s: &mut State) -> u32 {
                     res
                 };
                 segment.expand_rects();
-                if let Some((w, b)) = resolved {
+                if wires_to.is_some() {
+                    super::wire_overlay::put_right();
+                }
+                if let Some((mut w, b)) = resolved {
+                    if let Some(moved) = wires_to {
+                        segment.stream.move_wires(&mut w, moved);
+                    }
                     batch_words.resolved(w);
                     keep_bytes.push(b);
+                } else if let Some(moved) = wires_to {
+                    // Its argument addresses stay those of the segment's own bytes, which live as long as it does.
+                    let mut w = segment.stream.words().to_vec();
+                    segment.stream.move_wires(&mut w, moved);
+                    batch_words.resolved(w);
                 } else {
                     batch_words.segment(&segment);
                 }

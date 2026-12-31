@@ -319,6 +319,8 @@ mod lower;
 #[cfg(test)]
 mod clean_tests;
 #[cfg(test)]
+mod cube_direct_tests;
+#[cfg(test)]
 mod first_active_tests;
 #[cfg(test)]
 mod mac_tests;
@@ -338,6 +340,8 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+mod meshexact;
+pub use meshexact::mesh_exact_enabled;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod view_end;
@@ -1211,6 +1215,18 @@ pub mod clean {
     /// Within a block, a read of a place read before gives that read's
     /// value while nothing is stored between.
     pub const LOADS: u32 = super::bitcode::opt::LOADS;
+    /// Each lane walks the lights its own mask holds.
+    pub const OWN_LIGHTS: u32 = super::bitcode::opt::OWN_LIGHTS;
+    /// With it: also where the title does not test the lane's own bit.
+    pub const OWN_LIGHTS_ALL: u32 = super::bitcode::opt::OWN_LIGHTS_ALL;
+    /// Integers whose bits nothing reads go, and checks the ranges of values settle.
+    pub const BITS: u32 = super::bitcode::opt::BITS;
+    /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
+    pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
+    /// Typed buffers are read and written through their float view alone.
+    pub const TYPED_ONE: u32 = super::bitcode::opt::TYPED_ONE;
+    /// A read-only buffer's slot is not asked whether it holds a buffer view.
+    pub const SLOT_NULLS: u32 = super::bitcode::opt::SLOT_NULLS;
     /// Work whose result only some lanes need runs behind their own branch. Not in [`ALL`]: a few programs get it by name
     /// (`WINMAC_LANE_BRANCHES=1`).
     pub const LANES: u32 = super::bitcode::opt::LANES;

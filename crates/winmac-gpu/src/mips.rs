@@ -1648,7 +1648,8 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.kept_bytes > self.limit {
+        let limit = active_pressure_floor(self.limit);
+        while self.kept_bytes > limit {
             if self.drop_oldest(frame).is_none() {
                 break;
             }
@@ -2618,5 +2619,103 @@ mod tests {
         assert_eq!((r.slices, r.size, r.mips[0].offset), (1, b - a, 0));
         // 64 rows of 64 blocks of 8 bytes.
         assert_eq!(rows_of(&layout, 0), (512, 512 * 64, 1));
+    }
+}
+
+fn active_pressure_floor(limit: u64) -> u64 {
+    let floor = kept_min();
+    if floor == 0 {
+        return limit;
+    }
+    #[cfg(windows)]
+    {
+        let over = crate::metal::governor::over();
+        if over == 0 {
+            return limit;
+        }
+        let target = crate::metal::governor::figures().map_or(0, |f| f.target());
+        let margin = crate::metal::governor::soft_margin();
+        let base = kept_limit(target, kept_cap());
+        apply_pressure_floor(limit, base, over, margin, floor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = floor;
+        limit
+    }
+}
+
+/// Preserves at least `floor.min(base)` bytes of kept mips during soft
+/// governor overshoot (`over <= margin`, i.e. `used <= budget`), and tapers
+/// linearly to zero once `used` exceeds the hard budget (`over > margin`).
+/// Returns `limit` unchanged when `floor == 0`, `base == 0`, or `over == 0`.
+fn apply_pressure_floor(limit: u64, base: u64, over: u64, margin: u64, floor: u64) -> u64 {
+    if floor == 0 || base == 0 || over == 0 {
+        return limit;
+    }
+    let eff_floor = floor.min(base);
+    if over <= margin {
+        return limit.max(eff_floor);
+    }
+    let hard_over = over.saturating_sub(margin);
+    limit.max(eff_floor.saturating_sub(hard_over))
+}
+
+/// `WINMAC_KEPT_MIPS_MIN_MB=<n>`: minimum kept-mip cache floor under soft
+/// governor pressure, in MiB (`0`/unset = off). Measured on Apple family 9
+/// (M3 Pro 18 GB) only.
+fn kept_min() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_kept_min(std::env::var("WINMAC_KEPT_MIPS_MIN_MB").ok().as_deref());
+        if floor > 0 {
+            tracing::info!(
+                mb = floor >> 20,
+                "kept mip levels: soft-pressure floor active (WINMAC_KEPT_MIPS_MIN_MB)"
+            );
+        }
+        floor
+    })
+}
+
+fn parse_kept_min(value: Option<&str>) -> u64 {
+    let Some(mb) = value.and_then(|v| v.trim().parse::<u64>().ok()) else {
+        return 0;
+    };
+    mb.min(1 << 20) << 20
+}
+
+#[cfg(test)]
+mod kept_min_tests {
+    use super::{apply_pressure_floor, parse_kept_min};
+
+    #[test]
+    fn pressure_floor_holds_in_soft_margin_and_tapers_past_hard_budget() {
+        const MIB: u64 = 1 << 20;
+        let base = 320 * MIB;
+        let margin = 704 * MIB;
+        let floor = 192 * MIB;
+
+        // floor == 0 preserves exact legacy behavior.
+        assert_eq!(apply_pressure_floor(0, base, 376 * MIB, margin, 0), 0);
+        assert_eq!(apply_pressure_floor(120 * MIB, base, 200 * MIB, margin, 0), 120 * MIB);
+
+        // Soft overshoot (over <= margin): keeps floor.min(base) even when over >= base.
+        assert_eq!(apply_pressure_floor(0, base, 376 * MIB, margin, floor), floor);
+        assert_eq!(apply_pressure_floor(240 * MIB, base, 80 * MIB, margin, floor), 240 * MIB);
+
+        // floor > base clamps to base.
+        assert_eq!(apply_pressure_floor(0, base, 376 * MIB, margin, 512 * MIB), base);
+
+        // Hard overshoot (over > margin): tapers linearly to zero.
+        assert_eq!(apply_pressure_floor(0, base, margin + 64 * MIB, margin, floor), 128 * MIB);
+        assert_eq!(apply_pressure_floor(0, base, margin + floor, margin, floor), 0);
+        assert_eq!(apply_pressure_floor(0, base, margin + 500 * MIB, margin, floor), 0);
+
+        // Parser handles unset/zero/whitespace cleanly.
+        assert_eq!(parse_kept_min(None), 0);
+        assert_eq!(parse_kept_min(Some("")), 0);
+        assert_eq!(parse_kept_min(Some("0")), 0);
+        assert_eq!(parse_kept_min(Some(" 192 ")), floor);
     }
 }

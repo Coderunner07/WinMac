@@ -21,28 +21,38 @@ static NTSTATUS release_batch(void *p)
             for (u64 i = base; i < end; i++) {
                 u64 h = handles[i];
                 if (!h) continue;
+                u64 gen0 = atomic_load_explicit(&tex_heap_free_gen, memory_order_relaxed);
+                if (view_pool_release(h)) {
+                    if (atomic_load_explicit(&tex_heap_free_gen, memory_order_relaxed) != gen0) heap_count++;
+                    continue;
+                }
                 conc_drop(h);
+                (void)ps_take(h);
+                alias_forget(h);
                 shadowRelease(h);
+                pass_reuse_release(h);
                 id object = (__bridge_transfer id)(void *)(uintptr_t)h;
-                int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
-                int is_tex = [object conformsToProtocol:@protocol(MTLTexture)];
+                const unsigned kind = release_kind(object);
+                int from_heap = (kind & IS_RESOURCE) && [(id<MTLResource>)object heap] != nil;
+                int is_tex = (kind & IS_TEXTURE) != 0;
                 int is_view = is_tex && (((id<MTLTexture>)object).parentTexture != nil || ((id<MTLTexture>)object).buffer != nil);
-                if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+                if (!from_heap && !is_view && (kind & IS_ALLOCATION)) {
                     if (!to_unres) to_unres = [NSMutableArray arrayWithCapacity:32];
                     [to_unres addObject:(id<MTLAllocation>)object];
                 }
-                if ([object conformsToProtocol:@protocol(MTLHeap)] && ((id<MTLHeap>)object).type == MTLHeapTypePlacement) {
+                if ((kind & IS_HEAP) && ((id<MTLHeap>)object).type == MTLHeapTypePlacement) {
                     atomic_fetch_sub(&placed_heaps, 1);
                     atomic_fetch_sub(&placed_heap_bytes, (long long)((id<MTLHeap>)object).size);
                 }
                 if (!from_heap) {
-                    if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
+                    if (kind & IS_BUFFER) {
                         u64 n = ((id<MTLBuffer>)object).length;
                         atomic_fetch_sub([((id<MTLBuffer>)object).label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)n);
                     } else if (is_tex && !is_view) {
                         atomic_fetch_sub(&mem_tex, (long long)((id<MTLTexture>)object).allocatedSize);
                     }
                 }
+                direct_released(object);
                 if (from_heap) {
                     heap_count++;
                     if (is_tex) any_heap_tex = 1;

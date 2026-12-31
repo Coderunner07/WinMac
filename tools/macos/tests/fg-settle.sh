@@ -758,7 +758,7 @@ int main(void)
         if (shadow_check(0.5f, d, lib) || shadow_check(1.0f, d, lib)) return 1;
         if (settle(d, lib, CAR) || settle(d, lib, ROAD) || settle(d, lib, OUTLINE) || unified_borders_check(d, lib)) return 1;
         if (@available(macOS 26.0, *)) {
-            if (![d supportsFamily:(MTLGPUFamily)1010]) return 0;
+            if (![d supportsFamily:(MTLGPUFamily)1009]) return 0;
             if (divisions(d)) return 1;
             for (int k = 0; k < 5; ++k)
                 for (int speed = 40; speed <= 120; speed += 40) @autoreleasepool {

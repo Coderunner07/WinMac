@@ -16,6 +16,10 @@ case "${WINE:-}" in
     ''|/*) ;;
     *) WINE="$PWD/$WINE" ;;
 esac
+case "${WINMAC_APP_ICON:-}" in
+    ''|/*) ;;
+    *) WINMAC_APP_ICON="$PWD/$WINMAC_APP_ICON" ;;
+esac
 # Likewise a relative game path. A Z:\ path names no file here and passes as it is.
 for arg in "$@"; do
     case "$arg" in
@@ -36,6 +40,7 @@ if [ -z "${WINMAC_REVISION:-}" ] && [ -e "$ROOT/.git" ]; then
 fi
 TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+cx_prefix=
 if [ -z "${WINE:-}" ]; then
     if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
         for cand in "$ROOT/target/wine-arm64/bin/wine" "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine"; do
@@ -47,11 +52,26 @@ if [ -z "${WINE:-}" ]; then
             exit 1
         fi
     else
-        WINE="$ROOT/target/wine-cx/bin/wine"
-        [ -x "$WINE" ] || WINE="$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine"
+        cx_prefix="$ROOT/target/wine-cx"
+        if [ ! -f "$cx_prefix/bin/wine" ] || [ ! -x "$cx_prefix/bin/wine" ]; then
+            cache="$HOME/Library/Caches/winmac-macos/target"
+            if [ -L "$cache" ] && [ ! -d "$cache" ]; then
+                echo "Wine cache link unavailable: $cache -> $(readlink "$cache")" >&2
+                echo "Reconnect the drive or run ./setup.sh from this checkout to refresh the link." >&2
+                exit 1
+            fi
+            cx_prefix="$cache/wine-cx"
+        fi
+        WINE="$cx_prefix/bin/wine"
     fi
 fi
-[ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh (or tools/macos/setup-arm64.sh for ARM64) first" >&2; exit 1; }
+[ -f "$WINE" ] && [ -x "$WINE" ] || {
+    echo "No executable Wine at $WINE. Check WINE or run ./setup.sh for the default installation." >&2
+    if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then
+        echo "Run tools/macos/setup-arm64.sh first, or unset WINMAC_WINE_ARM64 to run with Rosetta 2." >&2
+    fi
+    exit 1
+}
 WINE_IS_ARM64=0
 if file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
@@ -67,6 +87,19 @@ PREBUILT=0
 if [ "${WINMAC_PREBUILT:-1}" != 0 ] && [ -f "$ROOT/target/engine/engine.json" ]; then
     PREBUILT=1
     [ "${WINMAC_DIAGNOSTICS:-0}" != 1 ] || echo "winmac.sh: the ready-built engine has no diagnostics build; starting the normal one" >&2
+fi
+if [ -n "$cx_prefix" ] && [ "$WINE_IS_ARM64" = 0 ]; then
+    # setup.sh stamps its x86_64 CrossOver build, but the stamp can outlive
+    # the library Wine needs before it can even start winmac.exe.
+    stamp="$cx_prefix/.winmac-patches"
+    ntdll="$cx_prefix/lib/wine/x86_64-unix/ntdll.so"
+    if [ -f "$stamp" ] &&
+       ! { [ -f "$ntdll" ] && [ -r "$ntdll" ] && [ -s "$ntdll" ]; }; then
+        echo "Incomplete Wine installation: $ntdll is missing, unreadable or empty." >&2
+        echo "Check the drive and links. If the library needs repair, move $stamp aside" >&2
+        echo "and run ./setup.sh in the checkout that owns this Wine installation." >&2
+        exit 1
+    fi
 fi
 SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"
 if [ $PREBUILT = 0 ] && [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
@@ -196,12 +229,21 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ] && [ "$mem_gb" -le 16 ] 2>/dev/null; then
     cargo_jobs_env="CARGO_BUILD_JOBS=4"
 fi
 
+# cargo for the builds below, without SDKROOT and CPATH. /usr/bin/python3, make and git are xcrun shims that hand
+# both to everything they start, and cargo redoes the C build of a dependency (mimalloc's, through cc) whenever
+# either changes, with every crate above it. A start from under such a tool rebuilt winmac.exe, and the next start
+# from the launcher, which has neither, rebuilt it again: over a minute with nothing on the screen. The Windows
+# target's clang takes no macOS SDK, and the host's cc finds its own.
+build_cargo() {
+    env -u SDKROOT -u CPATH ${cargo_jobs_env:+$cargo_jobs_env} cargo "$@"
+}
+
 ensure_windows_build() {
     [ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0
     if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET" || return 1
+        build_cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET" || return 1
     else
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --target "$TARGET" || return 1
+        build_cargo build --quiet --release -p winmac --target "$TARGET" || return 1
     fi
     _WINMAC_WIN_BUILT=1
 }
@@ -231,7 +273,7 @@ ensure_native_prebuilder() {
         [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"
     fi
     if [ -z "${_WINMAC_NATIVE_BUILT:-}" ]; then
-        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac || return 1
+        build_cargo build --quiet --release -p winmac || return 1
         _WINMAC_NATIVE_BUILT=1
     fi
     [ -x "$target_dir/release/winmac" ] || return 1
@@ -265,6 +307,15 @@ if [ -n "${WINMAC_SET:-}" ]; then
     done < "$set_file"
     echo "switch set $WINMAC_SET: $applied" >&2
 fi
+# WINMAC_SDL_MFI=0: SDL in Wine's HID bus leaves a pad that Apple's
+# GameController claims (an 8BitDo Ultimate 2C over Bluetooth) to its MFi
+# driver, which gives a windowless Wine process nothing, so XInput lists no
+# pad. 0 sets SDL_JOYSTICK_MFI=0 and SDL reads the pad as HID instead. Takes
+# effect when the bus starts: quit Wine first. An explicit SDL_JOYSTICK_MFI wins.
+# Apply after switch sets load and before Wine can initialize the HID bus.
+if [ "${WINMAC_SDL_MFI:-}" = 0 ] && ! printenv SDL_JOYSTICK_MFI > /dev/null; then
+    export SDL_JOYSTICK_MFI=0
+fi
 if [ "$WINE_IS_ARM64" = 1 ]; then
     if [ -z "${WINEPREFIX:-}" ]; then
         _translator="${WINMAC_ARM64_TRANSLATOR:-auto}"
@@ -296,6 +347,11 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     export FEX_DISKCACHE="${FEX_DISKCACHE:-1}"
     export FEX_DISABLEL2CACHE="${FEX_DISABLEL2CACHE:-1}"
     export FEX_DISKCACHEMAXFILESIZE="${FEX_DISKCACHEMAXFILESIZE:-4294967296}"
+    # Without AFP the translator does not write FPCR each time the title calls Windows or WinMac code.
+    # Apple family 9 (M3 and M4): measured on an M4 only.
+    case "$(sysctl -n machdep.cpu.brand_string 2>/dev/null)" in
+        "Apple M3"*|"Apple M4"*) export FEX_HOSTFEATURES="${FEX_HOSTFEATURES-disableafp}" ;;
+    esac
 else
     export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 fi
@@ -365,11 +421,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     fi
 fi
 
-# Save the raw POSIX exe path (for native ARM64 prewarm) before Wine Z:\ rewriting.
-raw_exe="${3:-}"
+# The executable's macOS path, for native ARM64 prewarm and the game's own app (WINMAC_APP=1), before Wine Z:\ rewriting.
+raw_exe=$(printf '%s' "${3:-}" | sed 's/^[Zz]://' | tr '\\' '/')
 # A macOS path is turned into the Wine one (Z: is the Mac's /): the title profile
-# (WINMAC_TITLE_PROFILE), and any argument that names an existing file or folder.
+# (WINMAC_TITLE_PROFILE), the mods folder (WINMAC_MODS_DIR), and any argument that
+# names an existing file or folder.
 case "${WINMAC_TITLE_PROFILE:-}" in /*) WINMAC_TITLE_PROFILE="Z:$(printf '%s' "$WINMAC_TITLE_PROFILE" | tr '/' '\\')"; export WINMAC_TITLE_PROFILE ;; esac
+case "${WINMAC_MODS_DIR:-}" in /*) WINMAC_MODS_DIR="Z:$(printf '%s' "$WINMAC_MODS_DIR" | tr '/' '\\')"; export WINMAC_MODS_DIR ;; esac
 for arg in "$@"; do
     case "$arg" in
         /*) [ -e "$arg" ] && arg="Z:$(printf '%s' "$arg" | tr '/' '\\')" ;;
@@ -449,8 +507,7 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
             case "$jobs" in ''|*[!0-9]*|0*) echo "Expected positive WINMAC_PREWARM_JOBS" >&2; exit 2 ;; esac
             pack=$(printf '%s' "$3" | tr '\\' '/')
             pack="${pack%/*}/shaders.rpf"
-            native_pack=$(printf '%s' "$raw_exe" | sed 's/^[Zz]://' | tr '\\' '/')
-            native_pack="${native_pack%/*}/shaders.rpf"
+            native_pack="${raw_exe%/*}/shaders.rpf"
             if [ "$mode" = recent ] || [ "$mode" = pipelines ] || [ "$mode" = full ]; then
                 if [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; then
                     echo "Metal pipeline preparation requires Metal caching" >&2
@@ -498,9 +555,18 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
     esac
 fi
 ensure_windows_build
+# WINMAC_APP=1 runs the title as its own macOS app (tools/macos/game-app.sh), named by WINMAC_APP_NAME: macOS turns
+# Game Mode on for it in full screen, and permission lists and automation tools can name it.
+if [ "${WINMAC_APP:-0}" = 1 ] && [ "${1:-}" = run ]; then
+    if _app_wine=$(sh "$ROOT/tools/macos/game-app.sh" "$WINE" "${WINMAC_APP_NAME:-WinMac Game}" "${raw_exe%/*}"); then
+        WINE="$_app_wine"
+    else
+        echo "winmac.sh: could not make the game's own app (WINMAC_APP=1); it runs from plain Wine, without Game Mode" >&2
+    fi
+fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
 if [ "${WINMAC_METAL:-0}" = 1 ]; then
-    cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
+    build_cargo build --quiet --release -p winmac-metal-host --target x86_64-apple-darwin
     export WINMAC_METAL_BOX="$target_dir/metal-box.txt"
     rm -f "$WINMAC_METAL_BOX" "${WINMAC_METAL_BOX%.txt}.claimed"
     set -- /usr/bin/env DYLD_INSERT_LIBRARIES="$target_dir/x86_64-apple-darwin/release/libwinmac_metal_host.dylib" "$@"

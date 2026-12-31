@@ -9,6 +9,10 @@
 //! a 256x256 height map (R32_FLOAT, `f41`) and displacement map
 //! (R32G32_FLOAT, `f16`), its min/max passes a 64x64 R32G32_FLOAT and a
 //! 128x128 R16G16_UINT (`f36`) texture, and its CPU code samples all four.
+//! It also reads the 256x256 R8_UNORM (`f61`) map around the player (128 is
+//! calm) and the river tables, 64x64 R8G8_UINT (`f50`), 2048x128 and 4096x64
+//! R8_UINT (`f62`) and 4096x64 R16_UINT (`f57`); without them every pool and
+//! river pulls what floats in it steadily one way.
 //! Without them, in the mission after the boat cutscene the boat sinks into
 //! a pit in the water and the mission fails.
 //!
@@ -39,8 +43,8 @@
 //! The title's and uploads nothing.
 //!
 //! `WINMAC_TEXTURE_BACK=256x256f41,256x256f16,64x64f16,128x128f36`: the
-//! water's four kinds, as `<width>x<height>f<DXGI format>` separated by
-//! commas. `1` (or `on`) stands for the same four. Unset,
+//! water's nine kinds, as `<width>x<height>f<DXGI format>` separated by
+//! commas. `1` (or `on`) stands for the same nine. Unset,
 //! empty, `0` or `off`: nothing is copied back, and nothing here runs but
 //! one check of a stored value per texture bound for unordered access. A
 //! value with an entry not of that form turns it off, with a warning.
@@ -50,8 +54,8 @@
 //! unmapped pages under it ([`Ticket`]: looked at, and the release held off,
 //! while the write is made); when a page of its memory is not committed
 //! (the read of the bytes the texels do not cover fails); and when its
-//! layout cannot be tiled (XOR modes except the height map with
-//! `WINMAC_WATER_XOR=1`). The bytes written are the texture's console layout, which lies
+//! layout cannot be tiled (XOR modes except the height map and the calm
+//! map, which `WINMAC_WATER_XOR=0` leaves out with the river tables). The bytes written are the texture's console layout, which lies
 //! inside the memory the texture was given when the title made it
 //! committed or placed (`crate::resource::title_texture`).
 //!
@@ -84,8 +88,11 @@ use crate::object::This;
 /// A title texture's width, height and DXGI format number.
 pub(crate) type Kind = (u64, u32, u32);
 
-/// The water's four kinds, and what `1` stands for.
-const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+/// The water's nine kinds, and what `1` stands for.
+const WATER: &str = "256x256f41,256x256f16,64x64f16,128x128f36,256x256f61,64x64f50,2048x128f62,4096x64f62,4096x64f57";
+
+/// Those of [`WATER`] that rivers and pools need, left out with `WINMAC_WATER_XOR=0`.
+const RIVERS: [Kind; 5] = [(256, 256, 61), (64, 64, 50), (2048, 128, 62), (4096, 64, 62), (4096, 64, 57)];
 
 /// The kinds value `value` of `WINMAC_TEXTURE_BACK` names (none: off), or
 /// the first entry not understood.
@@ -119,6 +126,10 @@ fn describe(&(w, h, f): &Kind) -> String {
         16 => " (R32G32_FLOAT)",
         36 => " (R16G16_UINT)",
         41 => " (R32_FLOAT)",
+        61 => " (R8_UNORM)",
+        50 => " (R8G8_UINT)",
+        62 => " (R8_UINT)",
+        57 => " (R16_UINT)",
         _ => "",
     };
     format!("{w}x{h} f{f}{name}")
@@ -138,10 +149,26 @@ fn start_line(kinds: &[Kind]) -> String {
 #[cfg(test)]
 static FORCED: AtomicBool = AtomicBool::new(false);
 
-/// Turns the water's kinds on for a test, or back to the environment's.
+/// The water's kinds are on for a test while it holds this, then the environment's again. One test at a time: the
+/// first to end would turn them off for the other.
 #[cfg(test)]
-pub(crate) fn force(on: bool) {
-    FORCED.store(on, Ordering::Relaxed);
+pub(crate) struct Forced {
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn forced() -> Forced {
+    static ALONE: Mutex<()> = Mutex::new(());
+    let forced = Forced { _alone: ALONE.lock().unwrap_or_else(|e| e.into_inner()) };
+    FORCED.store(true, Ordering::Relaxed);
+    forced
+}
+
+#[cfg(test)]
+impl Drop for Forced {
+    fn drop(&mut self) {
+        FORCED.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The kinds copied back, read once.
@@ -154,7 +181,7 @@ fn kinds() -> &'static [Kind] {
     static KINDS: OnceLock<Vec<Kind>> = OnceLock::new();
     KINDS.get_or_init(|| {
         let value = crate::title_defaults::switch("WINMAC_TEXTURE_BACK");
-        parse(value.as_deref()).unwrap_or_else(|entry| {
+        let mut kinds = parse(value.as_deref()).unwrap_or_else(|entry| {
             tracing::warn!(
                 value = value.as_deref().unwrap_or_default(),
                 entry,
@@ -162,8 +189,19 @@ fn kinds() -> &'static [Kind] {
                  (the water's: {WATER}), or 1 for those: nothing is copied back"
             );
             Vec::new()
-        })
+        });
+        if !water_xor() {
+            kinds.retain(|k| !RIVERS.contains(k));
+        }
+        kinds
     })
+}
+
+/// Rivers and pools ([`RIVERS`], the height map's console layout and cleared targets), on unless
+/// `WINMAC_WATER_XOR=0`: without them moving water pushes everything in it one way (#468, #382).
+pub(crate) fn water_xor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WINMAC_WATER_XOR").as_deref().map(str::trim) != Ok("0"))
 }
 
 /// Whether some kind is copied back.
@@ -362,9 +400,7 @@ fn water_height(kind: Kind, desc: Desc, at: usize) -> bool {
 
 #[cfg(windows)]
 fn can_tile(layout: &winmac_formats::texture::Layout, kind: Kind, at: usize) -> bool {
-    use std::sync::LazyLock;
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| crate::switch::on("WINMAC_WATER_XOR"));
-    layout.addressable() || (water_height(kind, layout.desc, at) && *ENABLED)
+    layout.addressable() || (water_height(kind, layout.desc, at) && water_xor())
 }
 
 fn tile_water(console: Console, tiled: &mut [u8], linear: &[u8], pitch: usize) -> Result<(), Error> {
@@ -1031,12 +1067,22 @@ mod tests {
 
     #[test]
     fn the_switch_names_its_kinds() {
-        let water = vec![(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
+        let water = vec![
+            (256, 256, 41),
+            (256, 256, 16),
+            (64, 64, 16),
+            (128, 128, 36),
+            (256, 256, 61),
+            (64, 64, 50),
+            (2048, 128, 62),
+            (4096, 64, 62),
+            (4096, 64, 57),
+        ];
         for off in [None, Some(""), Some(" 0 "), Some("OFF")] {
             assert_eq!(parse(off), Ok(Vec::new()), "{off:?}");
         }
         assert_eq!(parse(Some(WATER)), Ok(water.clone()));
-        // `1` is the same four, not none.
+        // `1` is the same nine, not none.
         assert_eq!(parse(Some("1")), Ok(water.clone()));
         assert_eq!(parse(Some("on")), Ok(water));
         assert_eq!(parse(Some(" 64x64F16 , 128X128f36,64x64f16, ")), Ok(vec![(64, 64, 16), (128, 128, 36)]));
@@ -1052,7 +1098,9 @@ mod tests {
         let line = start_line(&parse(Some("1")).unwrap());
         assert!(line.contains("copied back"), "{line}");
         assert!(line.ends_with(
-            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT)"
+            "256x256 f41 (R32_FLOAT), 256x256 f16 (R32G32_FLOAT), 64x64 f16 (R32G32_FLOAT), 128x128 f36 (R16G16_UINT), \
+             256x256 f61 (R8_UNORM), 64x64 f50 (R8G8_UINT), 2048x128 f62 (R8_UINT), 4096x64 f62 (R8_UINT), \
+             4096x64 f57 (R16_UINT)"
         ));
     }
 

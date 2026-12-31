@@ -936,6 +936,10 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            if crate::pipeline::lean::on() {
+                let [released, bytes, read_back, kept] = crate::pipeline::lean::counts();
+                tracing::info!(released, mib = bytes >> 20, read_back, kept, "translated programs left on disk (WINMAC_LEAN_SHADERS)");
+            }
         }
     }
     // The draws run so far, for the frame recorder's world frame

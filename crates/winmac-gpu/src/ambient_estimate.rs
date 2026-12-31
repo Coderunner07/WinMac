@@ -1830,10 +1830,12 @@ mod tests {
         // A reflection image of another size than the light's.
         let size = [96u32, 54];
         let there_at = |x: u32, y: u32| -> V3 {
-            match (x + 2 * y) % 4 {
+            match (x + 2 * y) % 5 {
                 0 => [40.0, 30.0, 20.0],
                 1 => [0.75, 0.5, 0.25],
                 2 => [0.0078125, 0.015625, 0.0078125],
+                // Between the floor and the cap: kept with either.
+                3 => [0.25; 3],
                 _ => [0.0; 3],
             }
         };

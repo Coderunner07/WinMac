@@ -28,6 +28,7 @@ mod atomics;
 mod buffer;
 mod bvh;
 mod code_table;
+mod cube;
 mod cube_array;
 pub use cube_array::reads_cube_array;
 mod pages;
@@ -217,6 +218,9 @@ pub(crate) struct Lowered {
     /// mask of the dwords each reads.
     #[cfg(test)]
     pub raw_load_args: Vec<(Option<u32>, Option<u32>)>,
+    /// The written vertex output stores: block, element and channel.
+    #[cfg(test)]
+    pub vertex_stores: Vec<(usize, [Option<i64>; 2])>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -576,6 +580,13 @@ struct Lower<'a> {
     /// the one in force at the instruction being lowered (see [`round16`]).
     round16: Vec<Option<u8>>,
     mode16: Option<u8>,
+    /// Dynamic mesh output count plan (`WINMAC_MESH_EXACT`), when proven safe.
+    mesh_plan: Option<super::meshexact::Plan>,
+    /// Clamped runtime `(vertices, primitives)` passed to `setMeshOutputCounts`.
+    mesh_counts: Option<(V, V)>,
+    /// Mesh: the outputs the console block's exports gave so far
+    /// ([`Lower::store_gathered`]).
+    gathered: mesh::Gathered,
 }
 
 /// The 16/64-bit round mode (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1195,6 +1206,9 @@ impl<'a> Lower<'a> {
             abort: None,
             round16: round16(p),
             mode16: Some(0),
+            mesh_plan: None,
+            mesh_counts: None,
+            gathered: Default::default(),
         }
     }
 
@@ -1876,6 +1890,25 @@ impl<'a> Lower<'a> {
             self.launched();
         }
         if let Some(mesh) = self.s.mesh {
+            if super::meshexact::mesh_exact_enabled() {
+                let export_blocks: std::collections::HashSet<usize> = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, blk)| {
+                        blk.insts
+                            .iter()
+                            .any(|inst| matches!(inst.fields, Fields::Exp { .. }))
+                    })
+                    .map(|(b, _)| b)
+                    .collect();
+                if let Ok(plan) = super::meshexact::plan(p, &export_blocks, GS_ALLOC_REQ)
+                    && self.block[plan.block].is_some()
+                    && self.x.st.guards[plan.block].iter().all(|g| g.is_none())
+                {
+                    self.mesh_plan = Some(plan);
+                }
+            }
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
@@ -1938,6 +1971,10 @@ impl<'a> Lower<'a> {
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
                 self.tgsm_barrier(self.cur);
+            }
+            self.store_gathered();
+            if self.mesh_plan.is_some_and(|pl| pl.block == b) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);
@@ -2091,6 +2128,12 @@ impl<'a> Lower<'a> {
             guarded_half_decodes: self.s.m.guarded_call_count("dx.op.legacyF16ToF32"),
             #[cfg(test)]
             raw_load_args,
+            #[cfg(test)]
+            vertex_stores: {
+                let (m, name) = (&self.s.m, "dx.op.storeVertexOutput.f32");
+                let at = m.int_call_args(name, 1).into_iter().zip(m.int_call_args(name, 3)).map(|(e, c)| [e, c]);
+                m.written_call_blocks(name).into_iter().zip(at).collect()
+            },
             dxil: {
                 if let Some(keep) = self.keep {
                     mesh::renumber_rows(&mut self.s.inputs, keep);
@@ -6426,6 +6469,14 @@ impl<'a> Lower<'a> {
         if sampler || !(10..=12).contains(&(props.0 & 0xFF)) || !self.is_heap_direct(src) {
             return index;
         }
+        // A raw or structured read takes the slot's address and nothing else of it. The Metal twin of the heap has
+        // address 0, the null view's, in the slots of textures and in null and unwritten ones: with no bounds checks
+        // the two read the same. A ray-tracing structure's slot has its header's address: such a read gives the
+        // header's words in place of zeros. A write there would break the structure, so unordered views keep the
+        // question, as do typed accesses (they take the slot's texture, so need the null view's texture buffer).
+        if props.0 & 0xFF != 10 && props.0 & 0x1000 == 0 && self.s.clean & super::bitcode::opt::SLOT_NULLS != 0 {
+            return index;
+        }
         let c = self.cur;
         let last = self.s.m.i32(super::HEAP_VIEWS - 1);
         let over = self.s.m.cmp(c, pred::IUGT, index, last);
@@ -10230,7 +10281,12 @@ impl<'a> Lower<'a> {
                 if *unorm || op == 81 {
                     return Err("a cube sample with texel coordinates or a level query");
                 }
-                let dir = self.cube_direction(cs[0], cs[1], cs[2]);
+                let at = |k: usize| inst.read(Reg::V(*regs.get(first + grads + k)?));
+                let direct = if *a16 { None } else { self.cube_source(site, [at(0), at(1), at(2)]) };
+                let dir = match direct {
+                    Some(id) => [self.fsrc(id, 0)?, self.fsrc(id, 1)?, self.fsrc(id, 2)?],
+                    None => self.cube_direction(cs[0], cs[1], cs[2]),
+                };
                 cs[..3].copy_from_slice(&dir);
             }
             if *unorm {
@@ -11084,17 +11140,6 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
-        // A mesh lane writes its own vertex or primitive, where it exports.
-        let at = if mesh {
-            self.begin_guarded(guard)
-        } else {
-            None
-        };
-        let (name, opcode) = match (mesh, primitive) {
-            (false, _) => ("storeOutput", 5),
-            (true, false) => ("storeVertexOutput", 171),
-            (true, true) => ("storePrimitiveOutput", 172),
-        };
         // Every value first, then the stores, an element's channels side by
         // side. Metal's DXIL converter (behind D3DMetal) makes one vector
         // write of an element's channel stores, where the first of them is:
@@ -11130,7 +11175,10 @@ impl<'a> Lower<'a> {
             };
             ready.push((id, col, suffix, x));
         }
-        let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
+        if mesh {
+            self.gather(primitive, guard, ready);
+            return Ok(());
+        }
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
         if self.s.pixel && e.target == Target::Color(0)
@@ -11154,50 +11202,22 @@ impl<'a> Lower<'a> {
             }
         }
         for (id, col, suffix, x) in ready {
-            let mut args = vec![
+            let args = [
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
                 self.s.m.i8(col),
                 x,
             ];
-            args.extend(thread);
             let void = self.s.t.void;
             self.s.op(
                 self.cur,
-                &format!("{name}{suffix}"),
+                &format!("storeOutput{suffix}"),
                 Attr::NoUnwind,
                 void,
-                opcode,
+                5,
                 &args,
             );
         }
-        self.end_guarded(at, &[]);
-        Ok(())
-    }
-
-    /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten
-    /// bits: a 9-bit vertex index and, above it, its edge flag (bits 9, 19
-    /// and 29), which only the console's edge-flag rasterisation reads and
-    /// which is no part of the index. Bit 31 culls it (all indices 0: no
-    /// area).
-    fn emit_indices(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
-        let v = e.values[0].ok_or("a primitive export without its indices")?;
-        let x = self.i32_of(v)?;
-        let at = self.begin_guarded(guard);
-        let c = self.cur;
-        let z = self.s.m.i32(0);
-        let culled = self.s.m.cmp(c, pred::SLT, x, z);
-        let mut args = vec![self.mesh_thread()];
-        for k in 0..3 {
-            let (shift, mask) = (self.s.m.i32(10 * k), self.s.m.i32(0x1FF));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
-            args.push(self.s.m.select(c, culled, z, i));
-        }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
-        self.end_guarded(at, &[]);
         Ok(())
     }
 

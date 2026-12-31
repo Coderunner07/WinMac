@@ -1040,9 +1040,8 @@ pub(crate) fn bvh_miss() -> bool {
 
 /// The BVH node test by node kind
 /// (`winmac_shader::emit::Options::bvh_branch`): `WINMAC_BVH_BRANCH=1`,
-/// each of the box and triangle tests in a branch on the node's kind
-/// (measured elsewhere: ray-tracing shaders went from 1.41 to 1.23 ms a
-/// frame); `=2`, that with a box node's bounds decoded on a branch per
+/// each of the box and triangle tests in a branch on the node's kind;
+/// `=2`, that with a box node's bounds decoded on a branch per
 /// layout. Mode 3 adds compact handling of parallel rays.
 /// Mode 4 also branches before loading a box tail across a page.
 /// Off (0) by default: both tests on every lane, as before.
@@ -1226,8 +1225,7 @@ pub(crate) fn metal_rt_fast_trace() -> u8 {
 
 /// mac, `WINMAC_METAL_RT_FAST_BUILD` (0 unless set; needs [`metal_rt`]): bottom levels are built with
 /// `MTLAccelerationStructureUsagePreferFastBuild`, whatever the title asks. `1`: those it never updates. `2`: also those it
-/// updates. Metal alone, made-up triangles, Apple family 10 (M5 Pro): a build of 6,500 triangles 139 -> 67 us, of 30,000
-/// 702 -> 344 us; with updates 79 -> 68 and 382 -> 346; rays 3 % slower to 4 % faster. Not measured in the title yet.
+/// updates. Tried with made-up triangles on Apple family 10 (M5 Pro) only.
 pub(crate) fn metal_rt_fast_build() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1378,9 +1376,7 @@ pub(crate) fn cross_page_reads() -> bool {
 /// Whether the dwords of one console load are read four a call
 /// (`winmac_shader::emit::Options::wide_loads`): bit 64 of
 /// `WINMAC_SHADER_OPT` (a number, decimal or `0x` hex; its other bits are
-/// not read here). Off by default. Measured: 19
-/// to 29 ms less GPU time of about 150 in a recorded frame on the same Wine
-/// and D3DMetal route.
+/// not read here). Off by default.
 pub(crate) fn wide_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1429,7 +1425,40 @@ pub(crate) fn shader_clean() -> u32 {
     *PASSES.get_or_init(|| {
         let on = std::env::var("WINMAC_SHADER_CLEAN").ok();
         let passes = std::env::var("WINMAC_SHADER_CLEAN_PASSES").ok();
-        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let mut passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        // `WINMAC_OWN_LIGHTS=1` (off unless set): in the ray-traced lighting each lane walks the lights its own mask
+        // holds, in the same order, instead of every light any lane of the wave has. Exact. `2`: also in the loops
+        // that add every light of the wave to every lane, which counts on the title's masks being right.
+        match std::env::var("WINMAC_OWN_LIGHTS").as_deref().map(str::trim) {
+            Ok("1") => passes |= winmac_shader::emit::clean::OWN_LIGHTS,
+            Ok("2") => passes |= winmac_shader::emit::clean::OWN_LIGHTS | winmac_shader::emit::clean::OWN_LIGHTS_ALL,
+            _ => {}
+        }
+        // `WINMAC_SHADER_BITS=1` (off unless set): integers whose bits nothing reads are not worked out, and checks that
+        // always come out the same go. Exact.
+        if std::env::var("WINMAC_SHADER_BITS").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::BITS;
+        }
+        // `WINMAC_CUBE_DIRECT=1` (off unless set): a cube lookup is given the direction the program worked its face and
+        // coordinates out of, not one worked back out of those.
+        if std::env::var("WINMAC_CUBE_DIRECT").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::CUBE_DIRECT;
+        }
+        // `WINMAC_TYPED_ONE=1` (off unless set): a typed buffer is read and written through its float view alone,
+        // with no branch on its format's kind. For GPUs whose format alone decides what the registers hold.
+        if std::env::var("WINMAC_TYPED_ONE").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::TYPED_ONE;
+        }
+        // `WINMAC_SLOT_NULLS=1` (off unless set; needs `WINMAC_METAL_BOUNDS=0`): a raw or structured shader view at a
+        // computed heap index is read without asking whether the slot holds a buffer view: if not, the slot has the null
+        // view's address (a ray-tracing structure's has its header's). Unordered views are still asked for.
+        if std::env::var("WINMAC_SLOT_NULLS").is_ok_and(|v| v.trim() == "1") {
+            if std::env::var("WINMAC_METAL_BOUNDS").is_ok_and(|v| v.trim() == "0") {
+                passes |= winmac_shader::emit::clean::SLOT_NULLS;
+            } else {
+                tracing::warn!("WINMAC_SLOT_NULLS=1 needs WINMAC_METAL_BOUNDS=0: left off");
+            }
+        }
         if passes != 0 {
             tracing::info!(passes, "WINMAC_SHADER_CLEAN=1: translated modules get the clean-up passes");
         }

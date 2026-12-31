@@ -332,7 +332,8 @@ fn elastic_cut() -> u64 {
 /// Whether cuts of the stream pool bring the device's use down. On a 16 GB Mac the use can stand over the target for a
 /// whole session because of memory no cut frees (title memory wrapped for Metal and not resident); a pool cut on and on
 /// then only starves the title. So each [`ELASTIC_JUDGE_CUT`] of cuts is judged after [`ELASTIC_JUDGE_AFTER`] frames, and
-/// when the use fell by less than a quarter of it, the pool grows back and no cut comes for [`ELASTIC_HOLD`] frames.
+/// when the use fell by less than a quarter of it, the pool grows back and no cut comes for [`ELASTIC_HOLD`] frames, then
+/// twice as long after each further one that freed little, up to 16 times.
 #[cfg(any(windows, test))]
 #[derive(Debug, Default)]
 struct CutJudge {
@@ -344,6 +345,8 @@ struct CutJudge {
     judge_at: Option<u64>,
     /// No cuts before this frame.
     hold_until: u64,
+    /// Judged cuts in a row that freed little.
+    useless: u32,
 }
 
 #[cfg(any(windows, test))]
@@ -358,9 +361,11 @@ impl CutJudge {
             return (false, None);
         }
         let (cut, fell) = (self.cut, self.used.saturating_sub(used));
+        let useless = self.useless;
         *self = Self::default();
         if fell < cut / 4 {
-            self.hold_until = frame + ELASTIC_HOLD;
+            self.hold_until = frame + (ELASTIC_HOLD << useless.min(4));
+            self.useless = useless + 1;
             return (false, Some((cut, fell)));
         }
         (true, None)
@@ -434,14 +439,15 @@ pub(crate) fn adjust_budget_for_headroom(frame: u64, used: u64, target: u64) {
     // SAFETY: the title's pool budget and live stream usage, eight bytes each in its mapped image.
     let current = unsafe { (t.budget as *const u64).read_volatile() };
     let title_used = unsafe { (t.used as *const u64).read_volatile() };
-    static JUDGE: Mutex<CutJudge> = Mutex::new(CutJudge { cut: 0, used: 0, judge_at: None, hold_until: 0 });
+    static JUDGE: Mutex<CutJudge> = Mutex::new(CutJudge { cut: 0, used: 0, judge_at: None, hold_until: 0, useless: 0 });
     let mut judge = JUDGE.lock().unwrap_or_else(|e| e.into_inner());
     let (may_cut, freed_little) = judge.look(frame, used);
     if let Some((cut, fell)) = freed_little {
         tracing::info!(
-            "streamed memory: {} MiB less budget brought Metal's use down by {} MiB only: the budget grows back, no cuts for {ELASTIC_HOLD} frames",
+            "streamed memory: {} MiB less budget brought Metal's use down by {} MiB only: the budget grows back, no cuts for {} frames",
             cut >> 20,
-            fell >> 20
+            fell >> 20,
+            judge.hold_until - frame
         );
     }
     let mut next = next_elastic_budget(base, current, title_used, used, target, elastic_cut());
@@ -2587,5 +2593,24 @@ mod tests {
         let mut judge = CutJudge::default();
         judge.note(1, used, ELASTIC_JUDGE_CUT);
         assert_eq!(judge.look(1 + ELASTIC_JUDGE_AFTER, used + MIB), (false, Some((256 * MIB, 0))));
+    }
+
+    #[test]
+    fn each_cut_in_a_row_that_frees_little_is_followed_by_a_longer_hold() {
+        let used = 11_400 << 20;
+        let mut judge = CutJudge::default();
+        let mut frame = 1;
+        let mut round = |fell: u64| {
+            assert_eq!(judge.look(frame, used), (true, None));
+            judge.note(frame, used, ELASTIC_JUDGE_CUT);
+            frame += ELASTIC_JUDGE_AFTER;
+            judge.look(frame, used - fell);
+            let held = judge.hold_until.saturating_sub(frame);
+            frame += held;
+            held / ELASTIC_HOLD
+        };
+        assert_eq!([0; 6].map(&mut round), [1, 2, 4, 8, 16, 16]);
+        assert_eq!(round(ELASTIC_JUDGE_CUT), 0, "a cut that frees enough is followed by no hold");
+        assert_eq!(round(0), 1, "and the holds start short again");
     }
 }
