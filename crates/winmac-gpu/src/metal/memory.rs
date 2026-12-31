@@ -530,7 +530,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             spans
                 .range((lowest, 0)..=(va_u, usize::MAX))
                 .rev()
-                .find(|&(&(s, l), w)| s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l))))
+                .find(|&(&(s, l), w)| s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !has_wrap_at(&map, s + l)))
                 .map(|(&(s, _), w)| {
                     w.used();
                     let offset = va_u - s;
@@ -1024,6 +1024,12 @@ fn find_covering_owned_span_fast(va: usize, end: usize) -> Option<Place> {
     find_covering_owned_span_index(va, end)
 }
 
+/// Whether any wrap in `map` contains `addr` (including mid-wrap offsets when
+/// `WINMAC_METAL_TIGHT_SPANS=1` ends a span inside a wrap).
+fn has_wrap_at(map: &BTreeMap<usize, Wrap>, addr: usize) -> bool {
+    map.range(..=addr).next_back().is_some_and(|(&s, w)| s.saturating_add(w.len) > addr)
+}
+
 fn find_covering_owned_root_span_fast(map: &BTreeMap<usize, Wrap>, va: usize, hi_limit: usize) -> Option<Place> {
     if !may_hit_owned_span(va, va.saturating_add(1)) {
         return None;
@@ -1036,7 +1042,7 @@ fn find_covering_owned_root_span_fast(map: &BTreeMap<usize, Wrap>, va: usize, hi
         }
         if e.start + e.len > va
             && e.id.is_some()
-            && (e.start + e.len >= hi_limit || !map.contains_key(&(e.start + e.len)))
+            && (e.start + e.len >= hi_limit || !has_wrap_at(map, e.start + e.len))
             && best.is_none_or(|b| e.len > b.len)
         {
             best = Some(e);
@@ -4667,6 +4673,11 @@ mod tests {
         mark_wraps_used(&map, sub_lo, sub_hi, false);
         assert!(map[&s0].touched.load(Ordering::Acquire), "leading wrap must be marked touched");
         assert!(map[&(s0 + step)].touched.load(Ordering::Acquire), "trailing wrap must be marked touched");
+        // Mid-wrap end (as produced by tight spans) is still mapped, whereas an actual gap is not.
+        assert!(has_wrap_at(&map, sub_hi), "mid-wrap tight-span end must not be treated as a gap");
+        assert!(has_wrap_at(&map, s0 + step), "wrap start boundary must be detected as mapped");
+        assert!(!has_wrap_at(&map, s0 + 2 * step), "true unmapped gap after last wrap");
+        assert!(!has_wrap_at(&map, s0 - 0x1000), "unmapped address before first wrap");
     }
 
     #[test]
