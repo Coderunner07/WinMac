@@ -612,7 +612,7 @@ static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
     id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
-    BOOL reset, NSMutableArray *fg_retain, BOOL settle, BOOL layered, u64 frame_id) API_AVAILABLE(macos(26.0))
+    BOOL reset, NSMutableArray *fg_retain, BOOL settle, BOOL layered) API_AVAILABLE(macos(26.0))
 {
     id<MTLTexture> dst2 = fg_project_second;
     fg_project_second = nil;
@@ -699,7 +699,7 @@ static BOOL fg_project_encode_mtl4(
         const float to[2] = { sx, sy };
         const float back = 0.5f + args.shift;
         fg_flow_encode(ce, at_c, current, previous, mv, mtl4_pres_push(ubuf, uused, to, sizeof(to), fg_retain, NULL),
-                       mtl4_pres_push(ubuf, uused, &back, sizeof(back), fg_retain, NULL), layered, frame_id,
+                       mtl4_pres_push(ubuf, uused, &back, sizeof(back), fg_retain, NULL), layered,
                        valid && !post_fault, beside);
         bind();
         [at_c setAddress:fg_flow_around.gpuAddress atIndex:0];
@@ -1219,10 +1219,11 @@ static BOOL present_mtl4_body_impl(
                                 os_unfair_lock_unlock(&residency_lock);
                             }
                             fg_project_second = out_c2;
+                            fg_flow_begin_frame(frame_id, atomic_load_explicit(&mtl4_fault_logged, memory_order_acquire), m4q_epoch(M4Q_MAIN));
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
-                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, layered, frame_id);
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, layered);
                             fg_project_second = nil;
                             if (!projected || !settle) fg_flow_invalidate();
                             BOOL repeated = !projected && split && !mfx_split;

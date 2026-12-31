@@ -16,10 +16,22 @@ static _Atomic u64 fg_flow_fault_seq;
 static u64 fg_flow_prev_fault_seq;
 static u64 fg_flow_prev_logged_faults;
 static uint32_t fg_flow_prev_qgen;
+static u64 fg_flow_cur_frame;
+static u64 fg_flow_cur_logged_faults;
+static uint32_t fg_flow_cur_qgen;
+static BOOL fg_flow_cur_armed;
 
 static void fg_flow_note_fault(void)
 {
     atomic_fetch_add_explicit(&fg_flow_fault_seq, 1, memory_order_release);
+}
+
+static void fg_flow_begin_frame(u64 frame_id, u64 logged_faults, uint32_t qgen)
+{
+    fg_flow_cur_frame = frame_id;
+    fg_flow_cur_logged_faults = logged_faults;
+    fg_flow_cur_qgen = qgen;
+    fg_flow_cur_armed = YES;
 }
 
 // `WINMAC_METALFX_FG_LUMA_REUSE=1` (off unless set): reuses the previous settled frame's
@@ -42,6 +54,7 @@ static void fg_flow_invalidate(void)
     fg_flow_prev_frame = 0;
     fg_flow_prev_layered = NO;
     fg_flow_prev_valid = NO;
+    fg_flow_cur_armed = NO;
 }
 
 // `WINMAC_METALFX_FG_FLOW_DIV=4` (2 unless set; not the same picture): the flow is looked for in pictures a quarter of the
@@ -178,17 +191,20 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
 // for a hard cut have nothing to do with the flow, so each runs in one of the flow's steps instead of after them: the same
 // work with four waits fewer. A step sets all it needs and may leave the argument table as it likes.
 static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous,
-                           id<MTLTexture> motion, u64 scale, u64 back, BOOL layered, u64 frame_id, BOOL can_reuse,
+                           id<MTLTexture> motion, u64 scale, u64 back, BOOL layered, BOOL can_reuse,
                            void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
 {
 #define FLOW_SIZE(t) MTLSizeMake((t).width, (t).height, 1)
 #define FLOW_THEN(a, b) [ce barrierAfterEncoderStages:(a) beforeEncoderStages:(b) visibilityOptions:MTL4VisibilityOptionDevice]
     MTLSize eight = MTLSizeMake(8, 8, 1), one = MTLSizeMake(1, 1, 1);
+    BOOL armed = fg_flow_cur_armed;
+    fg_flow_cur_armed = NO;
+    u64 frame_id = fg_flow_cur_frame;
+    u64 logged_faults = fg_flow_cur_logged_faults;
+    uint32_t qgen = fg_flow_cur_qgen;
     u64 fault_seq = atomic_load_explicit(&fg_flow_fault_seq, memory_order_acquire);
-    u64 logged_faults = atomic_load_explicit(&mtl4_fault_logged, memory_order_acquire);
-    uint32_t qgen = m4q_epoch(M4Q_MAIN);
     id<MTLTexture> prev_cached = fg_flow_prev_tex;
-    BOOL reuse = fg_flow_luma_reuse_on() && can_reuse && fg_flow_prev_valid
+    BOOL reuse = armed && fg_flow_luma_reuse_on() && can_reuse && fg_flow_prev_valid
         && prev_cached != nil && prev_cached == previous
         && fg_flow_prev_frame && frame_id == fg_flow_prev_frame + 1
         && fg_flow_prev_layered == layered
@@ -288,13 +304,17 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setAddress:back atIndex:1];
     [ce dispatchThreads:FLOW_SIZE(fg_flow_vec[0][0]) threadsPerThreadgroup:eight];
     FLOW_THEN(MTLStageDispatch, MTLStageDispatch);
-    fg_flow_prev_tex = current;
-    fg_flow_prev_frame = frame_id;
-    fg_flow_prev_layered = layered;
-    fg_flow_prev_fault_seq = fault_seq;
-    fg_flow_prev_logged_faults = logged_faults;
-    fg_flow_prev_qgen = qgen;
-    fg_flow_prev_valid = YES;
+    if (armed) {
+        fg_flow_prev_tex = current;
+        fg_flow_prev_frame = frame_id;
+        fg_flow_prev_layered = layered;
+        fg_flow_prev_fault_seq = fault_seq;
+        fg_flow_prev_logged_faults = logged_faults;
+        fg_flow_prev_qgen = qgen;
+        fg_flow_prev_valid = YES;
+    } else {
+        fg_flow_invalidate();
+    }
 #undef FLOW_SIZE
 #undef FLOW_THEN
 }
