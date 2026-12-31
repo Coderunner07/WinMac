@@ -38,10 +38,12 @@ static double noise(void)               // -1 to 1, mostly near 0
 // The title looks at the controller and works out the world, records the picture, and hands it over: three threads, each of which waits for the one behind
 // it to take what it has made. `clock`: its own (0: none). `chip`: what the graphics chip takes for the title's work, `pair`: for the made picture and the
 // real one. `rough`: how much all of it changes from picture to picture. `hitch`: once in so many the world takes 30 ms more.
-typedef struct { double world, record, clock, chip, pair, rough; int hitch; } Title;
+// `beside`: another chip works out the made picture for so long, and then this one draws both pictures in 1.5 ms, in the middle of the title's next one. OLD: told as one piece all the same.
+typedef struct { double world, record, clock, chip, pair, rough; int hitch; double beside; } Title;
+static int old;
 typedef struct { int n, wrong; double look, apart; } Side;              // look: from the look at the controller to the chip being done
 enum { PARTS = 9, MOST = 20000 };
-enum { LOOK, WORLD, RECORD, BEGIN, HANDS, PART, READY, PRESENT, PAIR };
+enum { LOOK, WORLD, RECORD, BEGIN, HANDS, PART, READY, PRESENT, PAIR, ACT, DRAWN };
 typedef struct { double at, from; int what; unsigned nr, part; u64 which; } Event;
 static Event line[256];
 static int lines;
@@ -125,7 +127,8 @@ static void handle(Event e)
         al_presents(k);
         al_got(k, now_ns(), now_ns() + 200000);
         al_sends(k, 0);
-        al_sends(k, 1);
+        if (!title.beside) al_sends(k, 1);
+        else if (!old) al_apart(k);
         const double from = fmax(chip + .0001, T + (chip < T ? .0008 : .0003));
         chip = from + title.pair;
         comes((Event){ .at = chip, .what = PAIR, .nr = k, .from = from });
@@ -134,8 +137,15 @@ static void handle(Event e)
     }
     case PAIR: {
         p->to = T;
+        if (title.beside) {
+            al_row_over(k, e.from, T, 1);
+            if (old) al_sends(k, 0); else al_act(k);
+            comes((Event){ .at = T + .0006, .what = ACT, .nr = k, .from = T + .0001 });
+            chip = fmax(chip, T) + .0006;
+        } else {
         al_pair_over(1, k, e.from, T - .0003, 1);
         al_pair_over(0, k, T - .0003, T, 1);
+        }
         int settled;
         Side *s = &side[al_side(T, &settled)];
         if (k < 300 || !settled) break;
@@ -145,6 +155,17 @@ static void handle(Event e)
         s->wrong += al_mode() && (al_titles[k % AL_RING].nr != k || fabs(al_titles[k % AL_RING].origin - p->went) > 1e-6);
         break;
     }
+    case ACT:
+        if (old) al_pair_over(1, k, e.from, T, 1); else al_act_over(k, e.from, T, 1);
+        comes((Event){ .at = T + title.beside, .what = DRAWN, .nr = k, .from = T + title.beside - .0015 });
+        break;
+    case DRAWN:
+        chip = fmax(chip, T) + .0015;           // the title's work that is on its way has it all the later
+        al_sends(k, 0);
+        al_sends(k, 1);
+        al_pair_over(1, k, e.from, T - .0005, 1);
+        al_pair_over(0, k, T - .0005, T, 1);
+        break;
     }
 }
 static void until(double then)
@@ -217,6 +238,11 @@ int main(void)
     compare("clock 30, chip 66 ms, title 30 ms", (Title){ .020, .010, 1 / 30., .060, .006, .1, 0 }, .140, .200, .015);
     // The title is: nothing to win, and nothing may be lost
     compare("chip 15 ms, title 39 ms", (Title){ .030, .009, 0, .012, .003, .1, 0 }, -.001, .002, .002);
+    // The made picture is worked out by another chip, and drawn with the real one 10 and 15 ms into the title's next picture
+    compare("chip 42 ms, title 25 ms, both drawn 10 ms late", (Title){ .016, .009, 0, .040, .0004, .1, 0, .010 }, .060, .120, .010);
+    compare("chip 42 ms, title 25 ms, both drawn 15 ms late", (Title){ .016, .009, 0, .040, .0004, .1, 0, .015 }, .060, .120, .010);
+    compare("the same, rough", (Title){ .016, .009, 0, .040, .0004, .3, 0, .015 }, .060, .120, .015);
+    compare("clock 30, chip 28 ms, both drawn 15 ms late", (Title){ .016, .009, 1 / 30., .026, .0004, .1, 0, .015 }, .040, .064, .003);
     // Hitches of its own: no reason to be careful
     compare("clock 30, chip 30 ms, a hitch in 40", (Title){ .016, .009, 1 / 30., .026, .0044, .1, 40 }, .045, .064, .006);
 
