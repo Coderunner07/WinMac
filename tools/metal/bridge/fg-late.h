@@ -308,6 +308,41 @@ static void *fl_thread(void *none)
     }
     return NULL;
 }
+// macOS wakes an ordinary thread later than it asked to be, and the more so the longer it sleeps; a thread with a deadline it wakes on time. The title's is not made one for this: one of our own looks at the clock for it.
+// For one thread at a time, the presenting one.
+static dispatch_semaphore_t fl_asleep, fl_awake;
+static double fl_rise;                              // s from now. fl_asleep hands it over
+static void *fl_alarm(void *none)
+{
+    pthread_setname_np("winmac.alarm");
+    mach_timebase_info_data_t base;
+    mach_timebase_info(&base);
+    const double ms = 1e6 * base.denom / base.numer;
+    thread_time_constraint_policy_data_t p = { .period = 0, .computation = (uint32_t)(0.3 * ms), .constraint = (uint32_t)ms, .preemptible = 1 };
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    for (;;) {
+        dispatch_semaphore_wait(fl_asleep, DISPATCH_TIME_FOREVER);
+        mach_wait_until(mach_absolute_time() + (u64)(fl_rise * 1e3 * ms));
+        dispatch_semaphore_signal(fl_awake);
+    }
+    return none;
+}
+static void fl_sleep(double seconds)
+{
+    static dispatch_once_t once;
+    static int there;
+    dispatch_once(&once, ^{
+        fl_asleep = dispatch_semaphore_create(0);
+        fl_awake = dispatch_semaphore_create(0);
+        pthread_t t;
+        there = !pthread_create(&t, NULL, fl_alarm, NULL);
+        if (there) pthread_detach(t);
+    });
+    if (!there) { al_sleep(seconds); return; }
+    fl_rise = seconds;
+    dispatch_semaphore_signal(fl_asleep);
+    dispatch_semaphore_wait(fl_awake, DISPATCH_TIME_FOREVER);
+}
 // Ahead of a pair, on the title's thread: until the GPU has begun with the pair before and FL_SHARE of the time from one to the next has passed. It is at the title's work for this pair by then, and there is enough of
 // that left for the title to be back with the next. It never takes longer than about one picture of the title's: where the GPU is busy with something else for longer, there are textures left for the title to go on.
 // Returns the ns it took.
@@ -325,12 +360,13 @@ static u64 fl_lets(int bare, double until)
     const u64 began = now_ns();
     pthread_mutex_lock(&fl_lock);
     fl_ahead = bare;
-    while (((int)(fl_handed - fl_through) > 0 || (bare && fl_open > 0)) && fl_clock() < until) fl_wait(fmax(0.0001, until - fl_clock()));
+    while (((int)(fl_handed - fl_through) > 0 || (bare && fl_open > 0)) && fl_clock() < until) fl_wait(fmax(0.0001, 0.6 * (until - fl_clock())));     // in parts: one long wait would end well behind `until` (fl_sleep)
     fl_through = fl_handed;                         // one that is late, or never comes back, holds up nobody twice
     const double left = fmin(fl_began + fmin(FL_SHARE * fl_pace, FL_HOLD), until) - fl_clock();
     pthread_mutex_unlock(&fl_lock);
+    gg_ends("waits until the GPU begins with the pair before", began * 1e-9);
     const double slept = fl_clock();
-    if (left > 0) al_sleep(fmin(left, FL_HOLD));
+    if (left > 0) { fl_sleep(fmin(left, FL_HOLD)); gg_woken(slept + fmin(left, FL_HOLD)); gg_ends("held on purpose", slept); }
     fl_share_held = fl_clock() - slept;
     fl_new = 1;
     return now_ns() - began;
@@ -360,7 +396,7 @@ static id<CAMetalDrawable> fl_next(int row, double until, int own)
     const double lost = fl_clock() + FL_LOST;
     int place = -1;
     pthread_mutex_lock(&fl_lock);
-    while (fl_taken >= usual && fl_clock() < until) fl_wait(fmax(0.0001, until - fl_clock()));
+    while (fl_taken >= usual && fl_clock() < until) fl_wait(fmax(0.0001, 0.6 * (until - fl_clock())));
     while (own && fl_taken >= FL_MOST && fl_clock() < lost) fl_wait(fmax(0.0001, lost - fl_clock()));
     if (fl_taken >= (own ? FL_MOST : usual)) { pthread_mutex_unlock(&fl_lock); return nil; }
     for (int pass = 0; pass < 2 && place < 0; pass++)                  // one that is there already, else any
