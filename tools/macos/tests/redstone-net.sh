@@ -478,6 +478,13 @@ int main(int argc, char **argv)
             make_below(three()); [c->sources removeAllObjects];
             is(rs_neural_open(net, folder, below(), fields, why, sizeof why) && rs_neural(net) && c->sources.count == 1, std::string("the acts are opened, and only their own text is compiled: ") + why);
             is(!rs_neural_open(net, folder, below(), fields, why, sizeof why), "not twice");
+            {   // M1 and M2 have acts of their own, and take no others.
+                RSNet *old = open(chip(7)); is(old && !strcmp(rs_way(old), "simd32"), std::string("the way for M1 and M2: ") + why);
+                why[0] = 0; is(!rs_neural_open(old, folder, below(), fields, why, sizeof why) && strstr(why, "its acts"), std::string("a plan without them: ") + why);
+                make_below([three() stringByReplacingOccurrencesOfString:@"\"acts\"" withString:@"\"acts32\""]);
+                why[0] = 0; is(rs_neural_open(old, folder, below(), fields, why, sizeof why) && rs_neural(old), std::string("their own acts: ") + why);
+                rs_close(old); make_below(three());
+            }
             {   // The weights as the file itself, for a net that only needs them now and then
                 id<MTLBuffer> copy = net->buffers[0];
                 NSString *const file = [folder stringByAppendingPathComponent:@"net.bin"];
@@ -688,17 +695,20 @@ int main(int argc, char **argv)
             answer(1);
             for (t = CFAbsoluteTimeGetCurrent(); closed() < 2 && since(t) < 10;) usleep(1000);
             is(closed() == 2, rsnet::text("both are closed in the end, the one that came too late as well: %d", closed()));
-            // The glue does not even open it where a switch keeps every picture off it (Apple family 10 alone). Its library lies beside this program, as beside the bridge.
+            // The glue does not even open it where a switch keeps every picture off it, and says whether two models share their memory as Setup's test found it. Its library lies beside this program, as beside the bridge.
             const auto opened = reinterpret_cast<int (*)()>(dlsym(engine, "opened")), shared = reinterpret_cast<int (*)()>(dlsym(engine, "shared"));
             for (const int family : { 9, 10, 11 }) for (const char *clean : { (const char *)nullptr, "0", "1" }) {
                 if (clean) setenv("WINMAC_REDSTONE_CLEAN", clean, 1); else unsetenv("WINMAC_REDSTONE_CLEAN");
                 gpu = (id<MTLDevice>)chip(family);
                 Pictures p; p.config = { MTLPixelFormatBGRA8Unorm, 1920, 1080, 1280, 720 };
+                [NSFileManager.defaultManager createDirectoryAtPath:[::folder stringByAppendingPathComponent:@"neural/1920x1080"] withIntermediateDirectories:YES attributes:nil error:nil];
+                [words(family == 9 ? @R"({"tested":{"ok":true,"paced":4.5,"share":false}})" : @R"({"tested":{"ok":true,"paced":4.5,"share":true}})") writeToFile:[::folder stringByAppendingPathComponent:@"neural/1920x1080/redstone.json"] atomically:NO];
+                folder_of_the_bridge = ::folder.UTF8String;
                 const int was = opened();
                 open_engine(p);
-                const bool never = family == 10 && clean && !strcmp(clean, "1");
+                const bool never = clean && !strcmp(clean, "1");
                 is(opened() - was == !never, rsnet::text("family %d, WINMAC_REDSTONE_CLEAN=%s: opened %d times", family, clean ? clean : "", opened() - was));
-                is(never || shared() == (family == 10), rsnet::text("family %d: two models in one memory %d", family, shared()));
+                is(never || shared() == (family != 9), rsnet::text("family %d: two models in one memory %d", family, shared()));
             }
             unsetenv("WINMAC_REDSTONE_CLEAN");
         }
@@ -711,7 +721,7 @@ MM
 /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O1 -dynamiclib "$work/engine.c" -o "$work/redstone-engine.dylib"
 mkdir "$work/folder"
 # Opening it is behind that switch. That file needs a graphics chip, so it is only read here.
-for line in 'static const bool asked = redstone_neural_asked();' 'if (good && neural_asked()) open_engine(*fresh);' 'if (!neural_asked()) return 0;' 'with.takes = tested_takes(files);' 'tested[@"paced"]'; do
+for line in 'static const bool asked = redstone_neural_asked();' 'if (good && neural_asked()) open_engine(*fresh);' 'if (!neural_asked()) return 0;' 'with.takes = said.takes;' 'said[@"paced"]' 'said[@"share"]'; do
     [ "$(grep -cF "$line" "$here/redstone-glue.h")" = 1 ] || { echo "not so: redstone-glue.h: $line"; exit 1; }
 done
 [ "$(grep -c 'open_engine(\|rsengine::opened(' "$here/redstone-glue.h")" = 3 ] || { echo "not so: redstone-glue.h opens the library in another place"; exit 1; }

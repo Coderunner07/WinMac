@@ -523,7 +523,7 @@ static void a_minute(void)
         if (!first) {
             first = i;
             const char *should = "AMD Redstone over the Neural Engine (10 s): 310 pictures, 308 shown, 2 late, 0 not begun because the one before was not over; done 11.21 ms after the chip began (95 of 100 within 13.20), "
-                                 "7.79 ms ahead of time, for which the plan adds 3.0; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture, the networks 3.21 + 5.00";
+                                 "7.79 ms ahead of time, for which the plan adds 3.0; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture, the networks 3.21 + 5.00; the second act waited 0.78 ms for the graphics chip";
             IS(!strcmp(is, should), "\n  %s\n  and not\n  %s", is, should);
         } else second = i;
     }
@@ -531,21 +531,6 @@ static void a_minute(void)
     // Going back to the chip it says at once how that went.
     for (int i = 0; i < 3; i++) { takes[3] = 0.040; picture(0.020); rt_told(&t, &j, 0, act, now_is, is, sizeof is); }
     IS(strstr(is, "3 pictures, 0 shown, 3 late"), "the last word: %s", is);
-}
-
-// On Apple family 10 the line says as well how long the second act waited for the chip: here it takes 1 ms from its order to its end, and is 0.22 of that at work.
-static void the_wait(void)
-{
-    char is[1000] = "", with[1000] = "";
-    const double act[3] = { 0.00023, 0.00022, 0.00043 };
-    for (int told_too = 0; told_too < 2; told_too++) {
-        anew();
-        t.waits_told = told_too;
-        char *to = told_too ? with : is;
-        for (int i = 1; i <= 4000 && !to[0]; i++) { picture(0.020); rt_told(&t, &j, j.given + 0.001, act, now_is, to, sizeof is); }
-    }
-    const size_t n = strlen(is);
-    IS(n && !strncmp(is, with, n) && !strcmp(with + n, "; the second act waited 0.78 ms for the graphics chip"), "\n  %s\n  and\n  %s", is, with);
 }
 
 // ---- All at once ---------------------------------------------------------------------------------------------------------------
@@ -659,7 +644,7 @@ static void many(int pictures, int hang_at)
 }
 int main(int argc, char **argv)
 {
-    if (argc < 2) { one_by_one(); the_pace(); its_own_pace(); a_minute(); the_wait(); }
+    if (argc < 2) { one_by_one(); the_pace(); its_own_pace(); a_minute(); }
     many(10000, -1);
     for (int i = 0; i < 24; i++) many(20, i % 12);
     IS(counts[0] > 5000 && counts[1] > 20 && counts[2] > 20, "all kinds came: %d %d %d", counts[0], counts[1], counts[2]);

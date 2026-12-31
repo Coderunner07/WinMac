@@ -82,6 +82,6 @@ def acts(display, way='simd'):
 
 def written(display, of):
     """neural/WIDTHxHEIGHT/plan.json: the three acts of one output. of: the checksum of the plan.json they belong to. Textures, buffers and numbers they name are
-    there; here only the four surfaces of the Neural Engine are added. The bridge reads this only if somebody wants this way (redstone-net.h, rs_neural_open)."""
+    there; acts32 is for M1 and M2, whose graphics chip moves motion and depth with other programs (the way simd32). Here only the four surfaces of the Neural Engine are added. The bridge reads this only if somebody wants this way (redstone-net.h, rs_neural_open)."""
     return {'v': 1, 'display': list(display), 'of': of, 'sources': {'neural': SOURCE},
-            'surfaces': {'neural_'+name: [w, c*h] for name, (c, w, h) in surfaces(display).items()}, 'acts': acts(display)}
+            'surfaces': {'neural_'+name: [w, c*h] for name, (c, w, h) in surfaces(display).items()}, 'acts': acts(display), 'acts32': acts(display, 'simd32')}

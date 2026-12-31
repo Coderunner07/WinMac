@@ -348,7 +348,7 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # AMD Redstone, a second maker of generated frames beside MetalFX (WINMAC_REDSTONE_FG=1; tools/macos/redstone/README.md).
   # MetalFX stays the default on every Apple family. The folder is named whenever it is there, so that F10 can choose it.
   # Its two networks may run on the Neural Engine on Apple family 9 and later if they were made for that (install.sh
-  # --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU. Only under native ARM64 Wine:
+  # --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU unless WINMAC_REDSTONE_NEURAL=1 asks for it. Only under native ARM64 Wine:
   # macOS gives the Neural Engine to no program under Rosetta. This only allows it: the networks are opened when Redstone is
   # chosen, here or in F10. WINMAC_REDSTONE_NEURAL=0 keeps them on the GPU.
   redstone_dir="${WINMAC_REDSTONE_ROOT:-${HOME:-}/Library/Application Support/WinMac/redstone}"
