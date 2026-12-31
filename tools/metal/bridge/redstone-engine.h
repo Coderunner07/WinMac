@@ -25,7 +25,7 @@ public:
     Engine &operator=(const Engine &) = delete;
     // After the graphics chip has let go of the surfaces. The library itself stays: macOS does not unload Objective-C.
     ~Engine() { if (it) close(it); }
-    bool share = false;             // to be said before open: two models use the same memory, one after the other. For Apple family 10 (M5) alone. The pictures are the same
+    bool share = false;             // to be said before open: two models use the same memory, one after the other. For a Mac where Setup's test found the same numbers with it
 
     // library: the whole path. folder: neural/WIDTHxHEIGHT in Redstone's folder. Takes seconds the first time, so never where somebody waits. untested: for the tests alone, a
     // title only takes models that passed Setup's test on this chip and this macOS.

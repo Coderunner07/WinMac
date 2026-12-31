@@ -555,7 +555,7 @@ def neural(folder, size):
         good = not r.returncode and d.get('ok') is True
         reason = '' if good else str(d.get('why') or last_line(r))[:300]
         if (place/MARK).is_file():
-            write_tested(place, dict({n: d[n] for n in ('ms', 'paced', 'worst', 'processor_ms', 'open_s', 'mb', 'off') if n in d}, ok=good, **this_mac(), **({} if good else {'why': reason})))
+            write_tested(place, dict({n: d[n] for n in ('ms', 'paced', 'worst', 'processor_ms', 'open_s', 'mb', 'off', 'share') if n in d}, ok=good, **this_mac(), **({} if good else {'why': reason})))
     if not good:
         say('both networks do not run on the Neural Engine of this Mac: %s. The graphics chip calculates them.' % reason)
         return 2

@@ -964,7 +964,7 @@ inline bool read_acts(NSData *data, const Plan &plan, const std::string &of, con
     }
     const size_t known = way.programs.size();
     const std::vector<std::string> buffers = buffer_names(plan);
-    NSArray *three = r.list(d[@"acts"], "its acts", ACTS, ACTS);
+    NSArray *three = r.list(d[way.name == "simd32" ? @"acts32" : @"acts"], "its acts", ACTS, ACTS);       // M1 and M2 move motion and depth with other programs
     for (NSUInteger i = 0; i < three.count && i < ACTS; i++) {
         const size_t first = way.steps.size();
         for (id s in r.list(three[i], "an act", 1, STEPS)) {

@@ -6,7 +6,7 @@
 # made-up numbers as they would for a picture: first as fast as they go, then at the pace given, with the processor as busy as with a title: a chip that rests between two pictures gets slower. What the
 # Neural Engine makes is held against what the processor makes of the same numbers. And it says up to how many frames a second a made picture is in time (tools/metal/bridge/redstone-spare.h).
 # --again: macOS compiles the models anew, as it has to after an update of itself. --processor: everything on the processor, to compare. The graphics chip gets no work; Core ML
-# only looks up its name, and it is asked for its family: on Apple family 10 the third and the fourth model share their memory, as they do for a title. 0: it works here. 1: it does not, and the line says
+# only looks up its name. The third and the fourth model share their memory if the numbers are the same to the bit as with a memory for each; the title does as this test did (share in redstone.json). 0: it works here. 1: it does not, and the line says
 # why: the numbers are too far off, macOS gives the models to the processor instead, or it all takes too long.
 set -e
 folder="$1"
@@ -24,7 +24,6 @@ elif [ -n "$again" ]; then
     for part in "$folder/neural/$size/"*.mlmodelc; do [ ! -d "$part" ] || rm -r "$part"; done
 fi
 cat > "$work/neural.mm" <<'MM'
-#import <Metal/Metal.h>
 #include "redstone-neural.h"
 #include <algorithm>
 #include <atomic>
@@ -54,9 +53,8 @@ template <typename F> static void each(Field &f, bool write, F what)
     CVPixelBufferUnlockBaseAddress(f.pixels, write ? 0 : kCVPixelBufferLock_ReadOnly);
 }
 // Soft hills between 0 and 1 with a little noise, others in every channel, the same on every Mac
-static void fill(Field &f)
+static void fill(Field &f, uint32_t r = 1)
 {
-    uint32_t r = 1;
     each(f, true, [&](__fp16 *row, size_t y) {
         const unsigned c = unsigned(y / f.shape.height), at = unsigned(y % f.shape.height);
         for (unsigned x = 0; x < f.shape.width; x++) {
@@ -87,6 +85,24 @@ static Off off(Field &a, Field &b)
         worst = std::max(worst, squares[i] / (double(a.shape.channels) * w * h));
     }
     return { 100 * sum / (double(a.shape.channels) * a.shape.width * a.shape.height) / size, 100 * worst / size };
+}
+static std::vector<__fp16> numbers(Field &f) { std::vector<__fp16> v; each(f, false, [&](__fp16 *row, size_t) { v.insert(v.end(), row, row + f.shape.width); }); return v; }
+// Two models in one memory: is everything that comes out the same, to the bit, as with a memory for each?
+static bool same_shared(Networks &one, NSString *folder, unsigned w, unsigned h, bool on_processor)
+{
+    std::string why;
+    auto two = std::make_unique<Networks>();
+    if (!two->open(folder, w, h, why, on_processor, false)) no(why);
+    for (int i = 0; i < 3; i++) {
+        for (Networks *n : { &one, two.get() }) {
+            fill(n->in(Look), uint32_t(i + 1));
+            fill(n->in(Blend), uint32_t(i + 1));
+            if (!n->first(why) || !n->second(why)) no(why);
+        }
+        for (const auto &[a, b] : { std::pair{ numbers(one.way()), numbers(two->way()) }, std::pair{ numbers(one.out(Blend)), numbers(two->out(Blend)) } })
+            if (a.size() != b.size() || memcmp(a.data(), b.data(), a.size() * sizeof a[0])) return false;
+    }
+    return true;
 }
 struct Times {
     std::vector<double> all, part[2];
@@ -123,11 +139,17 @@ int main(int argc, char **argv)
         NSString *folder = [NSString stringWithFormat:@"%s/neural/%ux%u", argv[1], w, h];
         std::string why;
         const double empty = held(), t0 = now();
-        // As the title's bridge does it: Flow3 and Flow4 use the same memory on Apple family 10 (M5).
-        const bool share = [MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamily(1010)];
         auto n = std::make_unique<Networks>();
-        if (!n->open(folder, w, h, why, on_processor, share)) no(why);
-        const double opened = now() - t0, memory = held() - empty;
+        if (!n->open(folder, w, h, why, on_processor, true)) no(why);
+        const double opened = now() - t0;
+        double memory = held() - empty;
+        const bool share = same_shared(*n, folder, w, h, on_processor);
+        if (!share) {
+            n = std::make_unique<Networks>();
+            const double before = held();
+            if (!n->open(folder, w, h, why, on_processor, false)) no(why);
+            memory = held() - before;
+        }
         fill(n->in(Look));
         fill(n->in(Blend));
         Times fast, paced;
@@ -176,8 +198,8 @@ int main(int argc, char **argv)
         for (size_t i = 0, n = paced.all.size(); i < 3; i++) if (n >= 3) half = std::min(half, Times::at({ paced.all.begin() + long(i * n / 3), paced.all.begin() + long((i + 1) * n / 3) }, .5));
         const std::string no_good = on_processor ? "" : refused(square, Times::at(fast.all, .5), cost, half);
         const bool good = no_good.empty();
-        if (as_json) printf("{\"ok\":%s,\"ms\":%.2f,\"paced\":%.2f,\"worst\":%.2f,\"processor_ms\":%.2f,\"open_s\":%.2f,\"mb\":%.0f,\"off\":%.2f,\"why\":\"%s\"}\n", good ? "true" : "false", Times::at(fast.all, .5),
-                            half, Times::at(paced.all, 1), cost, opened / 1e3, memory, square, no_good.c_str());
+        if (as_json) printf("{\"ok\":%s,\"ms\":%.2f,\"paced\":%.2f,\"worst\":%.2f,\"processor_ms\":%.2f,\"open_s\":%.2f,\"mb\":%.0f,\"off\":%.2f,\"share\":%s,\"why\":\"%s\"}\n", good ? "true" : "false", Times::at(fast.all, .5),
+                            half, Times::at(paced.all, 1), cost, opened / 1e3, memory, square, share ? "true" : "false", no_good.c_str());
         else {
             printf("%ux%u, %s: opened in %.1f s, %.0f MB\n  one after the other: %.2f ms for a picture", w, h, on_processor ? "on the processor" : "on the Neural Engine", opened / 1e3, memory, Times::at(fast.all, .5));
             printf(", %.2f to find the way and %.2f to blend, %.2f ms of the processor for each", Times::at(fast.part[0], .5), Times::at(fast.part[1], .5), cost);
@@ -188,5 +210,5 @@ int main(int argc, char **argv)
     }
 }
 MM
-/usr/bin/clang++ -arch arm64 -std=c++20 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wextra -I"$here/../../metal/bridge" "$work/neural.mm" -framework CoreML -framework CoreVideo -framework IOSurface -framework Metal -framework Foundation -o "$work/neural"
+/usr/bin/clang++ -arch arm64 -std=c++20 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wextra -I"$here/../../metal/bridge" "$work/neural.mm" -framework CoreML -framework CoreVideo -framework IOSurface -framework Foundation -o "$work/neural"
 "$work/neural" "$folder" "$@"

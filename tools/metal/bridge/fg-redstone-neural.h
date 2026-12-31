@@ -184,9 +184,6 @@ static int rn_takes(void)
     char line[400];
     line[0] = 0;
     rn_turn.late = rs_late;
-    // Apple family 10 only: the log line says how long the second act lay there before the chip had time for it.
-    static dispatch_once_t family;
-    dispatch_once(&family, ^{ rn_turn.waits_told = [device supportsFamily:(MTLGPUFamily)1010]; });
     const int takes = redstone_neural() && rt_takes(&rn_turn, rl_now(), rn_on() == 2 ? 0 : redstone_neural_takes(), rn_pace, line, sizeof line);
     rs_say(line);
     if (!takes) return 0;

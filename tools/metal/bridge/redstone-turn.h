@@ -80,7 +80,6 @@ struct rt {
     int never, lines;
     int tight, paces;                               // the title is too fast for it now; and how often the log heard of that
     double needs, nets, keeps;                      // what both networks took in Setup's test and take in this title lately (0: nobody asked), and until when that counts while the chip has it
-    int waits_told;                                 // the line says too how long the second act lay there before the chip had time for it. The bridge sets it on Apple family 10 (M5) alone
     int late;                                       // the window is asked for its pictures only when they are drawn (fg-late.h), so both networks may take longer
     double stays, stay, back;                       // until when the chip has it at the least once the title is too fast, how long that was the last time, and when the Neural Engine had it again
     float wants[RT_WANTS]; unsigned wanted; double adds;    // what each of the last pictures would have needed of that to be just in time, and what the next one gets
@@ -232,13 +231,12 @@ static void rt_line(struct rt *t, double now, char *to, size_t room)
         const int k = s->told < RT_MINUTE ? s->told : RT_MINUTE;
         qsort(s->each, (size_t)k, sizeof *s->each, rt_less);
         const double c = s->told ? 1e3 / s->told : 0, d = s->ready ? 1e3 / s->ready : 0;
-        char hurried[40] = "", held[60] = "";
-        if (t->waits_told) snprintf(held, sizeof held, "; the second act waited %.2f ms for the graphics chip", s->held * c);
+        char hurried[40] = "";
         if (s->hurried) snprintf(hurried, sizeof hurried, " (%d of them with too little time)", s->hurried);
         snprintf(to, room, "AMD Redstone over the Neural Engine (%.0f s): %d pictures, %d shown, %d late%s, %d not begun because the one before was not over; done %.2f ms after the chip began (95 of 100 within %.2f), "
-                 "%.2f ms ahead of time, for which the plan adds %.1f; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f%s",
+                 "%.2f ms ahead of time, for which the plan adds %.1f; the graphics chip %.2f + %.2f + %.2f = %.2f ms a picture, the networks %.2f + %.2f; the second act waited %.2f ms for the graphics chip",
                  now - s->since, s->n, s->shown, s->late, hurried, s->none, s->done * c, k ? (double)s->each[(k * 95 + 99) / 100 - 1] * 1e3 : 0.0, s->left * d, fmax(t->adds, RT_ADDS) * 1e3,
-                 s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->net[0] * d, s->net[1] * d, held);
+                 s->act[0] * c, s->act[1] * c, s->act[2] * c, (s->act[0] + s->act[1] + s->act[2]) * c, s->net[0] * d, s->net[1] * d, s->held * c);
         t->lines++;
     }
     memset(s, 0, sizeof *s);

@@ -327,8 +327,6 @@ bool neural_asked()
     static const bool asked = redstone_neural_asked();
     return asked;
 }
-// Apple family 10 (M5) alone. What stands behind this is for that chip only.
-bool on_m5() { return [gpu supportsFamily:MTLGPUFamily(1010)] && ![gpu supportsFamily:MTLGPUFamily(1011)]; }
 // WINMAC_REDSTONE_CLEAN=1 keeps every picture off the Neural Engine, whatever its size: that last step looks at the title's depth and motion, which are the next picture's by then.
 bool clean_asked() { const char *e = getenv("WINMAC_REDSTONE_CLEAN"); return e && !strcmp(e, "1"); }
 // Its library lies beside the bridge.
@@ -340,32 +338,37 @@ std::string engine_library()
     const size_t end = path.rfind('/');
     return end == std::string::npos ? "" : path.substr(0, end + 1) + "redstone-engine.dylib";
 }
-// What Setup's test wrote down beside the models: the time for both networks at the pace of a title, in seconds. 0: nothing of that kind
-double tested_takes(const std::string &files)
+// What Setup's test wrote down beside the models. takes: the time for both networks at the pace of a title, in seconds, 0: nothing of that kind. share: with two of the models in one memory they
+// gave the same numbers on this Mac.
+struct Tested { double takes; bool share; };
+Tested tested(const std::string &files)
 {
     @autoreleasepool {
         NSData *data = [NSData dataWithContentsOfFile:@((files + "/redstone.json").c_str())];
         id all = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        id tested = [all isKindOfClass:NSDictionary.class] ? all[@"tested"] : nil, ms = [tested isKindOfClass:NSDictionary.class] ? tested[@"paced"] : nil;
-        return [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 ? [ms doubleValue] * 1e-3 : 0;
+        id said = [all isKindOfClass:NSDictionary.class] ? all[@"tested"] : nil;
+        if (![said isKindOfClass:NSDictionary.class]) return { 0, false };
+        id ms = said[@"paced"];
+        return { [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 ? [ms doubleValue] * 1e-3 : 0, [said[@"share"] isEqual:@YES] };
     }
 }
 void open_engine(Pictures &with)
 {
     // Its models would take their memory and their time to open, and no picture would go there.
-    if (on_m5() && clean_asked()) { fprintf(stderr, "winmac_metal: AMD Redstone's networks are not opened on the Neural Engine: WINMAC_REDSTONE_CLEAN=1 is not for it\n"); return; }
+    if (clean_asked()) { fprintf(stderr, "winmac_metal: AMD Redstone's networks are not opened on the Neural Engine: WINMAC_REDSTONE_CLEAN=1 is not for it\n"); return; }
     const auto began = std::chrono::steady_clock::now();
     const std::string size = std::to_string(with.config.width) + "x" + std::to_string(with.config.height), files = folder + "/neural/" + size;
     std::string why;
+    const Tested said = tested(files);
     // Until this is back there are no made pictures at all, so it has an end. Setup's test opened the same files on this Mac before.
-    with.engine = rsengine::opened(engine_library().c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why, on_m5());
+    with.engine = rsengine::opened(engine_library().c_str(), files.c_str(), with.config.width, with.config.height, false, 30, why, said.share);
     if (with.engine) {
         RSSurface surfaces[rsnet::SURFACES];
         for (int i = 0; i < rsnet::SURFACES; i++) surfaces[i].surface = with.engine->surface(i, surfaces[i].w, surfaces[i].h);
         char wrong[400] = "";
         if (!rs_neural_open(with.net, @(folder.c_str()), @(files.c_str()), surfaces, wrong, sizeof wrong)) { why = wrong[0] ? wrong : "no reason given"; with.engine = nullptr; }
-        with.takes = tested_takes(files);
-        if (rs_neural(with.net) && on_m5() && !rs_weights_later(with.net, @(folder.c_str()), wrong, sizeof wrong))
+        with.takes = said.takes;
+        if (rs_neural(with.net) && !rs_weights_later(with.net, @(folder.c_str()), wrong, sizeof wrong))
             fprintf(stderr, "winmac_metal: AMD Redstone keeps the weights of the graphics chip in memory: %s\n", wrong);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();

@@ -324,9 +324,13 @@ class Moves(unittest.TestCase):
 class Acts(unittest.TestCase):
     def test_acts(self):
         """The three acts are the plan of the graphics chip without the steps that the Neural Engine and the processor do now. Order, textures and buffers stay."""
-        for display in layout.DISPLAYS:
-            acts = neural_text.acts(display)
-            whole = [dict({'when': 'always'}, **s) for s in plan.before('simd', display)+plan.network('simd', {'model': 0, 'decoder': 0, 'edge': 0}, display)+plan.last(display)]
+        for display, way in [(d, w) for d in layout.DISPLAYS for w in ('simd', 'simd32')]:
+            acts = neural_text.acts(display, way)
+            self.assertEqual(neural_text.written(display, '')['acts32' if way == 'simd32' else 'acts'], acts)
+            # no program that the way does not have itself: the bridge refuses it (redstone-net.h, read_acts)
+            known = {(s['source'], s['kernel']) for s in plan.before(way, display)+plan.network(way, {'model': 0, 'decoder': 0, 'edge': 0}, display)+plan.last(display)}
+            self.assertLessEqual({(s['source'], s['kernel']) for act in acts for s in act if s['at'] != 'neural'}, known)
+            whole = [dict({'when': 'always'}, **s) for s in plan.before(way, display)+plan.network(way, {'model': 0, 'decoder': 0, 'edge': 0}, display)+plan.last(display)]
             kept = [s for act in acts for s in act if s['at'] != 'neural']
             self.assertEqual(kept, [s for s in whole if not s['at'].isdigit() or int(s['at']) not in range(1, 190) or s['at'] == '152'])
             own = [s for act in acts for s in act if s['at'] == 'neural']
