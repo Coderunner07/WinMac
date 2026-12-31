@@ -9,7 +9,7 @@
 #include "dualsense-usb-mode.h"
 
 enum {
-    BT_FRAMES = 1024, BT_GRIP = 64, BT_VOICE = 960, BT_OPUS = 200,
+    BT_FRAMES = 1024, BT_GRIP = 64, BT_VOICE = 960, BT_OPUS = 200, BT_NARROW = 60,
     BT_FIR = 128, BT_PHASES = 15, BT_TAPS = 32,
     // Two spare mixer blocks absorb jitter. The oldest sample stays well
     // inside the 45 ms age limit that audio_pull and speaker_mix enforce.
@@ -24,13 +24,15 @@ typedef struct {
     AudioConverterRef opus;
     uint8_t counter;
     bool grips_primed, voice_primed[2];
-    unsigned errors;
+    unsigned errors, late;
     double next, active_until, voice_until;
 } BtOutput;
 static BtOutput bt; // bt_queue while the timer runs, usb_queue otherwise
 static IOHIDDeviceRef bt_pad;
 static dispatch_queue_t bt_queue;
 static dispatch_source_t bt_timer;
+// Bytes per speaker frame. Kept across reconnects: the Mac decides it, not the pad.
+static unsigned bt_frame = BT_OPUS;
 
 static float bt_sinc(double x, double cutoff)
 {
@@ -104,40 +106,66 @@ static OSStatus bt_feed(AudioConverterRef converter, UInt32 *frames, AudioBuffer
     return *frames ? noErr : 'more';
 }
 
-// The system's own encoder. The pad expects exactly 200 bytes per frame.
-static AudioConverterRef bt_encoder(void)
+// The system's own encoder at a constant size per 10 ms frame.
+static AudioConverterRef bt_encoder(unsigned frame)
 {
     AudioStreamBasicDescription in = {48000, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, 8, 1, 8, 2, 32, 0};
     AudioStreamBasicDescription out = {48000, kAudioFormatOpus, 0, 0, 480, 0, 2, 0, 0};
     AudioConverterRef opus = NULL;
     if (AudioConverterNew(&in, &out, &opus)) return NULL;
-    UInt32 mode = kAudioCodecBitRateControlMode_Constant, rate = 160000;
+    UInt32 mode = kAudioCodecBitRateControlMode_Constant, rate = frame * 800;
+    // At the default effort of 10 the encoder guesses whether it hears speech,
+    // and at the narrow rate it changes the Opus mode with every new guess.
+    // The pad plays that as a deep, broken voice. At 6 it keeps one mode.
+    UInt32 effort = 6;
     if (AudioConverterSetProperty(opus, kAudioCodecPropertyBitRateControlMode, sizeof(mode), &mode) ||
-        AudioConverterSetProperty(opus, kAudioConverterEncodeBitRate, sizeof(rate), &rate)) {
+        AudioConverterSetProperty(opus, kAudioConverterEncodeBitRate, sizeof(rate), &rate) ||
+        (frame == BT_NARROW && AudioConverterSetProperty(opus, kAudioConverterCodecQuality, sizeof(effort), &effort))) {
         AudioConverterDispose(opus);
         return NULL;
     }
     return opus;
 }
 
-static bool bt_encode(BtOutput *b, uint8_t out[2 * BT_OPUS])
+static bool bt_encode(BtOutput *b, uint8_t out[2 * BT_OPUS], unsigned frame)
 {
     for (unsigned i = 0; i < 2; i++) {
-        AudioBufferList list = {1, {{2, BT_OPUS, out + i * BT_OPUS}}};
+        AudioBufferList list = {1, {{2, frame, out + i * frame}}};
         AudioStreamPacketDescription packet;
         UInt32 count = 1;
         if (AudioConverterFillComplexBuffer(b->opus, bt_feed, b, &count, &list, &packet) ||
-            count != 1 || list.mBuffers[0].mDataByteSize != BT_OPUS) return false;
+            count != 1 || list.mBuffers[0].mDataByteSize != frame) return false;
     }
     return true;
 }
 
-// Audio control, two grip blocks and optionally two speaker frames.
-static unsigned bt_audio_report(uint8_t out[BT_REPORT], uint8_t *counter, const int8_t *grips, const uint8_t *opus)
+// macOS can keep the pad in Bluetooth sniff mode, with room for one packet of
+// about 80 bytes every 7.5 ms (15 ms outside Game Mode). A full speaker report
+// then takes 50 ms or more, and most of the sound is lost while it waits.
+// Two late reports in a row switch the speaker to short frames for good.
+// WINMAC_DUALSENSE_BT_SHORT=0 keeps the full frames, 1 starts with short ones.
+static int bt_short(const char *value)
+{
+    return !value ? -1 : !strcmp(value, "0") ? 0 : !strcmp(value, "1") ? 1 : -1;
+}
+
+static bool bt_narrow(unsigned *frame, unsigned *late, double took)
+{
+    *late = took > BT_FRAMES / 48000. ? *late + 1 : 0;
+    if (*frame == BT_NARROW || *late < 2) return false;
+    *frame = BT_NARROW;
+    return true;
+}
+
+// Audio control, two grip blocks and optionally two speaker frames. Short
+// frames go alone, in a report no larger than one for the grips.
+static unsigned bt_audio_report(uint8_t out[BT_REPORT], uint8_t *counter, const int8_t *grips, const uint8_t *opus,
+                                unsigned frame)
 {
     memset(out, 0, BT_REPORT);
+    bool narrow = opus && frame == BT_NARROW;
     unsigned buffers = opus ? 4 : 2, at = 0;
-    out[at++] = opus ? 0x39 : 0x32;
+    out[at++] = opus && !narrow ? 0x39 : 0x32;
     at++; // sequence, set by bt_send
     out[at++] = 0x91;
     out[at++] = buffers + 2;
@@ -145,15 +173,17 @@ static unsigned bt_audio_report(uint8_t out[BT_REPORT], uint8_t *counter, const 
     for (unsigned i = 0; i < buffers; i++) out[at++] = 48;
     out[at++] = *counter;
     *counter += 2;
-    out[at++] = 0xd2;
-    out[at++] = BT_GRIP;
-    memcpy(out + at, grips, 2 * BT_GRIP);
-    at += 2 * BT_GRIP;
+    if (!narrow) {
+        out[at++] = 0xd2;
+        out[at++] = BT_GRIP;
+        memcpy(out + at, grips, 2 * BT_GRIP);
+        at += 2 * BT_GRIP;
+    }
     if (!opus) return 142;
     out[at++] = 0xd3;
-    out[at++] = BT_OPUS;
-    memcpy(out + at, opus, 2 * BT_OPUS);
-    return BT_REPORT;
+    out[at++] = frame;
+    memcpy(out + at, opus, 2 * frame);
+    return narrow ? 142 : BT_REPORT;
 }
 
 // Reports take 1024 frames at once. Start with some in hand and pause a
@@ -215,10 +245,17 @@ static void bt_tick(void)
     bool speaking = now < bt.voice_until;
     if (speaking) {
         bt_voice(&bt, mix);
-        speaking = bt_encode(&bt, opus);
+        speaking = bt_encode(&bt, opus, bt_frame);
     }
-    unsigned size = bt_audio_report(report, &bt.counter, grips, speaking ? opus : NULL);
+    unsigned size = bt_audio_report(report, &bt.counter, grips, speaking ? opus : NULL, bt_frame);
+    double sent = CACurrentMediaTime();
     bt.errors = bt_send(bt_pad, report, size) == kIOReturnSuccess ? 0 : bt.errors + 1;
+    if (speaking && bt_short(getenv("WINMAC_DUALSENSE_BT_SHORT")) < 0 &&
+        bt_narrow(&bt_frame, &bt.late, CACurrentMediaTime() - sent)) {
+        AudioConverterDispose(bt.opus);
+        bt.opus = bt_encoder(bt_frame);
+        fprintf(stderr, "winmac_metal: slow Bluetooth link, DualSense speaker uses short frames\n");
+    }
     if (bt.errors == 3) atomic_store(&usb_failed, true);
 }
 
@@ -251,7 +288,8 @@ static bool bt_open(void)
     bt = (BtOutput){.next = CACurrentMediaTime()};
     bt_filters(&bt);
 #ifdef WM_USB_SPEAKER
-    bt.opus = bt_encoder();
+    if (bt_short(getenv("WINMAC_DUALSENSE_BT_SHORT")) == 1) bt_frame = BT_NARROW;
+    bt.opus = bt_encoder(bt_frame);
     if (!bt.opus) fprintf(stderr, "winmac_metal: no Opus encoder, DualSense speaker stays silent on Bluetooth\n");
 #endif
     bt_pad = pad;

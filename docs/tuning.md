@@ -386,6 +386,7 @@ When `WINMAC_UPSCALER` or a custom render scale is applied without `WINMAC_OUTPU
 | `WINMAC_DUALSENSE_CONTROLLER_SPEAKER` | `1` in the trial | Master switch for the wired speaker copy and test notes. |
 | `WINMAC_DUALSENSE_SCANNER` | `1` in the trial | 0 disables only the scanner, 1 selects dispatch, 2 selects environmental radio and 3 selects automatic switching. |
 | `WINMAC_DUALSENSE_SPEAKER_LEVEL` | `3` | Speaker copy gain from 0 to 10. Independent of haptic enhancement. |
+| `WINMAC_DUALSENSE_BT_SHORT` | automatic | Speaker over Bluetooth: `1` always sends short sound frames, `0` never does. Automatic changes to them when the link is too slow for full ones ([why](dualsense.md#bluetooth-audio)). |
 
 Left click is the right trigger and right click the left trigger, each a full press.
 

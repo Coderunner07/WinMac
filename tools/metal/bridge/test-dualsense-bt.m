@@ -14,13 +14,18 @@ static void reports(void)
     uint8_t opus[2 * BT_OPUS], out[BT_REPORT], counter = 254;
     for (unsigned i = 0; i < sizeof(grips); i++) grips[i] = i - 64;
     for (unsigned i = 0; i < sizeof(opus); i++) opus[i] = i * 7;
-    assert(bt_audio_report(out, &counter, grips, NULL) == 142 && counter == 0);
+    assert(bt_audio_report(out, &counter, grips, NULL, 0) == 142 && counter == 0);
     const uint8_t small[] = {0x32, 0, 0x91, 4, 0x66, 48, 48, 254, 0xd2, 64};
     assert(!memcmp(out, small, sizeof(small)) && !memcmp(out + 10, grips, sizeof(grips)));
-    assert(bt_audio_report(out, &counter, grips, opus) == 547 && counter == 2);
+    assert(bt_audio_report(out, &counter, grips, opus, BT_OPUS) == 547 && counter == 2);
     const uint8_t large[] = {0x39, 0, 0x91, 6, 0x7e, 48, 48, 48, 48, 0, 0xd2, 64};
     assert(!memcmp(out, large, sizeof(large)) && !memcmp(out + 12, grips, sizeof(grips)));
     assert(out[140] == 0xd3 && out[141] == 200 && !memcmp(out + 142, opus, sizeof(opus)));
+    // The narrow form carries the speaker alone, in the size of a grip report.
+    assert(bt_audio_report(out, &counter, grips, opus, BT_NARROW) == 142 && counter == 4);
+    const uint8_t narrow[] = {0x32, 0, 0x91, 6, 0x7e, 48, 48, 48, 48, 2, 0xd3, 60};
+    assert(!memcmp(out, narrow, sizeof(narrow)) && !memcmp(out + 12, opus, 2 * BT_NARROW));
+    for (unsigned i = 12 + 2 * BT_NARROW; i < 142; i++) assert(!out[i]);
     uint8_t state[48];
     speaker_report(state, true);
     wireless_level(state, true);
@@ -63,7 +68,7 @@ static void signals(void)
     }
     static BtOutput b;
     bt_filters(&b);
-    assert((b.opus = bt_encoder()));
+    assert((b.opus = bt_encoder(BT_OPUS)));
     static float mix[BT_FRAMES * 4];
     float worst = 0;
     for (unsigned block = 0; block < 20; block++) {
@@ -75,11 +80,42 @@ static void signals(void)
             worst = fmaxf(worst, fabs(b.pcm[2*n] - .5 * sin(2 * M_PI * 1000 * at / 48000.)));
         }
         uint8_t opus[2 * BT_OPUS];
-        assert(bt_encode(&b, opus) && opus[0] == 0xf4 && opus[BT_OPUS] == 0xf4);
+        assert(bt_encode(&b, opus, BT_OPUS) && opus[0] == 0xf4 && opus[BT_OPUS] == 0xf4);
         assert(b.pcm_at == BT_VOICE); // nothing carried over, so no drift
     }
     printf("Resampler error %.5f\n", worst);
     assert(worst < .005f);
+    AudioConverterDispose(b.opus);
+}
+
+// One slow write is a radio hiccup. Two in a row are a link that cannot
+// carry full speaker reports, and it stays narrow from then on.
+static void narrow_link(void)
+{
+    assert(bt_short(NULL) < 0 && bt_short("") < 0 && bt_short("2") < 0 && !bt_short("0") && bt_short("1") == 1);
+    unsigned frame = BT_OPUS, late = 0;
+    assert(!bt_narrow(&frame, &late, .050) && frame == BT_OPUS);
+    assert(!bt_narrow(&frame, &late, .001) && frame == BT_OPUS);
+    assert(!bt_narrow(&frame, &late, .050));
+    assert(bt_narrow(&frame, &late, .050) && frame == BT_NARROW);
+    assert(!bt_narrow(&frame, &late, .050) && !bt_narrow(&frame, &late, .001) && frame == BT_NARROW);
+    // Every narrow frame has the same size and Opus mode, for silence, beeps
+    // and noise. The pad distorts the sound where the mode changes.
+    static BtOutput b;
+    bt_filters(&b);
+    assert((b.opus = bt_encoder(BT_NARROW)));
+    static float mix[BT_FRAMES * 4];
+    uint32_t noise = 1;
+    for (unsigned block = 0; block < 90; block++) {
+        for (unsigned i = 0; i < BT_FRAMES; i++) {
+            noise = noise * 1664525 + 1013904223;
+            mix[4*i] = block < 30 ? 0 : block < 60 ? (block % 12 < 6) * tone(440, block * BT_FRAMES + i) : (int32_t)noise / 4294967296.f;
+        }
+        bt_voice(&b, mix);
+        uint8_t opus[2 * BT_OPUS];
+        assert(bt_encode(&b, opus, BT_NARROW) && b.pcm_at == BT_VOICE);
+        assert(opus[0] == 0x74 && opus[BT_NARROW] == 0x74);
+    }
     AudioConverterDispose(b.opus);
 }
 
@@ -176,6 +212,7 @@ int main(int argc, char **argv)
         if (argc == 2 && !strcmp(argv[1], "--play")) return play();
         reports();
         signals();
+        narrow_link();
         queueing();
         puts("Bluetooth reports, resampling and queueing passed.");
         return 0;
