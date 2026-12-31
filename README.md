@@ -260,6 +260,12 @@ Two different things look alike here:
 - **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
 - **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
 
+### Dots in trees and other things that fade in and out
+
+**Applies to:** every Apple family with MetalFX temporal on the Metal 4 path. Measured on an M5 Pro (family 10) only.
+
+The title fades trees and other things in and out as a pattern of dots and counts on its own temporal filter to blend them. MetalFX leaves the dots visible, most of all while driving or in fast turns. Set `WINMAC_METALFX_UNDITHER=1` (**WinMac.app:** **All switches**, *Blend fading dots*; **command line:** in front of the launcher). It costs under 0.2 ms a frame at 1728x972. Off by default.
+
 ### White haze from the top of the picture in indoor cutscenes (v0.1.15 and older)
 
 **Applies to:** every Apple family, wherever the game puts black bars above and below the picture: in cutscenes, and when its own camera takes over after you stand still for a minute. The fix was checked on Apple families 9 (M4 Pro) and 10 (M5 Pro) only.

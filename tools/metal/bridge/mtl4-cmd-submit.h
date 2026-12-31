@@ -3095,6 +3095,39 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         }
                                     }
                                 }
+                                // `WINMAC_METALFX_UNDITHER` (mfx-undither.h): what fades in dots is blended before the scaler sees it.
+                                if (mfx_undither_amount() > 0.0f && mfx_undither_pipeline(0) && temporal_color.pixelFormat == MTLPixelFormatRGBA16Float
+                                    && (temporal_color.usage & MTLTextureUsageShaderRead) != 0 && (depth_tex.usage & MTLTextureUsageShaderRead) != 0) {
+                                    static __strong id<MTLTexture> ud_tex[2];
+                                    static u64 ud_w[2], ud_h[2], ud_f[2], ud_u[2];
+                                    id<MTLTexture> dots = mfx_ensure_private_tex(&ud_tex[0], &ud_w[0], &ud_h[0], &ud_f[0], &ud_u[0], (in_w + 3) / 4, (in_h + 3) / 4,
+                                        MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                    id<MTLTexture> whole = dots ? mfx_ensure_private_tex(&ud_tex[1], &ud_w[1], &ud_h[1], &ud_f[1], &ud_u[1], temporal_color.width, temporal_color.height,
+                                        MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | ts4.colorTextureUsage, cb_retain) : nil;
+                                    if (whole) {
+                                        M4_PREP_DISPATCH();
+                                        if (ok) {
+                                            float ua[4] = { (float)in_w, (float)in_h, mfx_undither_amount(), 0.0f };
+                                            for (int k = 0; k < 2; k++) {
+                                                if (k || compute_dirty) [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                                [ce4 setComputePipelineState:mfx_undither_pipeline(k)];
+                                                M4_RESET_C();
+                                                [at_c setTexture:temporal_color.gpuResourceID atIndex:0];
+                                                [at_c setTexture:(k ? whole : dots).gpuResourceID atIndex:1];
+                                                if (k) { [at_c setTexture:dots.gpuResourceID atIndex:2]; [at_c setTexture:depth_tex.gpuResourceID atIndex:3]; }
+                                                [at_c setAddress:M4_TLAB(ua, sizeof(ua)) atIndex:0];
+                                                NSUInteger w = k ? in_w : dots.width, h = k ? in_h : dots.height;
+                                                [ce4 dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                            }
+                                            ce4_stages_dirty |= MTLStageDispatch;
+                                            compute_dirty = 1;
+                                            [cb_retain addObject:dots];
+                                            [cb_retain addObject:whole];
+                                            temporal_color = whole;
+                                        }
+                                    }
+                                }
                                 M4_END_CE4();
                                 M4_END_R4();
                                 ts4.colorTexture = temporal_color;
