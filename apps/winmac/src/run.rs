@@ -112,7 +112,8 @@ fn launch_config(exe: &Path) -> Result<winmac_core::Config> {
 
 /// A note when the configured `game_dir` is another folder than the executable's, which is the one that is used.
 fn other_game_dir(game_dir: &Path, exe: &Path) -> Option<String> {
-    let folder = exe.parent()?;
+    // The parent of a bare `title.exe` is empty: the current directory.
+    let folder = exe.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?;
     // A folder that cannot be looked up gets no note: the start itself reports it.
     let (set, used) = (game_dir.canonicalize().ok()?, folder.canonicalize().ok()?);
     (set != used).then(|| {
@@ -1469,6 +1470,7 @@ mod tests {
         assert_eq!(super::other_game_dir(&dir.join("game").join("..").join("game"), &exe), None);
         assert_eq!(super::other_game_dir(&dir.join("gone"), &exe), None);
         assert!(super::other_game_dir(&dir, &exe).unwrap().contains("is not used"));
+        assert!(super::other_game_dir(&dir, std::path::Path::new("title.exe")).unwrap().contains("is not used"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
