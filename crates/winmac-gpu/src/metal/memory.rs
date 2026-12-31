@@ -3185,11 +3185,78 @@ fn evict_cold_unexposed_wraps(frame: u64) {
     }
 }
 
+const REWRAP_PAGE: usize = 16 << 10;
+const REWRAP_MIN_SPLIT: usize = 64 << 10;
+
+/// Trims contiguous committed sub-runs inside `[orig_s, orig_e)` inward to
+/// 16 KiB host-page alignment and merges touching runs.
+fn align_committed_subruns(runs: &[(usize, usize)], orig_s: usize, orig_e: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &(s, e) in runs {
+        let lo = s.max(orig_s).next_multiple_of(REWRAP_PAGE);
+        let hi = e.min(orig_e) & !(REWRAP_PAGE - 1);
+        if hi <= lo {
+            continue;
+        }
+        if let Some((prev_s, prev_len)) = out.last_mut()
+            && prev_s.saturating_add(*prev_len) == lo
+        {
+            *prev_len += hi - lo;
+        } else {
+            out.push((lo, hi - lo));
+        }
+    }
+    out
+}
+
+/// Splits `[at, at + len)` into two 16 KiB-aligned halves when
+/// `len >= 2 * REWRAP_MIN_SPLIT`, isolating unwrappable sub-pages instead of
+/// failing an entire deferred step.
+fn split_unwired_halves(at: usize, len: usize) -> Option<((usize, usize), (usize, usize))> {
+    if len < 2 * REWRAP_MIN_SPLIT {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let mid = at.checked_add(len / 2)? & !(REWRAP_PAGE - 1);
+    if mid <= at || mid >= end {
+        return None;
+    }
+    Some(((at, mid - at), (mid, end - mid)))
+}
+
+fn replace_unwired_entry(orig_s: usize, orig_l: usize, replacements: &[(usize, usize)]) -> bool {
+    let mut state = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    if state.ranges.get(&orig_s) != Some(&orig_l) {
+        return false;
+    }
+    let was_retry = state.covered_retry.remove(&orig_s);
+    state.ranges.remove(&orig_s);
+    clear_rewrap_refused_overlap(orig_s, orig_l);
+    for &(s, l) in replacements {
+        if l > 0 {
+            state.ranges.insert(s, l);
+            if was_retry {
+                state.covered_retry.insert(s);
+            }
+        }
+    }
+    UNWIRED_WRAPS_LEN.store(state.ranges.len(), Ordering::Release);
+    UNWIRED_COVERED_RETRY_LEN.store(state.covered_retry.len(), Ordering::Release);
+    true
+}
+
 /// Inserts a restored unwired wrap directly under `WRAPS.write()` without
 /// acquiring `BUILDING.write()`, avoiding read-to-write lock upgrades when
 /// descriptor synchronization calls `translate` / `pages::name_holding` while
 /// holding `BUILDING.read()` (even with `WINMAC_METAL_WRAP_FAST=0`).
-fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
+/// If Metal refuses a large range, bisects it down to [`REWRAP_MIN_SPLIT`]
+/// (64 KiB) and wraps only sub-ranges overlapping `[need_s, need_e)`, keeping
+/// sibling sub-ranges deferred and isolating any unwrappable pages.
+fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize, need_s: usize, need_e: usize) -> bool {
+    if is_rewrap_cooled_down(at, len) {
+        return false;
+    }
+    let mut split_children: Option<((usize, usize), (usize, usize))> = None;
     let wrapped = {
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map.get(&at).is_some_and(|w| w.len == len) {
@@ -3240,9 +3307,15 @@ fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
                 true
             }
             None => {
-                note_rewrap_refused(at, len);
-                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+                if let Some((left, right)) = split_unwired_halves(at, len)
+                    && replace_unwired_entry(at, len, &[left, right])
+                {
+                    split_children = Some((left, right));
+                } else {
+                    note_rewrap_refused(at, len);
+                    if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                        tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+                    }
                 }
                 false
             }
@@ -3250,11 +3323,26 @@ fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
     };
     if wrapped {
         crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
+        return true;
     }
-    wrapped
+    if let Some((left, right)) = split_children {
+        let mut all_ok = true;
+        let mut tried_any = false;
+        for (hs, hl) in [left, right] {
+            let he = hs.saturating_add(hl);
+            if hs < need_e && he > need_s {
+                tried_any = true;
+                if !insert_unwired_wrap(m, hs, hl, need_s, need_e) {
+                    all_ok = false;
+                }
+            }
+        }
+        return tried_any && all_ok;
+    }
+    false
 }
 
-fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize) -> bool {
+fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize, need_s: usize, need_e: usize) -> bool {
     if is_rewrap_cooled_down(orig_s, orig_l) {
         return false;
     }
@@ -3262,33 +3350,68 @@ fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize) -> bool {
         return false;
     };
     let orig_e = orig_s.saturating_add(orig_l);
+    if orig_l == 0 || orig_e <= orig_s {
+        prune_unwired_overlap(orig_s, orig_l);
+        return false;
+    }
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
         PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
     let mut cur = orig_s;
-    let mut ok = orig_l > 0 && orig_e > orig_s;
-    while ok && cur < orig_e {
+    let mut raw_valid: Vec<(usize, usize)> = Vec::new();
+    while cur < orig_e {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: query of our own address space.
         if unsafe { VirtualQuery(cur as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            ok = false;
+            break;
+        }
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(orig_e);
+        if region_end <= cur {
             break;
         }
         let prot_ok = (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
             && (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-        if info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || !prot_ok || region_end <= cur {
-            ok = false;
-            break;
+        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && prot_ok {
+            if let Some((_, prev_e)) = raw_valid.last_mut()
+                && *prev_e == cur
+            {
+                *prev_e = region_end;
+            } else {
+                raw_valid.push((cur, region_end));
+            }
         }
         cur = region_end;
     }
-    if !ok {
-        prune_unwired_overlap(orig_s, orig_l);
+    let valid = align_committed_subruns(&raw_valid, orig_s, orig_e);
+    if valid.len() == 1 && valid[0] == (orig_s, orig_l) {
+        return insert_unwired_wrap(m, orig_s, orig_l, need_s, need_e);
+    }
+    // Preserve committed sub-ranges around any decommitted or no-access hole
+    // instead of pruning the entire step permanently.
+    let replaced = {
+        let map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        if has_overlap(&map, orig_s, orig_l) {
+            prune_unwired_overlap(orig_s, orig_l);
+            return false;
+        }
+        replace_unwired_entry(orig_s, orig_l, &valid)
+    };
+    if !replaced || valid.is_empty() {
         return false;
     }
-    insert_unwired_wrap(m, orig_s, orig_l)
+    let mut all_ok = true;
+    let mut tried_any = false;
+    for (s, l) in valid {
+        let e = s.saturating_add(l);
+        if s < need_e && e > need_s {
+            tried_any = true;
+            if !insert_unwired_wrap(m, s, l, need_s, need_e) {
+                all_ok = false;
+            }
+        }
+    }
+    tried_any && all_ok
 }
 
 /// Restores contiguous unwired ranges starting from `start` up to `end`,
@@ -3318,19 +3441,21 @@ fn rewrap_contiguous_unwired_with<'a>(
             break;
         };
         drop(map);
-        let ok = rewrap(us, ul);
+        let _ = rewrap(us, ul);
         map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-        if !ok {
-            if map.range(..=cursor).next_back().is_some_and(|(&s, w)| cursor - s < w.len) {
-                continue;
+        if let Some((&s, w)) = map.range(..=cursor).next_back()
+            && cursor - s < w.len
+        {
+            let next = s.saturating_add(w.len);
+            if next <= cursor {
+                break;
             }
-            break;
+            cursor = next;
+            continue;
         }
-        let next = us.saturating_add(ul);
-        if next <= cursor {
-            break;
-        }
-        cursor = next;
+        // If `cursor` is still uncovered (failed restore or partial suffix past a leading hole),
+        // stop contiguous traversal rather than skipping over the gap to later steps.
+        break;
     }
     map
 }
@@ -3340,7 +3465,7 @@ fn rewrap_contiguous_unwired<'a>(
     start: usize,
     end: usize,
 ) -> std::sync::RwLockReadGuard<'a, BTreeMap<usize, Wrap>> {
-    rewrap_contiguous_unwired_with(map, start, end, try_rewrap_unwired_entry)
+    rewrap_contiguous_unwired_with(map, start, end, |s, l| try_rewrap_unwired_entry(s, l, start, end))
 }
 
 /// Materializes every unwired/deferred step intersecting `[start, start + len)`
@@ -3352,18 +3477,20 @@ pub(crate) fn ensure_unwired_for_pages(start: u64, len: u64) -> bool {
     if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
         return true;
     }
+    let need_s = start as usize;
+    let need_e = need_s.saturating_add(len as usize);
     let ranges = {
         let state = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
-        unwired_overlapping_in(&state.ranges, start as usize, len as usize)
+        unwired_overlapping_in(&state.ranges, need_s, len as usize)
     };
     if ranges.is_empty() {
         return true;
     }
     for (s, l) in ranges {
-        let _ = try_rewrap_unwired_entry(s, l);
+        let _ = try_rewrap_unwired_entry(s, l, need_s, need_e);
     }
     let state = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    unwired_overlapping_in(&state.ranges, start as usize, len as usize).is_empty()
+    unwired_overlapping_in(&state.ranges, need_s, len as usize).is_empty()
 }
 
 pub(crate) fn retry_covered_unwired_if_needed(start: u64, len: u64) {
@@ -4546,8 +4673,11 @@ mod tests {
         assert_eq!(find_unwired_covering(base), None);
     }
 
+    static UNWIRED_RETRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn covered_retry_tracks_failed_ranges_independently_and_never_clears_on_zero_len() {
+        let _guard = UNWIRED_RETRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let step = 8 << 20;
         let step_a = 0x74_0000_0000usize;
         let step_b = 0x74_1000_0000usize;
@@ -4794,5 +4924,53 @@ mod tests {
         // Entry expires cleanly once the cooldown elapses.
         assert!(!is_rewrap_cooled_down_at(other, len, t0 + UNWIRED_REFUSED_COOLDOWN));
         clear_rewrap_refused_overlap(base, 64 << 20);
+    }
+
+    #[test]
+    fn align_committed_subruns_and_split_unwired_halves_isolate_holes() {
+        let base = 0x98_0000_0000usize;
+        let step = 8 << 20;
+        // A 16 KiB hole at +2 MiB + 4 KiB..+20 KiB trims inward to 16 KiB host pages on both sides
+        // (leaving 0..+2 MiB and +2 MiB + 32 KiB..8 MiB).
+        let subruns = align_committed_subruns(
+            &[(base, base + (2 << 20) + 0x1000), (base + (2 << 20) + 0x5000, base + step)],
+            base,
+            base + step,
+        );
+        assert_eq!(
+            subruns,
+            vec![
+                (base, 2 << 20),
+                (base + (2 << 20) + (32 << 10), step - (2 << 20) - (32 << 10)),
+            ]
+        );
+        // Touching valid subruns coalesce cleanly.
+        assert_eq!(
+            align_committed_subruns(&[(base, base + (4 << 20)), (base + (4 << 20), base + step)], base, base + step),
+            vec![(base, step)]
+        );
+        // Bisection stops at REWRAP_MIN_SPLIT (64 KiB) and keeps halves 16 KiB aligned.
+        assert_eq!(
+            split_unwired_halves(base, step),
+            Some(((base, 4 << 20), (base + (4 << 20), 4 << 20)))
+        );
+        assert_eq!(
+            split_unwired_halves(base, 2 * REWRAP_MIN_SPLIT),
+            Some(((base, REWRAP_MIN_SPLIT), (base + REWRAP_MIN_SPLIT, REWRAP_MIN_SPLIT)))
+        );
+        assert_eq!(split_unwired_halves(base, REWRAP_MIN_SPLIT), None);
+
+        // `replace_unwired_entry` preserves `covered_retry` on split children.
+        let _guard = UNWIRED_RETRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        prune_unwired_overlap(base, step);
+        record_unwired(base, step);
+        note_covered_unwired_retry_needed(base as u64, step as u64);
+        let (left, right) = split_unwired_halves(base, step).unwrap();
+        assert!(replace_unwired_entry(base, step, &[left, right]));
+        assert_eq!(find_unwired_covering(base + 0x1000), Some(left));
+        assert_eq!(find_unwired_covering(base + (5 << 20)), Some(right));
+        assert_eq!(UNWIRED_COVERED_RETRY_LEN.load(Ordering::Acquire), 2);
+        prune_unwired_overlap(base, step);
+        assert_eq!(UNWIRED_COVERED_RETRY_LEN.load(Ordering::Acquire), 0);
     }
 }
