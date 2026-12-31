@@ -2459,14 +2459,9 @@ pub(crate) fn wait_for_serial(token: u64) {
         return;
     }
     let _wait = crate::stall::scope(crate::stall::Wait::Gpu);
-    // One more than the last serial finished when a wait gave up on a GPU that stood still.
-    static STUCK_AT: AtomicU64 = AtomicU64::new(0);
+    static LAST_GAVE_UP: super::gpu_wait::GaveUp = super::gpu_wait::GaveUp::new();
     let started = std::time::Instant::now();
-    let stuck = STUCK_AT.load(Ordering::Relaxed) == m.completed() + 1;
-    let end = super::gpu_wait::until_finished(&Waited { m, serial, started }, serial, waits_after_error(), stuck);
-    if end == super::gpu_wait::End::Stuck {
-        STUCK_AT.store(m.completed() + 1, Ordering::Relaxed);
-    }
+    let end = super::gpu_wait::until_finished(&Waited { m, serial, started }, serial, waits_after_error(), &LAST_GAVE_UP);
     if end != super::gpu_wait::End::Finished {
         static GAVE_UP: AtomicU64 = AtomicU64::new(0);
         if GAVE_UP.fetch_add(1, Ordering::Relaxed) < 10 {
