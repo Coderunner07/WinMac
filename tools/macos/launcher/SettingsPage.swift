@@ -268,7 +268,7 @@ private struct Explanation: View {
                             Button(note.button.replacingOccurrences(of: "…", with: " AMD Redstone…")) { open(.setup) }
                         }
                         Divider()
-                        SwitchFacts(info: info)
+                        SwitchFacts(info: info, usual: option.id == generatedFrames.id && s.settings.redstoneByDefault ? "AMD Redstone" : nil)
                     } else if let live { Text(live).wraps() }
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -279,6 +279,8 @@ private struct Explanation: View {
 /// The facts about a switch, the same in Settings and All switches.
 struct SwitchFacts: View {
     let info: SwitchInfo
+    /// The default in words, where it goes by more than the chip.
+    var usual: String?
     /// The last list of shared configs this Mac loaded. Read once: the page is about explaining, not about news.
     private static let shared = ConfigCache.load()
 
@@ -292,7 +294,7 @@ struct SwitchFacts: View {
         let mine = MacHardware.familyNumber
         VStack(alignment: .leading, spacing: 9) {
             // In the words of its menu, where it has one.
-            Fact("Default", ConfigFacts.words(info.defaultValue(family: mine), for: info.key, in: .app))
+            Fact("Default", usual ?? ConfigFacts.words(info.defaultValue(family: mine), for: info.key, in: .app))
             if let needs = info.needs { Fact("Needs", needs) }
             Fact("Status", info.status.label)
             if let others { Fact("Others use", others) }
