@@ -337,6 +337,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     fg_family=0
   done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # With 3x, 4x or a target: one made picture is left out when pictures have queued up at the display. Measured on Apple
+  # family 10 (M5 Pro) only, so on there. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_CATCH_UP 1; else d WINMAC_METALFX_FG_CATCH_UP 0; fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
   # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved

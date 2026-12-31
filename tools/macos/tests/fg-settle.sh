@@ -959,9 +959,16 @@ static void parts(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4Co
     for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out); }
     printf("fg-settle: 200 pairs: %lld KiB more\n", ((long long)device.currentAllocatedSize - (long long)held) / 1024);
     assert(device.currentAllocatedSize <= held + (1 << 20));
-    // Without the pipelines for the thirds the middle one stays.
+    // Without the pipelines for the thirds the middle one stays. 2x may have been chosen again by the time they are built:
+    // the failure is noticed all the same.
+    const int asked = atomic_exchange(&fg_factor_asked, 2), goal = atomic_exchange(&fg_target_asked, 0);
+    assert(fg_project_factor() == 2);
     fg_settle_third_pso[1] = nil;
     fg_settle_check_thirds();
+    atomic_store(&fg_factor_asked, 3);
+    assert(!fg_settle_thirds_ready(device));
+    atomic_store(&fg_factor_asked, asked);
+    atomic_store(&fg_target_asked, goal);
     assert(fg_settle_third_failed && !fg_settle_third_pso[0] && fg_settle_pso && fg_settle_layered_pso);
 #undef READ
 #undef BOX

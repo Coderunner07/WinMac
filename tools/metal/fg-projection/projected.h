@@ -89,9 +89,9 @@ static id<MTLComputePipelineState> fg_settle_variant(id<MTLDevice> d, bool is_la
 // The middle picture does not need the two for other times: without them it is made alone.
 static void fg_settle_check_thirds(void)
 {
-    if (fg_project_factor() < 3 || !fg_settle_pso) return;
+    if (!fg_settle_pso) return; // (whatever is chosen by now: they are built once)
     if (fg_settle_third_pso[0].maxTotalThreadsPerThreadgroup >= 128 && fg_settle_third_pso[1].maxTotalThreadsPerThreadgroup >= 128) return;
-    fprintf(stderr, "winmac_metal: FG factor %d unavailable: its settle step did not compile, going on with 2\n", fg_project_factor());
+    fprintf(stderr, "winmac_metal: more than one made picture unavailable: the settle step for it did not compile, going on with FG factor 2\n");
     fg_settle_third_pso[0] = fg_settle_third_pso[1] = nil;
     fg_settle_third_failed = YES;
 }

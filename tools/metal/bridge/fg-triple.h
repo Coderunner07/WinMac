@@ -143,7 +143,7 @@ static BOOL fg3_catch_up(void)
 {
     static dispatch_once_t once;
     static BOOL on;
-    dispatch_once(&once, ^{ const char *e = getenv("WINMAC_METALFX_FG_CATCH_UP"); on = !e || strcmp(e, "0"); });
+    dispatch_once(&once, ^{ const char *e = getenv("WINMAC_METALFX_FG_CATCH_UP"); on = e && !strcmp(e, "1"); }); // (the launcher sets it where it was measured)
     return on;
 }
 
