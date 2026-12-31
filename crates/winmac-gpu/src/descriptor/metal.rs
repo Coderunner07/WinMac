@@ -1513,7 +1513,6 @@ impl MetalHeap {
             {
                 let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
-                let now_uncover = if fast_buf { pages::uncover_epoch() } else { 0 };
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
                 // SAFETY: the caller verified the page containing `handle` is mapped.
@@ -1535,7 +1534,6 @@ impl MetalHeap {
                             hit,
                             true,
                             collecting,
-                            now_uncover,
                             &mut single_pin,
                             |_| {},
                         );
@@ -1583,7 +1581,6 @@ impl MetalHeap {
             let mut now_move = if buf_cache && fast_buf { crate::metal::memory::move_epoch() } else { 0 };
             let mut now_span = if selective && fast_buf { crate::metal::memory::buffer_inval_epoch() } else { 0 };
             let now_unmap = if selective && fast_buf { crate::metal::memory::unmap_seq() } else { 0 };
-            let now_uncover = if fast_buf { pages::uncover_epoch() } else { 0 };
             if buf_cache && fast_buf {
                 sync_buffer_cache_tls(selective, now_move, now_span, now_unmap);
             }
@@ -1652,9 +1649,14 @@ impl MetalHeap {
                                         hit,
                                         true,
                                         collecting,
-                                        now_uncover,
                                         &mut last_pin,
-                                        |h| pins_buf.push(h),
+                                        |h| {
+                                            if reuse {
+                                                pins_buf.push(h);
+                                            } else {
+                                                crate::metal::memory::pin(h);
+                                            }
+                                        },
                                     );
                                     if let Some(d) = d {
                                         drops.push(d);
@@ -1692,9 +1694,14 @@ impl MetalHeap {
                                     hit,
                                     true,
                                     collecting,
-                                    now_uncover,
                                     &mut last_pin,
-                                    |h| pins_buf.push(h),
+                                    |h| {
+                                        if reuse {
+                                            pins_buf.push(h);
+                                        } else {
+                                            crate::metal::memory::pin(h);
+                                        }
+                                    },
                                 )
                             } else {
                                 self.write_cached_in_stripe(&mut stripe.textures, idx, key, hit)
@@ -2253,7 +2260,7 @@ impl MetalHeap {
         Option<(u64, u32)>,
     ) {
         let mut dummy_last = 0u64;
-        self.write_cached_in_stripe_opts(stripe, index, key, hit, false, true, 0, &mut dummy_last, |_| {})
+        self.write_cached_in_stripe_opts(stripe, index, key, hit, false, true, &mut dummy_last, |_| {})
     }
 
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -2265,7 +2272,6 @@ impl MetalHeap {
         hit: ResolvedCachedView,
         fast_buf: bool,
         collecting: bool,
-        now_uncover: u64,
         last_pin: &mut u64,
         mut on_pin: impl FnMut(Handle),
     ) -> (
@@ -2285,7 +2291,7 @@ impl MetalHeap {
                 *last_pin = w.handle;
                 on_pin(w.handle);
             }
-            if w.uncover_epoch != now_uncover {
+            if w.uncover_epoch != pages::uncover_epoch() {
                 pages::name_holding(w.named.0, w.named.1);
             }
             let chunk = index >> WRAP_CHUNK_SHIFT;
@@ -2314,7 +2320,7 @@ impl MetalHeap {
                     *last_pin = w.handle;
                     on_pin(w.handle);
                 }
-                if w.uncover_epoch != now_uncover {
+                if w.uncover_epoch != pages::uncover_epoch() {
                     pages::name_holding(w.named.0, w.named.1);
                 }
             } else {
@@ -7262,7 +7268,6 @@ mod tests {
             make_hit(0xAAA0, 501, 701),
             true,
             true,
-            uncover,
             &mut last_pin,
             |h| pins_buf.push(h),
         );
@@ -7279,7 +7284,6 @@ mod tests {
             make_hit(0xBBB0, 501, 701),
             true,
             true,
-            uncover,
             &mut last_pin,
             |h| pins_buf.push(h),
         );
@@ -7301,7 +7305,6 @@ mod tests {
             make_hit(0xCCC0, 502, 702),
             true,
             true,
-            uncover,
             &mut last_pin,
             |h| pins_buf.push(h),
         );

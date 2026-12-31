@@ -525,11 +525,7 @@ impl Default for Recording {
             twin_uses: std::collections::HashMap::new(),
             pending_twin_uses: Vec::new(),
             pending_buf_twin: None,
-            pending_buf_slots: if list_batch_buffers_on() {
-                Vec::with_capacity(Self::PENDING_BUF_FLUSH_AT)
-            } else {
-                Vec::new()
-            },
+            pending_buf_slots: Vec::new(),
             texback_targets: Vec::new(),
             pending_clears: Vec::new(),
             pending_rt: crate::metal::rt::PendingRtBatch::default(),
@@ -604,7 +600,13 @@ impl MetalSlot {
     unsafe fn with_recording_mut<R>(&self, f: impl FnOnce(&mut Recording) -> R) -> R {
         // SAFETY: exclusive open-list recorder invariant upheld by caller.
         let slot = unsafe { &mut *self.recording.get() };
-        let r = slot.get_or_insert_with(Recording::default);
+        let r = slot.get_or_insert_with(|| {
+            let mut rec = Recording::default();
+            if list_batch_buffers_on() {
+                rec.pending_buf_slots.reserve(Recording::PENDING_BUF_FLUSH_AT);
+            }
+            rec
+        });
         f(r)
     }
 
@@ -2402,6 +2404,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         pending_buf_slots.clear();
         if pending_buf_slots.capacity() > 4096 {
             pending_buf_slots = Vec::new();
+        }
+        if list_batch_buffers_on() && pending_buf_slots.capacity() < Recording::PENDING_BUF_FLUSH_AT {
+            pending_buf_slots.reserve(Recording::PENDING_BUF_FLUSH_AT);
         }
         *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, pending_buf_slots, ..Default::default() };
     });
