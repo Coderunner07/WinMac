@@ -30,6 +30,32 @@ struct EngineTests {
         try Data(#"{"version": "0.1.17", "commit": "abc", "format": 1}"#.utf8).write(to: note)
         precondition(EngineInfo.installed(root: root)?.version == "0.1.17")
 
+        // The ready-built Native ARM64 Wine has a note of its own, and its converter stands in for Apple's package.
+        precondition(EngineInfo.arm64(root: root) == nil)
+        let arm64 = root.appendingPathComponent("target/wine-arm64")
+        for file in ["bin/wine", "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"] {
+            let url = arm64.appendingPathComponent(file)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("#!/bin/sh\n".utf8).write(to: url)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+        for file in ["target/metal-arm64/aarch64-windows/winmac_metal.dll", "target/metal-arm64/aarch64-unix/winmac_metal.so"] {
+            let url = root.appendingPathComponent(file)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+        }
+        try Data(#"{"version": "0.1.18", "commit": "abc", "format": 1}"#.utf8).write(to: arm64.appendingPathComponent("winmac-arm64.json"))
+        precondition(EngineInfo.arm64(root: root)?.version == "0.1.18")
+        let nowhere = temp.appendingPathComponent("nowhere")
+        precondition(!Settings.arm64Here(root: root, cache: nowhere, msc: nowhere), "no converter at all")
+        try fm.createDirectory(at: arm64.appendingPathComponent("lib/external"), withIntermediateDirectories: true)
+        try Data().write(to: arm64.appendingPathComponent("lib/external/libmetalirconverter.dylib"))
+        precondition(Settings.arm64Here(root: root, cache: nowhere, msc: nowhere) && Settings.arm64Installed(root: root, cache: nowhere, msc: nowhere))
+        let toolkit = temp.appendingPathComponent("kit.dmg")
+        let install = Settings.arm64PackageProcess(root: root, dmg: toolkit, replace: true)
+        precondition(install.arguments == [root.path + "/tools/macos/install-arm64.sh", "--replace"] && install.environment?["GPTK_DMG"] == toolkit.path)
+        precondition(Settings.engineProcess(root: root, dmg: nil, replace: false).arguments == [root.path + "/tools/macos/install-engine.sh"])
+
         func program(_ path: String, machine: UInt16 = 0x8664, size: Int = 4096) throws -> URL {
             var bytes = Data(count: max(size, 512))
             func put(_ values: [UInt8], _ at: Int) { bytes.replaceSubrange(at..<(at + values.count), with: values) }

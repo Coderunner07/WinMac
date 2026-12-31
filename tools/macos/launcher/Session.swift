@@ -194,6 +194,21 @@ final class Session: ObservableObject {
         if !running { installingEngine = false }
     }
 
+    /// The ready-built Native ARM64 Wine (tools/macos/install-arm64.sh), from the Setup page.
+    @Published private(set) var installingArm64 = false
+    @Published private(set) var arm64Failure: String?
+    var arm64Package: EngineInfo? { EngineInfo.arm64(root: root) }
+    /// Built here: it stays with the build from source, also when a new version of WinMac needs it built again.
+    var arm64FromSource: Bool { arm64Package == nil && fm.fileExists(atPath: root.appendingPathComponent("target/wine-arm64/bin/wine").path) }
+
+    func installArm64Package(dmg: URL?, replace: Bool) {
+        guard !running else { return }
+        arm64Failure = nil
+        installingArm64 = true
+        run(Settings.arm64PackageProcess(root: root, dmg: dmg, replace: replace), setup: true)
+        if !running { installingArm64 = false }
+    }
+
     func choose(_ kind: String) {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = kind == "folder"
@@ -357,6 +372,14 @@ final class Session: ObservableObject {
                         self.engineFailure = proc.terminationStatus == 0 ? nil
                             : EngineProgress.failure(log: self.output) ?? "The engine could not be installed. The log says more."
                         self.status = proc.terminationStatus == 0 ? "Engine installed" : "Engine not installed"
+                        return
+                    }
+                    if self.installingArm64 {
+                        self.installingArm64 = false
+                        // Said in its panel, where the button to try again is.
+                        self.arm64Failure = proc.terminationStatus == 0 ? nil
+                            : EngineProgress.failure(log: self.output) ?? "Native ARM64 Wine could not be installed. The log says more."
+                        self.status = proc.terminationStatus == 0 ? "Native ARM64 Wine installed" : "Native ARM64 Wine not installed"
                         return
                     }
                     if self.installingRedstone {
