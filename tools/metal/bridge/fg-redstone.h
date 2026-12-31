@@ -87,6 +87,7 @@ static void rs_spent(id<MTLCommandBuffer> done, const char *what)
     if (well) { if (gpu_word && to > from && to - from < 60) atomic_fetch_add(gpu_word, (u64)((to - from) * 1e9)); return; }
     if (error_word) atomic_fetch_add(error_word, 1);
     note_present_error(done.error);
+    fm_failed(residency, &residency_lock);
     atomic_store(&rs_queue_lost, 1);
     static _Atomic int said;
     if (atomic_fetch_add(&said, 1) < 4)
