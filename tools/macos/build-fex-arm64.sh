@@ -8,9 +8,11 @@
 set -eu
 
 ROOT="${0:A:h:h:h}"
-ALIAS="$HOME/Library/Caches/winmac-macos-arm64"
-mkdir -p "$ALIAS" "$ROOT/target"
-ln -sfn "$ROOT/target" "$ALIAS/target"
+# tools/macos/package-arm64.sh names other folders, so that it builds beside the Wine that is played with.
+ALIAS="${WINMAC_ARM64_CACHE:-$HOME/Library/Caches/winmac-macos-arm64}"
+TARGET="${WINMAC_ARM64_TARGET:-$ROOT/target}"
+mkdir -p "$ALIAS" "$TARGET"
+ln -sfn "$TARGET" "$ALIAS/target"
 
 FEX_DARWIN="${FEX_DARWIN:-$ALIAS/target/fex-darwin-src}"
 OUT="$FEX_DARWIN/build/hadron-plus-perf"
