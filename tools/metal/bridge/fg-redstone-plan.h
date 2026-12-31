@@ -94,7 +94,7 @@ static int rp_pair(FGPair *pair, u64 frame, u64 called, u64 held, int alone, int
 }
 
 // What the window really showed, every 30 s: the only place where it can be seen whether made pictures are spread evenly. Under rp_lock.
-static struct { double since, real, before, after, uneven, off, way; int made, drawn, lost, alone, planned, pairs, both; } rp_told;
+static struct { double since, real, before, after, uneven, off, asks, goes, due, way; int made, drawn, lost, alone, planned, pairs, both, ways; } rp_told;
 static void rp_tell(const FGPair *p, int made, int alone)
 {
     const double now = fl_clock(), last = rp_told.real, real = p->shown_real;
@@ -110,6 +110,15 @@ static void rp_tell(const FGPair *p, int made, int alone)
         for (int i = 0; i < made; i++) { const double t = p->row ? p->was[i] : p->shown_made; if (t > 0) times[n++] = t; else rp_told.lost++; }
         rp_told.made += n - 1;
         times[n] = real;
+        // Where the time goes between a made picture that is done and the screen: the window is asked, the way there, and what the plan had meant for both.
+        const double first = p->row ? p->was[0] : p->shown_made;
+        if (p->planned && made && !p->quick && first > 0 && p->ready > 0 && p->got[0] > 0) {
+            rp_told.asks += p->got[0] - p->ready;
+            rp_told.goes += first - p->got[0];
+            rp_told.due += p->made - p->ready;
+            rp_told.way += rp_plan.way;
+            rp_told.ways++;
+        }
         if (last > 0 && real > last && real - last < 0.25 && n > 1) {
             double off = 0;
             for (int i = 0; i < n; i++) off += fabs(times[i + 1] - times[i] - (real - last) / n);
@@ -121,10 +130,11 @@ static void rp_tell(const FGPair *p, int made, int alone)
     }
     if (now - rp_told.since < 30) return;
     const double c = rp_told.both ? 1e3 / rp_told.both : 0;
+    const double w = rp_told.ways ? 1e3 / rp_told.ways : 0;
     const char *const why = plan_why(&rp_plan, now);
     fprintf(stderr, "winmac_metal: AMD Redstone on the screen (%.0f s): %d made pictures ahead of %d real ones, %d not shown, %d real ones alone; %.1f ms after a real one and %.1f ms before the next, each gap off by %.1f ms; "
-            "%d planned, off by %.1f ms; the title takes %.1f ms%s%s%s\n", now - rp_told.since, rp_told.made, rp_told.pairs, rp_told.lost, rp_told.alone, rp_told.before * c, rp_told.after * c, rp_told.uneven * c,
-            rp_told.planned, rp_told.planned ? rp_told.off * 1e3 / rp_told.planned : 0.0, rp_plan.took * 1e3, rp_plan.tight ? ", too fast for two" : "", why ? "; one made picture where more were asked for: " : "", why ?: "");
+            "%d planned, off by %.1f ms; the title takes %.1f ms; a made one had %.1f ms from done to its time on the screen (%.1f for the way) and took %.1f to the window and %.1f from there%s%s%s\n", now - rp_told.since, rp_told.made, rp_told.pairs, rp_told.lost, rp_told.alone, rp_told.before * c, rp_told.after * c, rp_told.uneven * c,
+            rp_told.planned, rp_told.planned ? rp_told.off * 1e3 / rp_told.planned : 0.0, rp_plan.took * 1e3, rp_told.due * w, rp_told.way * w, rp_told.asks * w, rp_told.goes * w, rp_plan.tight ? ", too fast for two" : "", why ? "; one made picture where more were asked for: " : "", why ?: "");
     memset(&rp_told, 0, sizeof rp_told);
     rp_told.since = now;
     rp_told.real = real;

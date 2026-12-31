@@ -50,6 +50,8 @@ static int fl_asked(void)
     double last;                                    // until when the window has to have it, or it is left out. 0: it never is
     double got;                                     // when the window had something to copy it to (0: it has not been asked)
     double named;                                   // when it came into the line
+    double copied;                                  // when the GPU was done with its copy to the window (0: not yet). Under fl_lock, like `seen`
+    double seen;                                    // when that one showed (0: not yet)
     NSMutableArray *told;                           // who wants to hear when it showed
     _Atomic int drawn;                              // 1: the order that draws it is over, -1: that was lost
     _Atomic int over;                               // the window has it, or never will
@@ -73,7 +75,7 @@ static id<MTLCommandQueue> fl_queue;
 static _Atomic int fl_ever;                         // a picture went this way
 static int fl_ahead;                                // the thread asks the window for the next picture as soon as it is done with one, for the title waits for that (fl_lets). Under fl_lock
 static int fl_going;                                // the usual way is on again: whose place comes free now gives its texture back. Under fl_lock
-static struct { double since, waits, longest; int n, lost, passed; } fl_told;      // for the log, under fl_lock
+static struct { double since, waits, longest, copies, spare, least; int n, lost, passed, both, broken; } fl_told;      // for the log, under fl_lock
 
 static void fl_wait(double seconds) { pthread_cond_timedwait_relative_np(&fl_news, &fl_lock, &(struct timespec){ (time_t)seconds, (long)((seconds - floor(seconds)) * 1e9) }); }
 static double fl_clock(void) { return now_ns() * 1e-9; }
@@ -205,8 +207,29 @@ static id<MTLRenderPipelineState> fl_program(MTLPixelFormat format)
     } else { static int said; if (!said++) fprintf(stderr, "winmac_metal: WINMAC_FG_LATE: no program for the window's format %lu: %s\n", (unsigned long)format, e.localizedDescription.UTF8String ?: "?"); }
     return p;
 }
+// Both are known, the end of the copy and when it showed, in whatever order they came: did the screen begin with a picture that was not all there? Where nothing else is on the screen it may (redstone-pacing.h), and what is
+// seen then is broken: new above, and what was there before below. fl_lock held.
+static void fl_whole(const WinMacLate *l)
+{
+    if (!(l->copied > 0) || !(l->seen > 0)) return;
+    const double spare = l->seen - l->copied;
+    fl_told.least = fl_told.both++ ? fmin(fl_told.least, spare) : spare;
+    fl_told.spare += spare;
+    fl_told.broken += spare < 0;
+}
+// WINMAC_FG_WHOLE=1: a picture is named to the window only when its copy is done.
+static int fl_waits(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_FG_WHOLE"); on = e && strcmp(e, "1") == 0; }
+    return on;
+}
 static void fl_tells(WinMacLate *l, double time)
 {
+    pthread_mutex_lock(&fl_lock);
+    l->seen = time;
+    fl_whole(l);
+    pthread_mutex_unlock(&fl_lock);
     l->shown = time;
     NSArray *const all = l->told;
     l->told = nil;
@@ -257,6 +280,9 @@ static void fl_copies(WinMacLate *l)
             if (atomic_fetch_add(&said, 1) < 4) fprintf(stderr, "winmac_metal: the copy of a picture for the window failed: code %ld, %s\n", (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
         } else if (gpu_word && done.GPUEndTime > done.GPUStartTime) atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
         pthread_mutex_lock(&fl_lock);
+        l->copied = well ? done.GPUEndTime : 0;
+        fl_whole(l);
+        fl_told.copies += well ? done.GPUEndTime - got : 0;
         fl_told.n++;
         fl_told.lost += !well;
         fl_told.waits += got - asked;
@@ -267,12 +293,14 @@ static void fl_copies(WinMacLate *l)
         typeof(fl_told) t = fl_told;
         if (say) { memset(&fl_told, 0, sizeof fl_told); fl_told.since = now; }
         pthread_mutex_unlock(&fl_lock);
-        if (say) fprintf(stderr, "winmac_metal: the window was asked late for %d pictures (%.0f s): it gave one after %.1f ms, %.1f at most; %d lost, %d made ones came too late and were left out\n",
-                         t.n, now - t.since, t.waits * 1e3 / t.n, t.longest * 1e3, t.lost, t.passed);
+        if (say) fprintf(stderr, "winmac_metal: the window was asked late for %d pictures (%.0f s): it gave one after %.1f ms, %.1f at most; %d lost, %d made ones came too late and were left out; "
+                         "copied %.1f ms after that, %.1f ms ahead of showing, %.1f at the least; %d of %d showed before their copy was done%s\n",
+                         t.n, now - t.since, t.waits * 1e3 / t.n, t.longest * 1e3, t.lost, t.passed, t.copies * 1e3 / t.n, t.both ? t.spare * 1e3 / t.both : 0.0, t.least * 1e3, t.broken, t.both, fl_waits() ? " (WINMAC_FG_WHOLE)" : "");
     }];
     [cb commit];
     // What presentDrawable: does when the order is scheduled, but on this thread: so the window hears of them one after the other whatever threads macOS has for that, and nobody can come ahead of this one afterwards (fl_drain).
-    [cb waitUntilScheduled];
+    if (fl_waits()) [cb waitUntilCompleted];
+    else [cb waitUntilScheduled];
     // And none for a time ahead of the one before it: that would be seen the wrong way round. Where a plan begins behind pictures that had none it can come to that.
     double at = l->at;
     if (!(l->after > 0) && got < fl_named && at < fl_named + 0.002) at = fl_named + 0.002;
