@@ -109,6 +109,9 @@ if [ "${WINMAC_KEYMAP:-}" = playstation ]; then export WINMAC_KEYMAP=pc; d WINMA
 d WINMAC_KEYMAP pc
 # Keep keyboard and mouse available when a controller connects.
 if [ "$WINMAC_KEYMAP" = xbox ]; then d WINMAC_ONE_PAD 0; else d WINMAC_ONE_PAD 1; fi
+# The title looks at the controller as late as it can without the GPU having to wait for the picture, so that what is
+# pressed is on the screen sooner (tools/metal/bridge/anti-lag.h). All Apple families. 0 turns it off, F10 as well.
+d WINMAC_ANTI_LAG 1
 d WINMAC_INPUT_WATCH 1;           d WINMAC_STICK_DEADZONE 0.15
 d WINMAC_TIME_STEP_MAX 0.25;     d WINMAC_DESCRIPTOR_AS_DATA 1
 d WINMAC_PAD_REARM 1;            d WINMAC_PAD_RUMBLE 0
@@ -284,7 +287,16 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
   # Only a caller-supplied switch takes precedence over settings.ini.
   export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
+  [ -z "${WINMAC_REDSTONE_FG:-}" ] || export WINMAC_METALFX_FG_EXPLICIT=1
   d WINMAC_METALFX_FG 1
+  # A picture of the window is drawn to again only when the screen has let go of it: in full screen it was read half drawn, as bars of magenta. 0 turns it off.
+  d WINMAC_WINDOW_HOLD 1
+  # And its memory is not compressed, for the moment in which macOS changes how it shows the window and nobody can wait in time. 0 turns it off.
+  d WINMAC_WINDOW_PLAIN 1
+  # After the GPU gave up a picture, the ones behind it wait until they are drawn, and a failed one is not shown. 0 turns it off.
+  d WINMAC_HIDE_FAILED_PICTURES 1
+  # AMD Redstone at 2x notices within seconds that its frames reach the screen sooner, as in full screen. 0 turns it off.
+  d WINMAC_FG_SOONER 1
   # A wrap that overlaps no other is added without the lock that every heap slot built on a recording thread reads,
   # and on which those threads stood. 0 turns it off.
   d WINMAC_METAL_WRAP_FAST 1
@@ -314,6 +326,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # family 9 (M3 Max) and family 10 (M5 Pro); not on families 7 and 8, and the GPU time is not measured.
   # SMOOTH=0, KNEE=1 and EDGE=0 bring the old ones back.
   d WINMAC_WIRE_OVERLAY_SMOOTH 1;   d WINMAC_WIRE_OVERLAY_KNEE 4;   d WINMAC_WIRE_OVERLAY_EDGE 1
+  # Near clouds tell the upscaler and frame generation where they were: the title's motion picture has only the turn of
+  # the camera for the sky, so a cloud flown past was looked for in the wrong place and flickered. Every Apple family; not
+  # yet played on any. Changes no shader. 0 turns it off.
+  d WINMAC_CLOUD_MOTION 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
@@ -337,6 +353,28 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     fg_family=0
   done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # AMD Redstone, a second maker of generated frames beside MetalFX (WINMAC_REDSTONE_FG=1; tools/macos/redstone/README.md).
+  # It is the default where the Neural Engine does its work: Apple family 9 and later under native ARM64 Wine, once Setup has
+  # made and tested its networks for this output size. Everywhere else MetalFX is. A choice of the caller's or one saved with
+  # F10 comes before both, and MetalFX steps in where Redstone cannot. The folder is named whenever it is there, so that F10 can choose it.
+  # Its two networks may run on the Neural Engine on Apple family 9 and later if they were made for that (install.sh
+  # --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU unless WINMAC_REDSTONE_NEURAL=1 asks for it. Only under native ARM64 Wine:
+  # macOS gives the Neural Engine to no program under Rosetta. This only allows it: the networks are opened when Redstone is
+  # chosen, here or in F10. WINMAC_REDSTONE_NEURAL=0 keeps them on the GPU.
+  redstone_dir="${WINMAC_REDSTONE_ROOT:-${HOME:-}/Library/Application Support/WinMac/redstone}"
+  if [ -f "$redstone_dir/redstone.json" ]; then
+    d WINMAC_REDSTONE_ROOT "$redstone_dir"
+    if [ "$fg_family" -ge 1009 ] && [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ -d "$redstone_dir/neural" ]; then
+      d WINMAC_REDSTONE_NEURAL 1
+      # Not for whoever named a maker or turned the Neural Engine off, and not where its test failed on this Mac.
+      if [ -z "$WINMAC_METALFX_FG_EXPLICIT" ] && [ "$WINMAC_REDSTONE_NEURAL" != 0 ] \
+          && grep -q '"ok": *true' "$redstone_dir/neural/${WINMAC_OUTPUT:-1920x1080}/redstone.json" 2> /dev/null; then
+        d WINMAC_REDSTONE_FG 1
+      fi
+    fi
+  elif [ "${WINMAC_REDSTONE_FG:-0}" = 1 ]; then
+    echo "AMD Redstone was asked for and is not set up: MetalFX makes the generated frames. Setup: sh tools/macos/redstone/install.sh" >&2
+  fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
   # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved
@@ -403,6 +441,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_HALVES_GROUP_SKIP 1
   # Lamps don't lose their light in black squares. Applies to: Apple family 9 (M3, M4), played on an M3 Max only; 0 turns it off.
   if [ "$fg_family" = 1009 ]; then d WINMAC_CONSERVATIVE_GRID 1; fi
+  # The same without a geometry program: what sorts lamps into cells is drawn again at the corners of a cell, on 16 layers so
+  # that all cores of the GPU take part. Every Apple family; on family 9 it takes only the draws the switch above leaves
+  # out. No shader is translated again. Not yet played on any family. 0 turns each off.
+  d WINMAC_GRID_CORNERS 1;        d WINMAC_GRID_CORNER_LAYERS 16
   d WINMAC_SHADER_CLEAN 1
   # On Apple family 7 (M1 and M1 Max) add only the two measured passes, 64 and 128.
   # Families 9 and 10 keep following the shader defaults.
@@ -419,6 +461,17 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # With hardware rays the top-level structures are updated where they stand, 12 times in a row at most, in place of
   # being built each frame. Measured on Apple family 10 (M5 Pro) only.
   if [ "$fg_family" = 1010 ] && [ "${WINMAC_METAL_RT:-}" = only ]; then d WINMAC_METAL_RT_TOP_REFIT 12; fi
+  # Hardware rays build their structures on a Metal 4 queue of their own, beside passes that need none (ray-queue.h). On for
+  # every Apple family; run on family 10 (M5 Pro) only. 0 turns it off.
+  # Against GPU stops in ray work, seen on Apple family 9 (M3, M4) only: a command buffer that traces rays, and the two after
+  # it, go to the GPU when the one before is done, and rays never begin an encoder. Not run on that family here, and not
+  # proven to help. 0 turns each off.
+  case "${WINMAC_METAL_RT:-}" in only|1)
+    d WINMAC_MTL4_RT_QUEUE 1
+    if [ "$fg_family" = 1009 ]; then
+      d WINMAC_MTL4_TURNS 2; d WINMAC_MTL4_RAY_START 6; d WINMAC_MTL4_RAY_START_AFTER_ERROR 8
+    fi ;;
+  esac
   d WINMAC_METAL_REFLECTION_OPT 1
   d WINMAC_SHADOW_26 1
   # Metal 4: command queue with inline MetalFX, exact-box blit coalescing, Metal 4 pipeline compiler (families 7 and 8

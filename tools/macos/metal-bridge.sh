@@ -88,6 +88,33 @@ if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
     set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
 fi
 
+# AMD's frame generation beside Apple's (redstone.h). Nothing of AMD's is built in: it reads the folder that tools/macos/redstone/install.sh
+# makes on each Mac, and without that folder it says so and does nothing. A Mac that cannot build it gets a bridge that says that instead.
+redstone="$tmp_dir/redstone.o"
+redstone_none="$tmp_dir/redstone-none.o"
+redstone_flags=
+[ "$clang_arch" != arm64 ] || redstone_flags="-ffp-contract=off"
+/usr/bin/clang -arch "$clang_arch" -mmacosx-version-min=15.0 -O2 -fobjc-arc -fvisibility=hidden -Wall \
+    -x objective-c -c "$bridge/redstone-none.h" -o "$redstone_none"
+if ! /usr/bin/clang++ -arch "$clang_arch" $redstone_flags -std=c++20 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden -Wall \
+    -x objective-c++ -c "$bridge/redstone-glue.h" -o "$redstone" 2> "$tmp_dir/redstone.log"; then
+    echo "AMD Redstone is not in this bridge, frame generation stays with MetalFX: $(grep -m1 'error' "$tmp_dir/redstone.log" || echo 'clang++ did not run')" >&2
+    redstone="$redstone_none"
+fi
+set -- "$@" -x none "$redstone" -lc++
+# Its two networks on the Neural Engine: a library of its own beside the bridge, opened with WINMAC_REDSTONE_NEURAL alone.
+# Only for arm64: macOS gives the Neural Engine to no program under Rosetta. Never leave an old one beside a new bridge.
+engine="$out/$unix_dir/redstone-engine.dylib"
+rm -f "$engine"
+if [ "$clang_arch" = arm64 ] && [ "$redstone" != "$redstone_none" ]; then
+    if sh "$(dirname "$0")/redstone/engine.sh" "$tmp_dir/redstone-engine.dylib" 2> "$tmp_dir/redstone.log"; then
+        codesign -s "${WINE_SIGNING_IDENTITY:--}" -f "$tmp_dir/redstone-engine.dylib" 2>/dev/null || codesign -s - -f "$tmp_dir/redstone-engine.dylib" 2>/dev/null
+        mv -f "$tmp_dir/redstone-engine.dylib" "$engine"
+    else
+        echo "AMD Redstone computes on the graphics chip alone with this bridge: $(grep -m1 'error' "$tmp_dir/redstone.log" || echo 'its library for the Neural Engine was not built')" >&2
+    fi
+fi
+
 # The launcher needs the same family before the title chooses its output size.
 cat > "$out/winmac-family.h" <<'HEADER'
 #import <Metal/Metal.h>
@@ -182,7 +209,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 44
+#define ABI 47
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -377,6 +404,12 @@ static int ct_on(void)
 
 #include "fault-priority.h"
 #include "frame-pace.h"
+#include "window-reuse.h"
+#include "title-pictures.h"
+#include "gpu-gaps.h"
+// WINMAC_ANTI_LAG: the title looks at the controller later.
+#include "anti-lag.h"
+#include "anti-lag-glue.h"
 #include "fg-spacing.h"
 
 static FGSpacing spacing;
@@ -541,6 +574,7 @@ static void commit_took(u64 began, const char *where)
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
 #include "residency-defer.h"
+#include "fault-map.h"
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
 {
@@ -561,6 +595,7 @@ static void drain_pending_residency(void)
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {
+    fm_leaves(allocation);
     if (res_queue_on()) {
         os_unfair_lock_lock(&pend_lock);
         if ([pend_add containsObject:allocation]) {
@@ -671,6 +706,9 @@ static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
 static void mtl4_fg_project_release(void);
+static int rs_presenting(int mine, int want); // fg-redstone.h, like these
+static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real);
+static void rs_got_drawables(id<CAMetalDrawable> made, u64 held);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
@@ -1212,8 +1250,15 @@ static id<MTLTexture> fx_prepare(id<MTLTexture> plane, MTLPixelFormat format, NS
 // overlay onto both frames independently, and paces the real frame via
 // non-blocking `presentDrawable:afterMinimumDuration:`.
 static int mfx_fg_ok;
-// The environment asks for it, whether or not this Mac has it (the settings menu's "default", entry 18).
+// The environment asks for it, whether or not this Mac has it (the settings menu's "default", entry 18): 1 MetalFX's, 3 AMD Redstone's.
 static int mfx_fg_env;
+// AMD's frame generation beside MetalFX's (WINMAC_REDSTONE_FG, fg-redstone.h). MetalFX stays the default, and stands in where AMD's cannot.
+#include "redstone.h"
+#include "redstone-choice.h"
+static struct rs_choice rs_choice = RS_CHOICE_INIT;
+static int rs_there;                 // its files are there and this Mac can run them
+static _Atomic int rs_missing;       // it was asked for, and they are not
+static _Atomic int rs_gap;           // a picture of the title's was not shown: the next one does not follow on the last
 static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;
@@ -1300,7 +1345,7 @@ static int mfx_is_depth_format(MTLPixelFormat f)
         || f == MTLPixelFormatDepth24Unorm_Stencil8;
 }
 
-static void mfx_fg_init_once(void)
+static void mfx_fg_init_metalfx(void)
 {
 #if WINMAC_HAVE_MFX_FG
     if (@available(macOS 26.0, *)) {
@@ -1336,6 +1381,23 @@ static void mfx_fg_init_once(void)
         fprintf(stderr, "winmac_metal: frame generation not asked for (WINMAC_METALFX_FG is %s; tools/macos/repro-native.sh and play-logged.sh set it to 1)\n",
                 fg && fg[0] ? fg : "unset");
     }
+}
+
+static void mfx_fg_init_once(void)
+{
+    mfx_fg_init_metalfx();
+    char why[256] = "";
+    rs_there = redstone_there(device, why, sizeof why);
+    if (!redstone_asked()) return;
+    // Of the two asked for at once, this one. Without its files, or without the Metal 4 presenter, MetalFX makes the pictures all the same.
+    mfx_fg_env = rs_there ? 3 : 1;
+    atomic_store(&rs_missing, !rs_there);
+    mfx_fg_enabled = mfx_fg_ok;
+    if (rs_there && mfx_fg_ok) {
+        rs_choose(&rs_choice, 1);
+        fprintf(stderr, "winmac_metal: AMD Redstone frame generation enabled (WINMAC_REDSTONE_FG)\n");
+    } else fprintf(stderr, "winmac_metal: WINMAC_REDSTONE_FG=1: %s\n",
+                   mfx_fg_ok ? why[0] ? why : "its files are not there" : "frame generation needs macOS 26 and a GPU that MetalFX offers it for");
 }
 
 // Read once, at the first present or temporal upscale.
@@ -1660,10 +1722,12 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         middle, 1 the top left corner, 2 the middle of the top), `inset` pixels in from the edges there.
 //   op 1: place `slot` shows nothing.
 //   op 2: option `slot` becomes `value`; `value` returns what it is now and `ok` whether this Mac has it.
-//         0: MetalFX frame interpolation (0 off, 1 on, 2 as WINMAC_METALFX_FG says);
+//         0: the pictures in between (0 none, 1 MetalFX's, 3 AMD Redstone's, 2 as WINMAC_METALFX_FG and WINMAC_REDSTONE_FG say);
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//   op 3: changes nothing; `value` returns who really makes the pictures in between, and why (fg-maker.h).
+#include "fg-maker.h"
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -1709,11 +1773,14 @@ static NTSTATUS panel(void *p)
             a->ok = 1;
         } else if (a->op == 2 && a->slot == 0) {
             mfx_fg_init();
-            int want = a->value == 2 ? mfx_fg_env : a->value != 0;
+            // 0 off, 1 MetalFX, 2 what the environment says, 3 AMD Redstone. The answer is what it is then.
+            int want = a->value == 2 ? mfx_fg_env : a->value == 3 && !rs_there ? 1 : (int)a->value;
+            atomic_store(&rs_missing, !rs_there && (a->value == 3 || (a->value == 2 && redstone_asked())));
             pthread_mutex_lock(&submit_lock);
-            int was = mfx_fg_enabled;
+            int was = mfx_fg_enabled, was_redstone = rs_choice.wanted;
             mfx_fg_enabled = want && mfx_fg_ok;
-            if (was != mfx_fg_enabled) {
+            rs_choose(&rs_choice, mfx_fg_enabled && want == 3);
+            if (was != mfx_fg_enabled || was_redstone != rs_choice.wanted) {
                 // A history starts over; turned off, the snapshots of the frame in hand are not used.
                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
@@ -1723,10 +1790,11 @@ static NTSTATUS panel(void *p)
                     mtl4_fg_project_release();
                     fg_project_release();
                 }
-                fprintf(stderr, "winmac_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
+                fprintf(stderr, "winmac_metal: %s frame %s (the settings)\n", rs_choice.wanted ? "AMD Redstone" : "MetalFX",
+                        mfx_fg_enabled ? "interpolation on" : "interpolation off");
             }
+            a->value = rs_choice.wanted ? 3 : mfx_fg_enabled;
             pthread_mutex_unlock(&submit_lock);
-            a->value = mfx_fg_enabled;
             a->ok = mfx_fg_ok;
         } else if (a->op == 2 && a->slot == 1) {
             fps_overlay_on = a->value == 2 ? fps_overlay_env() : a->value != 0;
@@ -1740,6 +1808,13 @@ static NTSTATUS panel(void *p)
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;
             a->value = fg_clean_on;
             a->ok = 1;
+        } else if (a->op == 2 && a->slot == 4) {
+            a->value = al_turn(a->value >= 2 ? -1 : (int)a->value) != 0;
+            a->ok = 1;
+        } else if (a->op == 3) {
+            mfx_fg_init();
+            a->value = fg_maker();
+            a->ok = mfx_fg_ok;
         }
     }
     return 0;
@@ -2092,239 +2167,7 @@ static u64 motion_request(id<MTLTexture> depthTexture, id<MTLTexture> motionText
     return wanted;
 }
 
-// Discord Rich Presence over Discord's local IPC Unix socket (ported from BareMetalVI).
-// Off by default; set WINMAC_DISCORD_RPC=1 to enable.
-// Override application ID with WINMAC_DISCORD_CLIENT_ID if desired.
-static const char *DISCORD_DEFAULT_CLIENT_ID = "1582337420421111902";
-static _Atomic int discord_rpc_running = 0;
-static _Atomic int discord_rpc_stop_flag = 0;
-static pthread_t discord_rpc_tid;
-
-static int discord_write_all(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return -1;
-        }
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-static int discord_read_exact(int fd, void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    while (len > 0) {
-        ssize_t n = recv(fd, p, len, 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return -1;
-        }
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-static int discord_write_frame(int fd, uint32_t opcode, const char *payload, size_t len)
-{
-    uint8_t hdr[8];
-    hdr[0] = (uint8_t)(opcode & 0xffu);
-    hdr[1] = (uint8_t)((opcode >> 8) & 0xffu);
-    hdr[2] = (uint8_t)((opcode >> 16) & 0xffu);
-    hdr[3] = (uint8_t)((opcode >> 24) & 0xffu);
-    uint32_t l32 = (uint32_t)len;
-    hdr[4] = (uint8_t)(l32 & 0xffu);
-    hdr[5] = (uint8_t)((l32 >> 8) & 0xffu);
-    hdr[6] = (uint8_t)((l32 >> 16) & 0xffu);
-    hdr[7] = (uint8_t)((l32 >> 24) & 0xffu);
-    if (discord_write_all(fd, hdr, sizeof(hdr)) < 0) return -1;
-    if (len > 0 && discord_write_all(fd, payload, len) < 0) return -1;
-    return 0;
-}
-
-static int discord_read_frame(int fd, uint32_t *op_out, char *buf, size_t cap, size_t *len_out)
-{
-    uint8_t hdr[8];
-    if (discord_read_exact(fd, hdr, sizeof(hdr)) < 0) return -1;
-    uint32_t op = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
-    uint32_t len = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
-    if (len > 1024u * 1024u) return -1;
-    size_t keep = len < cap ? len : cap;
-    if (keep > 0 && discord_read_exact(fd, buf, keep) < 0) return -1;
-    size_t rem = len - keep;
-    uint8_t drain[256];
-    while (rem > 0) {
-        size_t chunk = rem < sizeof(drain) ? rem : sizeof(drain);
-        if (discord_read_exact(fd, drain, chunk) < 0) return -1;
-        rem -= chunk;
-    }
-    if (op_out) *op_out = op;
-    if (len_out) *len_out = keep;
-    return 0;
-}
-
-static void discord_escape_json(const char *src, char *dst, size_t cap)
-{
-    size_t o = 0;
-    for (const char *p = src; p && *p && o + 2 < cap; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"' || c == '\\') { dst[o++] = '\\'; dst[o++] = (char)c; }
-        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
-        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
-        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
-        else if (c < 0x20) { dst[o++] = ' '; }
-        else { dst[o++] = (char)c; }
-    }
-    if (cap > 0) dst[o] = '\0';
-}
-
-static int discord_connect_socket(const char *path)
-{
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    struct timeval tv;
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    int nosig = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
-    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-static int discord_connect_and_handshake(const char *client_id)
-{
-    char darwin_tmp[PATH_MAX] = {0};
-    confstr(_CS_DARWIN_USER_TEMP_DIR, darwin_tmp, sizeof(darwin_tmp));
-    const char *dirs[5] = {
-        getenv("XDG_RUNTIME_DIR"),
-        getenv("TMPDIR"),
-        darwin_tmp[0] ? darwin_tmp : NULL,
-        "/tmp",
-        NULL
-    };
-    char cid_esc[128], hello[256], resp[1024];
-    discord_escape_json(client_id, cid_esc, sizeof(cid_esc));
-    int hlen = snprintf(hello, sizeof(hello), "{\"v\":1,\"client_id\":\"%s\"}", cid_esc);
-    if (hlen <= 0) return -1;
-
-    for (int d = 0; d < 4; d++) {
-        if (!dirs[d] || !dirs[d][0]) continue;
-        size_t dlen = strlen(dirs[d]);
-        const char *sep = (dlen > 0 && dirs[d][dlen - 1] == '/') ? "" : "/";
-        for (int i = 0; i < 10 && !atomic_load(&discord_rpc_stop_flag); i++) {
-            char path[PATH_MAX];
-            snprintf(path, sizeof(path), "%s%sdiscord-ipc-%d", dirs[d], sep, i);
-            int fd = discord_connect_socket(path);
-            if (fd < 0) continue;
-            uint32_t op = 0;
-            size_t rlen = 0;
-            if (discord_write_frame(fd, 0, hello, (size_t)hlen) == 0 &&
-                discord_read_frame(fd, &op, resp, sizeof(resp), &rlen) == 0 && op == 1) {
-                return fd;
-            }
-            close(fd);
-        }
-    }
-    return -1;
-}
-
-// Menus and loading screens usually stop submitting temporal scene frames.
-static _Atomic uint64_t discord_scene_ns;
-static int discord_playing(void)
-{
-    uint64_t last = atomic_load(&discord_scene_ns);
-    return last && now_ns() - last < 3000000000ULL;
-}
-
-static void *discord_rpc_loop(void *arg)
-{
-    (void)arg;
-    const char *env_cid = getenv("WINMAC_DISCORD_CLIENT_ID");
-    const char *client_id = (env_cid && env_cid[0]) ? env_cid : DISCORD_DEFAULT_CLIENT_ID;
-    long long start_epoch = (long long)time(NULL);
-    unsigned int pid = (unsigned int)getpid();
-    uint64_t nonce = 1;
-    int fd = -1;
-
-    while (!atomic_load(&discord_rpc_stop_flag)) {
-        if (fd < 0) {
-            fd = discord_connect_and_handshake(client_id);
-            if (fd >= 0) {
-                fprintf(stderr, "winmac_metal: Discord RPC connected (client_id=%s)\n", client_id);
-            }
-        }
-        int playing = discord_playing();
-        if (fd >= 0) {
-            char payload[768], resp[1024];
-            int plen = snprintf(payload, sizeof(payload),
-                "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%u,\"activity\":{\"details\":\"WinMac - %s\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"%llu\"}",
-                pid, playing ? "Playing" : "Menus", start_epoch, (unsigned long long)nonce++);
-            uint32_t op = 0;
-            size_t rlen = 0;
-            int ok = (plen > 0 && discord_write_frame(fd, 1, payload, (size_t)plen) == 0 &&
-                      discord_read_frame(fd, &op, resp, sizeof(resp), &rlen) == 0);
-            if (ok && op == 3) {
-                ok = (discord_write_frame(fd, 4, resp, rlen) == 0);
-            } else if (ok && op == 2) {
-                ok = 0;
-            }
-            if (!ok) {
-                close(fd);
-                fd = -1;
-            }
-        }
-        for (int i = 0; i < 60 && !atomic_load(&discord_rpc_stop_flag); i++) {
-            usleep(250000);
-            if (fd >= 0 && playing != discord_playing()) break;
-        }
-    }
-
-    if (fd >= 0) {
-        char clear[256];
-        int clen = snprintf(clear, sizeof(clear),
-            "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%u,\"activity\":null},\"nonce\":\"%llu\"}",
-            pid, (unsigned long long)nonce++);
-        if (clen > 0) discord_write_frame(fd, 1, clear, (size_t)clen);
-        discord_write_frame(fd, 2, "{}", 2);
-        close(fd);
-    }
-    return NULL;
-}
-
-static void discord_rpc_stop(void)
-{
-    if (!atomic_exchange(&discord_rpc_running, 0)) return;
-    atomic_store(&discord_rpc_stop_flag, 1);
-    pthread_join(discord_rpc_tid, NULL);
-}
-
-static void discord_rpc_start(void)
-{
-    const char *v = getenv("WINMAC_DISCORD_RPC");
-    if (!v || strcmp(v, "1") != 0) return;
-    if (atomic_exchange(&discord_rpc_running, 1)) return;
-    atomic_store(&discord_rpc_stop_flag, 0);
-    if (pthread_create(&discord_rpc_tid, NULL, discord_rpc_loop, NULL) != 0) {
-        atomic_store(&discord_rpc_running, 0);
-        return;
-    }
-    atexit(discord_rpc_stop);
-}
+#include "discord-status.h"
 
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
@@ -2352,6 +2195,7 @@ static NTSTATUS present(void *p)
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
+    al_presents(a->frame);
     atomic_store(&motion_window, a->frame + 1);
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
@@ -2369,21 +2213,31 @@ static NTSTATUS present(void *p)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
         // Three pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
-        BOOL triple = fg3_on() && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
+        BOOL triple = fg3_on() && mfx_fg_enabled && !rs_choice.wanted && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
+        if (!rs_presenting(mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on(), want_fg)) want_fg = 0;
+        // With AMD Redstone the window is asked when there is something to show in it; until then something else is drawn to (fg-late.h).
+        id<CAMetalDrawable> late_real = nil;
+        const BOOL late = !triple && rs_late_drawables(asked, want_fg, &late_real);
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
-        id<CAMetalDrawable> drawable_interp = want_fg && !triple ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> drawable_interp = want_fg && !triple && !late ? wr_next(layer) : nil;
         u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
-        id<CAMetalDrawable> drawable = triple ? nil : [layer nextDrawable];
+        id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : wr_next(layer);
         a->waited_ns = now_ns() - asked;
+        gg_back((asked + a->waited_ns) * 1e-9);
+        gg_ends("a present waits for something to draw to, all in all", asked * 1e-9);
         u64 real_ns = asked + a->waited_ns - before_real;
+        al_got(a->frame, asked, asked + a->waited_ns);
+        if (!late) rs_got_drawables(drawable_interp, a->waited_ns);
         if (!drawable && drawable_interp && fg_drawable_fallback()) {
             drawable = drawable_interp;
             drawable_interp = nil;
         }
         if (!drawable && set3 < 0) {
+            al_drop(a->frame);
+            atomic_store(&rs_gap, 1);
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
             if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
@@ -2427,7 +2281,9 @@ static NTSTATUS present(void *p)
         // waits and updates as they are encoded, so a command buffer must
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
+        const double asks = gg_begins();
         pthread_mutex_lock(&submit_lock);
+        gg_ends("a present waits for the lock", asks);
         if (set3 >= 0) {
             fg3_now = set3;
             fg3_sent = NO;
@@ -2445,6 +2301,11 @@ static NTSTATUS present(void *p)
             && !replay_request(a->frame) && !frame_levels_on()) {
             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
                                   pipeline, start, before_fg, before_real, real_ns)) {
+                return 0;
+            }
+            if (late) { // what it was to be drawn to is not one of the window's: this one is not shown
+                pthread_mutex_unlock(&submit_lock);
+                a->cpu_ns = now_ns() - start;
                 return 0;
             }
         }
@@ -2470,7 +2331,7 @@ static NTSTATUS present(void *p)
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
-            int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+            int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel) == 1; // 2: AMD Redstone's, which only the Metal 4 presenter can use
             if (fg_pass_capture_enabled()) {
                 if (!has_snap && src && pipeline) has_snap = fg_pass_capture_m3(src);
                 fg_pass_reset_frame();
@@ -3134,6 +2995,9 @@ static _Atomic u64 tex_heap_free_gen = 1;
 #include "view-pool.h"
 
 static void conc_drop(u64 handle);
+static void rq_top_forget(u64 handle); // ray-queue.h, as the next two
+static void rq_program(NSString *json);
+static void rq_pipeline(id pipeline);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
@@ -3141,6 +3005,7 @@ static NTSTATUS release_handle(void *p)
     conc_drop(a->handle);
     (void)ps_take(a->handle);
     alias_forget(a->handle);
+    rq_top_forget(a->handle);
     shadowRelease(a->handle);
     pass_reuse_release(a->handle);
     @autoreleasepool {
@@ -3639,6 +3504,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
         }
     }
     ir_inflight_release(key, owns_inflight);
+    rq_program(reflected);
 
     if (json) *json = reflected;
     NSError *error = nil;
@@ -3886,6 +3752,7 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
+        rq_pipeline(pipeline);
         const char *conc_list = getenv("WINMAC_METAL_CONCURRENT_PIPES");
         const char *shadow = a->len == 3860 && a->threads_x == 8 && a->threads_y == 8 &&
                              a->threads_z == 1 ? getenv("WINMAC_SHADOW_26") : NULL;
@@ -3984,6 +3851,8 @@ static void mtl4_fill_color_attachments(MTL4RenderPipelineColorAttachmentDescrip
 #include "wire-overlay.h"
 #include "cones-smooth.h"
 #include "character-graph.h"
+#include "cloud-motion.h"
+#include "grid-corners.h"
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -3992,7 +3861,9 @@ static NTSTATUS make_graphics(void *p)
     // WINMAC_METAL_BOUNDS_FOR names render programs too: every stage of this pipeline keeps its bounds checks.
     keep_bounds = (a->kind & KEEP_BOUNDS) != 0;
     int wire = (a->kind & WIRE_OVERLAY) != 0;
-    a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY | KEEP_BOUNDS);
+    const int apart = (a->kind & GRID_APART) != 0;
+    a->kind &= ~(ONLY_CACHED | WIRE_OVERLAY | KEEP_BOUNDS | GRID_APART);
+    const NSUInteger amplify = gc_may(apart, a->kind) && [device supportsVertexAmplificationCount:2] ? 2 : 1;      // grid-corners.h
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
@@ -4095,6 +3966,7 @@ static NTSTATUS make_graphics(void *p)
                         d4.rasterizationEnabled = YES;
                         d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                         if (vdesc) d4.vertexDescriptor = vdesc;
+                        if (amplify > 1) d4.maxVertexAmplificationCount = amplify;
                         pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
@@ -4122,6 +3994,7 @@ static NTSTATUS make_graphics(void *p)
                     d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                     d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                     if (vdesc) d.vertexDescriptor = vdesc;
+                    if (amplify > 1) d.maxVertexAmplificationCount = amplify;
                     if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_RENDER)) {
                         d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_RENDER];
                         pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -4476,6 +4349,7 @@ enum {
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
     K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
     K_WIRE_RESOLVE = 45, // WINMAC_WIRE_OVERLAY (wire-overlay.h)
+    K_CLOUD_MOTION = 47, // WINMAC_CLOUD_MOTION (cloud-motion.h): where the title's clouds were, the light they let through (textures of one size)
     K_RAIN_RESOLVE = 48, // WINMAC_RAIN_LAYER (wire-overlay.h)
     K_SMOOTH_CONES = 49, // cones-smooth.h
     K_CHARACTER_GRAPH = 51, // character-graph.h
@@ -5779,7 +5653,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+struct submit_args { u64 stream, words, ok, serial, bad, waited; };
 struct wait_args { u64 serial, timeout_ms, done; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
@@ -6014,6 +5888,7 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    al_takes(a->waited);
     if (mtl4_cmd_active()) return submit_mtl4(a);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
@@ -6691,6 +6566,26 @@ static NTSTATUS submit(void *p)
                     : rain_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
                 break;
             }
+            case K_CLOUD_MOTION: {
+                // WINMAC_CLOUD_MOTION (cloud-motion.h): where the title's clouds were, kept for this picture's upscale.
+                if (len != 3) { ok = 0; break; }
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLTexture> cloud_mv = o[0] ? OBJ(o[0]) : nil, cloud_light = o[1] ? OBJ(o[1]) : nil;
+                id<MTLTexture> kept = cloud_keep_in(cloud_mv, cloud_light, cb_retain);
+                if (!kept) break;
+                COMPUTE
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                RESET_COMPUTE_CACHE();
+                [compute setComputePipelineState:cloud_pso[CLOUD_KEEP]];
+                [compute setTexture:cloud_mv atIndex:0];
+                [compute setTexture:cloud_light atIndex:1];
+                [compute setTexture:kept atIndex:2];
+                [compute dispatchThreadgroups:MTLSizeMake((kept.width + 7) / 8, (kept.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                compute_dirty = 0;
+                cloud_lies = now_ns();
+                break;
+            }
             case K_SPATIAL_UPSCALE: {
                 if (len != 7) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
@@ -6795,6 +6690,28 @@ static NTSTATUS submit(void *p)
                 if (color_view != color_tex) {
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     [cb_retain addObject:color_view];
+                }
+                // WINMAC_CLOUD_MOTION: the clouds of this picture over the title's motion, for all that follows here (cloud-motion.h).
+                if (umode == 0) {
+                    if (cloud_lies && !cb_retain) cb_retain = [NSMutableArray new];
+                    struct cloud_args ca;
+                    id<MTLTexture> laid = cloud_lay_in(&ca, depth_tex, motion_tex, in_w, in_h, mvx, mvy, cam_near, uflags, cb_retain);
+                    if (laid) {
+                        COMPUTE
+                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        RESET_COMPUTE_CACHE();
+                        [compute setComputePipelineState:cloud_lay_pso(depth_tex)];
+                        [compute setTexture:motion_tex atIndex:0];
+                        [compute setTexture:depth_tex atIndex:1];
+                        [compute setTexture:cloud_kept atIndex:2];
+                        [compute setTexture:laid atIndex:3];
+                        [compute setBytes:&ca length:sizeof(ca) atIndex:0];
+                        [compute dispatchThreadgroups:MTLSizeMake((in_w + 7) / 8, (in_h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        compute_dirty = 0;
+                        motion_tex = laid;
+                    }
+                    cloud_picture(laid != nil);
                 }
                 int did_mfx = 0;
                 // Prefer MetalFX Temporal when depth & motion vectors are supplied.
@@ -9280,6 +9197,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     memory_writable,
     release_batch,
     alias_named,
+    anti_lag,
 };
 OBJC
 /usr/bin/clang -include "$out/winmac-family.h" -arch "$clang_arch" "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
@@ -9293,12 +9211,15 @@ nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_uni
 mv -f "$so_tmp" "$so"
 
 if [ "$clang_arch" = x86_64 ]; then
+    # This one only prepares shaders and shows no pictures.
+    /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -fvisibility=hidden -Wall \
+        -x objective-c -c "$bridge/redstone-none.h" -o "$tmp_dir/redstone-native.o"
     /usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
         -iquote "$(dirname "$0")/../metal/frame-replay" \
         -iquote "$(dirname "$0")/../metal/bridge" \
         -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
         -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-        -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+        -I"$(dirname "$0")/../.." -x none "$tmp_dir/redstone-native.o" -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
     codesign -s - -f "$dylib" 2>/dev/null
     nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
 else

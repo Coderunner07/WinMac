@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 44;
+pub(crate) const ABI: u64 = 47;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +62,20 @@ pub(crate) enum Call {
     MemoryWritable = 31,
     ReleaseBatch = 32,
     AliasNamed = 33,
+    AntiLag = 34,
+}
+
+/// `anti_lag`'s (index 34, [`crate::anti_lag::Told`]), all times in ns. `tick`: until the clock's tick, below 0 once it is
+/// over. `apart` 0: there is none.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct AntiLagArgs {
+    pub(crate) what: u64,
+    pub(crate) picture: u64,
+    pub(crate) ago: u64,
+    pub(crate) tick: i64,
+    pub(crate) apart: u64,
+    pub(crate) slack: u64,
 }
 
 /// Entry 26 (`archive_stats`): binary archive and Metal 4 / Metal 3 compiler summary.
@@ -425,6 +439,9 @@ pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
 /// Set in `Call::Pipeline`'s `kind`: converted with bounds checks where `WINMAC_METAL_BOUNDS` leaves them out
 /// (tools/metal/bridge/kept-bounds.h). A library built before refuses the kind.
 pub(crate) const KEEP_BOUNDS: u64 = 1 << 36;
+/// `GraphicsArgs::kind` flag: its drawings may go side by side, each to a layer of its own (`crate::grid_corners::apart`,
+/// tools/metal/bridge/grid-corners.h).
+pub(crate) const GRID_APART: u64 = 1 << 37;
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
@@ -529,6 +546,8 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// `WINMAC_ANTI_LAG`: for so long it stood in the queue (ns, 0 without it).
+    pub(crate) waited: u64,
 }
 
 #[repr(C)]

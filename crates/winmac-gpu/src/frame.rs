@@ -20,6 +20,7 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -210,6 +211,14 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     (tick, wait)
 }
 
+/// When the last tick was that a wait for the flip took, and how far apart they are.
+fn flip_tick() -> Option<(Instant, Duration)> {
+    let clock = clock();
+    let c = clock.as_ref()?;
+    let ticks = last(FLIP).load(Ordering::Relaxed).checked_sub(c.first)?;
+    Some((c.start + c.interval.checked_mul(ticks.try_into().ok()?)?, c.interval))
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// The title passes. Ticks are absolute (start plus whole intervals), so
@@ -227,6 +236,12 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
+    if kind == FLIP
+        && crate::anti_lag::on()
+        && let Some((tick, apart)) = flip_tick()
+    {
+        crate::anti_lag::waits(tick, apart);
+    }
     let hr = if wait > limit {
         crate::pause::sleep_exact(limit);
         TIMEOUT
@@ -245,6 +260,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::anti_lag::begins(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -386,7 +402,6 @@ mod tests {
         // The title's loop (the clock is global, so in the same test): an
         // origin poll that times out (and starts the frame), then a
         // blocking flip wait. Each flip takes its own tick.
-        const FLIP: u32 = 2;
         // 50 ms ticks: a thread woken 15-30 ms late on a busy host (seen with
         // 5 ms ticks) still makes its tick.
         assert_eq!(set_interval(null, null, 50_000, 3, 0), S_OK);

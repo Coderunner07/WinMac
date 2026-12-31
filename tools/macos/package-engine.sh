@@ -53,6 +53,10 @@ fresh() {
 # metal-bridge.sh builds the speaker bridge under its usual name only, so both go where a build from source has them.
 fresh target/metal || sh tools/macos/metal-bridge.sh target/metal "$mingw" >/dev/null
 fresh target/metal-speaker-trial || sh tools/macos/metal-bridge.sh target/metal-speaker-trial "$mingw" --speaker-trial >/dev/null
+# A bridge whose AMD Redstone does not build is made without it and only says so. Nobody would see that in a package.
+for name in metal metal-speaker-trial; do
+    grep -aq "AMD Redstone's networks are not opened on the Neural Engine" "target/$name/x86_64-unix/winmac_metal.so" || fail "target/$name was built without AMD Redstone: see what tools/macos/metal-bridge.sh says"
+done
 
 mkdir -p target/engine-assets
 stage=$(mktemp -d "$root/target/engine-stage.XXXXXX")

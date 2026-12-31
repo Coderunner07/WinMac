@@ -555,6 +555,8 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
 pub(crate) struct MetalSlot {
     recording: std::cell::UnsafeCell<Option<Recording>>,
     published: std::sync::Mutex<Vec<Arc<Segment>>>,
+    /// When the title closed it ([`newly_recorded`]).
+    closed: std::sync::Mutex<crate::anti_lag::Closed>,
 }
 
 // SAFETY: D3D12 guarantees an open command list has one exclusive recording
@@ -567,6 +569,7 @@ impl MetalSlot {
         Self {
             recording: std::cell::UnsafeCell::new(None),
             published: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::Mutex::new(None),
         }
     }
 
@@ -1784,6 +1787,21 @@ impl Recording {
         if layer { self.pass_rain.push(kept) } else { self.pass_wires.push(kept) }
     }
 
+    /// `WINMAC_GRID_CORNERS`: after a draw of `p` without a geometry program, which `emit` recorded, the same at the four
+    /// corners of a cell, where it sorts into cells (`crate::grid_corners`). Call right after the draw.
+    #[inline]
+    fn draw_corners(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
+        if !p.corners || self.viewports.is_empty() {
+            return;
+        }
+        for (x, y) in crate::grid_corners::CORNERS {
+            self.current.stream.viewports(&crate::metal::rain_layer::moved(&self.viewports, x, y));
+            emit(&mut self.current.stream);
+        }
+        // The next draw sets the title's own again (and gets a layer of its own, tools/metal/bridge/grid-corners.h).
+        self.pass_vp_dirty = true;
+    }
+
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
@@ -2133,6 +2151,41 @@ impl Recording {
         self.current.keep.push(depth);
     }
 
+    /// `WINMAC_CLOUD_MOTION`: right behind the program that lays the title's clouds over the picture, where they were in the
+    /// picture before and the light they let through, both as that program has just read them, go to the library for this
+    /// picture's upscale (`crate::cloud_motion`). Later in the picture their memory may be another texture's.
+    fn cloud_motion(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::cloud_motion::{holds_light, holds_motion, place, said};
+        use crate::descriptor::View;
+        use crate::metal::texture::kind;
+        let Some(place) = place() else { return };
+        let Some((shader, _)) = p.stages.first() else { return };
+        if !shader.hash.starts_with(&place.program) {
+            return;
+        }
+        // The first level of the 2D texture its table holds there, in the format the title reads it in.
+        let read = |offset: u32| -> Option<(Arc<MetalTexture>, Handle, u64)> {
+            let Some(Root::Table(table)) = self.roots[1].get(usize::from(place.slot)) else { return None };
+            let pin = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let placed = crate::descriptor::host::placed_texture(&pin);
+            let &View::Shader(resource, words) = placed.as_ref().unwrap_or(&pin) else { return None };
+            let t = (resource != 0).then(|| crate::metal::texture::texture(resource as This)).flatten()?;
+            let asked = words.map_or(0, |w| format::pixel(crate::resource::pc_format(w[0])));
+            let as_read = if asked == format::mtl::INVALID { t.format } else { asked };
+            let view = (t.kind == kind::TWO).then(|| t.view((as_read, kind::TWO, 0, 1, 0, 1, 0))).flatten()?;
+            Some((t, view.handle, as_read))
+        };
+        let (motion, light) = (read(place.motion), read(place.light));
+        let good = matches!((&motion, &light), (Some((m, _, mf)), Some((l, _, lf)))
+            if holds_motion(*mf) && holds_light(*lf) && (m.width, m.height) == (l.width, l.height));
+        let told = |of: &Option<(Arc<MetalTexture>, Handle, u64)>| of.as_ref().map(|(t, _, format)| (t.width, t.height, *format));
+        said(good, told(&motion), told(&light));
+        if let (true, Some((m, m_view, _)), Some((l, l_view, _))) = (good, motion, light) {
+            self.current.stream.cloud_motion(m_view, l_view);
+            self.current.keep.extend([m, l]);
+        }
+    }
+
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// the alpha lighting's spatial filter (`WINMAC_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -2313,8 +2366,18 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     });
     // SAFETY: called from the list's own methods; publishes closed segments
     // under the mutex for cross-thread queue submission (`segments()`).
-    unsafe { &*this.cast::<List>() }.metal.publish(done);
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.publish(done);
+    *list.metal.closed.lock().unwrap_or_else(|e| e.into_inner()) = crate::anti_lag::closes();
     crate::object::S_OK
+}
+
+/// When the title closed the list and by which thread, for [`crate::anti_lag`]; `None` where it is handed over again
+/// without having been recorded anew.
+pub(crate) fn newly_recorded(this: This) -> crate::anti_lag::Closed {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.closed.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
@@ -2589,6 +2652,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                     if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
+                    r.draw_corners(p, &emit);
                 }
             }
         }
@@ -2629,6 +2693,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
+                    r.draw_corners(p, &emit);
                 }
             }
         }
@@ -2644,6 +2709,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             if !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
             }
+            r.draw_corners(p, &emit);
         }
     });
 }
@@ -3050,6 +3116,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.ambient(p);
         r.smooth_cones(p);
         r.alpha_light(p);
+        r.cloud_motion(p);
     });
 }
 
@@ -4315,6 +4382,7 @@ impl Recording {
             self.ambient(p);
             self.smooth_cones(p);
             self.alpha_light(p);
+            self.cloud_motion(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
@@ -4467,6 +4535,7 @@ impl Recording {
         }
         if geometry.is_none() {
             self.keep_draw(p, &emit, layer);
+            self.draw_corners(p, &emit);
         }
         true
     }

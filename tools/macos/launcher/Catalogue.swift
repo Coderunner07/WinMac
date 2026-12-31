@@ -135,7 +135,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     private static let pictureKeys = ["WINMAC_OUTPUT", "WINMAC_UPSCALER_MODE", "WINMAC_FIDELITYFX_METALFX", "RAYS", "WINMAC_COMPUTE_PACK",
-                                  "WINMAC_BVH_BRANCH", "RAYS_PLUS", "WINMAC_METALFX_FG", "WINMAC_METALFX_FG_CLEAN", "WINMAC_CONSOLE",
+                                  "WINMAC_BVH_BRANCH", "RAYS_PLUS", "WINMAC_METALFX_FG", "WINMAC_REDSTONE_NEURAL", "WINMAC_FG_PICTURES", "WINMAC_METALFX_FG_CLEAN",
+                                  "WINMAC_CONSOLE",
                                   "WINMAC_HDR", "WINMAC_HDR_SCENE_WHITE", "WINMAC_HDR_SHADOWS", "WINMAC_METAL_ASPECT_16_9", "WINMAC_METAL_PRESENT_FILTER", "WINMAC_METAL_RETINA"]
     private static let gameKeys = ["WINMAC_SKIP_INTRO", "WINMAC_SETTINGS_MENU", "WINMAC_METAL_FPS_OVERLAY", "WINMAC_METAL_HUD_SCALE", "WINMAC_APP", "WINMAC_METAL_QUIT_KEY"]
     private static let speedKeys = ["WINMAC_WINE_RUNTIME", "WINMAC_SET", "WINMAC_PREWARM"]
@@ -175,6 +176,7 @@ extension Settings {
     /// Why the game would not get this switch with the settings as they are, or nil when it does.
     func blocked(_ key: String) -> String? {
         if ignoredOverrides.contains(key) { return "Hardware rays decides this one, so your value is left out." }
+        if key == "WINMAC_REDSTONE_FG" { return "Choose AMD Redstone as Frame generation instead." }
         if PadOptions.keys.contains(key) {
             // The DualSense dialog says where an option is in the dialog. Here every option is in one list.
             return padDisabledReason(key)?.replacingOccurrences(of: #" (above|under [^.]*)\.$"#, with: ".", options: .regularExpression)
@@ -190,6 +192,7 @@ extension Settings {
             return hardwareRays ? "Hardware rays turns this on by itself." : "Works when Lighting is set to Hybrid."
         }
         if key == wineRuntime.id { return "Needs macOS 27." }
+        if key == redstoneNeural.id || key == redstonePictures.id { return inactiveReason(key) }
         if key.hasPrefix("WINMAC_METALFX_FG") {
             if !Self.frameGeneration { return "Needs macOS 26." }
             return values["WINMAC_METALFX_FG"] == "0" ? "Turn on Frame generation first." : "Needs FSR 4 or MetalFX temporal as the upscaler."

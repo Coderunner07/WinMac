@@ -55,6 +55,7 @@ static id<MTLTexture> mtl4_proj_res_d, mtl4_proj_res_m;
 // still inside MetalFX's temporal scaler. The present's wait ran out exactly 4.0 s after its commit, and the scaler then
 // finished within 2 to 14 ms: each kept the other from going on. With the present held back there is no wait on the GPU
 // for the scaler to meet. The event is still waited for there, so the order is the same; it has only happened already.
+#include "failed-pictures.h"
 static int present_when_done(void)
 {
     static int on = -1;
@@ -68,7 +69,8 @@ static int present_when_done(void)
 
 // Runs `show` on a thread of its own once `ev` has reached `value`, one after the other in the order asked for. After
 // `limit_s` seconds it runs all the same, as a present did before.
-static void present_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void (^show)(void)) API_AVAILABLE(macos(12.0))
+static _Atomic int present_line_has; // so many of these are not shown yet
+static dispatch_queue_t present_line(void)
 {
     static dispatch_queue_t line;
     static dispatch_once_t once;
@@ -76,11 +78,17 @@ static void present_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void 
         line = dispatch_queue_create("winmac.present", dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     });
-    dispatch_async(line, ^{
+    return line;
+}
+static void present_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void (^show)(void)) API_AVAILABLE(macos(12.0))
+{
+    atomic_fetch_add(&present_line_has, 1);
+    dispatch_async(present_line(), ^{
         @autoreleasepool {
             [ev waitUntilSignaledValue:value timeoutMS:(u64)limit_s * 1000ull];
             show();
         }
+        atomic_fetch_sub(&present_line_has, 1);
     });
 }
 
@@ -158,9 +166,26 @@ static void mtl4_detach_disp_residency(void)
     }
 }
 
+// What the fault map (fault-map.h) cannot find in our own residency set. submit_lock is held for a moment: these change under it.
+static void mtl4_fx_others(NSMutableArray *things, NSMutableArray *names)
+{
+    if (@available(macOS 26.0, *)) {
+        pthread_mutex_lock(&submit_lock);
+        id const window = fx4_scaler, title = mfx4_temporal;
+        NSMutableArray *const between = [NSMutableArray new];
+        for (int i = 0; i < MFX_FG_CACHE_CAP; i++) if (mfx_fg4_cache[i].interp) [between addObject:mfx_fg4_cache[i].interp];
+        pthread_mutex_unlock(&submit_lock);
+        fm_theirs(window, "the window's MetalFX scaler", things, names);
+        fm_theirs(title, "MetalFX' temporal scaler", things, names);
+        for (id x in between) fm_theirs(x, "MetalFX' frame interpolator", things, names);
+        fm_theirs(layer.residencySet, "the window's own pictures", things, names);
+    }
+}
 static void mtl4_fx_init(void)
 {
     if (!device) return;
+    fm_others = mtl4_fx_others;
+    wr_more = tp_line;
     const char *e = getenv("WINMAC_MTL4_FX");
     if (e && !strcmp(e, "0")) return;
     if (@available(macOS 26.0, *)) {
@@ -592,7 +617,7 @@ static int fg_pass_capture_mtl4(
         }
         dispatch_semaphore_signal(csem);
     }];
-    [q4 commit:&cb_cap4 count:1 options:copts];
+    qg_hand_main(q4, cb_cap4, copts);
     mtl4_last_on_m3 = 0;
 
     fg_pass_populate_snap_meta(t, rev);
@@ -605,6 +630,7 @@ static int fg_pass_capture_mtl4(
 #include "fg-overlay.h"
 #include "hdr-picture.h"
 #include "hdr-hud.h"
+#include "fg-redstone.h"
 
 // With fg_project_second set for this call (the settle step only) `dst` is the picture at one third of the way and that one
 // the picture at two thirds; else `dst` is the middle one.
@@ -1003,8 +1029,41 @@ static BOOL present_mtl4_body_impl(
     void (^show_real)(void) = nil;
     int disp_bail_hold = 0;
 
+    // Stage 1 for AMD Redstone (fg-redstone.h): the picture is kept. Its order for the network comes behind the handoff below.
+    struct rs_turn rs = {0};
+    const int snap_kind = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
+    if (rs_choice.wanted && mfx_fg_enabled && snap_kind) {
+        const int ready = rs_decide(src, fg_snap_w, fg_snap_h, a->pq != 0);
+        if (snap_kind == 2) {
+            atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
+            if (ready && pipeline && !rs_leaving && rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, split, layered, a->pq != 0, frame_id, q4)) {
+                fg_snap_w = fg_snap_h = 0;
+                rs.asks = YES;
+            }
+        }
+    }
+    if (!rs.asks && rs_busy()) {
+        // One without the network behind pictures that are still in the line. It is kept as well: it is shown in its turn, and the title may draw
+        // to its own texture again before that. And MetalFX has no turn yet: its way has waits between the queues, which must not meet the line.
+        atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
+        rs_taken = src && pipeline ? rs_place_soon() : -1;
+        if (rs_taken >= 0) rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, NO, NO, a->pq != 0, frame_id, q4);
+    }
+    if (rs.ours) {
+        present_src = rs.real;
+        made_overlay[0] = real_overlay = rs.overlay;
+        rs_lined = YES;
+    }
+    static BOOL rs_was; // the picture before was Redstone's
+    if (!rs.asks) {
+        rs_forget();
+        // What MetalFX has of the pictures before is old.
+        if (rs_was) { atomic_store_explicit(&fg_prev_ready, 0, memory_order_release); fg_need_reset = 1; }
+    }
+    rs_was = rs.asks;
+
     // Stage 1: offscreen FG interpolation / seeding on q4 (never blocks q4 on drawables).
-    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok, 0)) {
+    if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && !rs.ours, 0)) {
         int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
         if (fg_pass_capture_enabled()) {
             if (!has_snap && src && pipeline) has_snap = fg_pass_capture_mtl4(src, q4, frame_id);
@@ -1129,7 +1188,7 @@ static BOOL present_mtl4_body_impl(
                         }
                         if (slots_ok) {
                             if (mtl4_disp_done_val > 0) {
-                                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                                qg_wait(QG_MAIN, q4, mtl4_disp_ev, mtl4_disp_done_val);
                                 mtl4_disp_done_val = 0;
                             }
                             os_unfair_lock_lock(&residency_lock);
@@ -1324,8 +1383,10 @@ static BOOL present_mtl4_body_impl(
                             uint32_t fg_qgen = m4q_epoch(M4Q_MAIN);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
                             u64 fg_commit_ns = now_ns();
+                            al_sends(frame_id, 0);
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
+                                al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
                                 mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -1339,7 +1400,7 @@ static BOOL present_mtl4_body_impl(
                                 free(fg_gtr_copy);
                                 dispatch_semaphore_signal(fgsem);
                             }];
-                            [q4 commit:&cb_fg4 count:1 options:fgopts];
+                            qg_hand_main(q4, cb_fg4, fgopts);
                             mtl4_last_on_m3 = 0;
 
                             u64 fg_seq = ++fg_interp_count;
@@ -1407,19 +1468,19 @@ static BOOL present_mtl4_body_impl(
         }
     }
     // Not after WINMAC_METALFX_FG_HITCH_SKIP's shorter hold: that frame was made and the history is the picture shown.
-    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
+    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold && !rs.ours) {
         fg_drop_projection();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;
     }
 
-    if (mfx_fg_enabled && !fg_disp_ready) fg_made_note(FG_MADE_NONE);
+    if (mfx_fg_enabled && !fg_disp_ready && !rs.ours) fg_made_note(FG_MADE_NONE); // (Redstone tells its own, rs_tell)
 
     if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
         int seed_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
         if (mtl4_wait_sem(mtl4_pres_sem[seed_slot], "present_fg_seed")) {
             if (mtl4_disp_done_val > 0) {
-                [q4 waitForEvent:mtl4_disp_ev value:mtl4_disp_done_val];
+                qg_wait(QG_MAIN, q4, mtl4_disp_ev, mtl4_disp_done_val);
                 mtl4_disp_done_val = 0;
             }
             os_unfair_lock_lock(&residency_lock);
@@ -1467,25 +1528,56 @@ static BOOL present_mtl4_body_impl(
                 }
                 dispatch_semaphore_signal(ssem);
             }];
-            [q4 commit:&cb_seed4 count:1 options:sopts];
+            qg_hand_main(q4, cb_seed4, sopts);
             mtl4_last_on_m3 = 0;
         }
     }
 
-    if (!made_overlay[0]) fg_overlay_frame = 0;
+    if (!made_overlay[0] || rs.ours) fg_overlay_frame = 0;
 
     // Stage 2: cross-queue handoff from q4 (render + FG compute) to dq4 (display queue).
     u64 handoff_val = ++mtl4_xval;
-    [q4 signalEvent:mtl4_xev value:handoff_val];
+    qg_tell(QG_MAIN, q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
-    const int in_turn = present_when_done();
+    // So is a picture of Redstone's, and one that comes behind it while the line still has something to show.
+    // With WINMAC_WINDOW_HOLD both wait for the screen as well, on a line of their own (window-reuse.h).
+    const int by_line = present_when_done() || rs.ours || rs_busy(), holds = !by_line && set3 < 0 && wr_hold() >= 0, in_turn = by_line || holds;
     void (^show_made)(id<MTL4CommandQueue>) = nil;
+    void (^leave_made)(void) = nil; // or this, when it is not shown after all
+    void (^show_soon)(id<MTL4CommandQueue>) = nil, (^leave_soon)(void) = nil; // the same of one that waits for no network
+    if (rs.asks) {
+        const double writes = gg_begins();
+        rs_order(&rs, handoff_val, drawable, frame_id, rs_called);
+        gg_ends("Redstone's orders are written", writes);
+    }
+    if (rs.ours) {
+        if (rs.n) {
+            disp_settled = YES; // drawn as it is, like the title's own (what else would mend it: see fg-redstone.h)
+            fg_paced_real = 1;
+            fg_pace_dt = disp_half_dt = rs.gap;
+        }
+        os_unfair_lock_lock(&residency_lock);
+        drain_pending_residency();
+        if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
+        os_unfair_lock_unlock(&residency_lock);
+    }
+    // A made picture of Redstone's may never go to its queue, and then nobody would tell the screen's fence for it.
+    id<MTLFence> made_fence = rs.job ? [device newFence] : mtl4_disp_fence;
     if (!in_turn) [dq4 waitForEvent:mtl4_xev value:handoff_val];
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
     int made_shown = 0;
-    if (fg_disp_ready && itex) for (int made_i = 0; made_i < (disp_out2 ? 2 : 1); made_i++) {
-        if (made_i) {
+    __block BOOL made_lost = NO; // its drawing failed, and it is not shown
+    if (rs.ours ? rs.n > 0 : fg_disp_ready && itex) for (int made_i = 0; made_i < (rs.ours ? rs.n : disp_out2 ? 2 : 1); made_i++) {
+        if (rs.ours) {
+            disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
+            if (!mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_redstone_disp")) {
+                if (fl_is(rs.made[made_i].to)) [(WinMacLate *)(id)rs.made[made_i].to leftOut];
+                continue;
+            }
+            disp_out_c = rs.made[made_i].t;
+            itex = rs.made[made_i].to.texture;
+        } else if (made_i) {
             disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
             if (!mtl4_wait_sem(mtl4_pres_sem[disp_ip_slot], "present_fg_disp")) break;
             disp_out_c = disp_out2;
@@ -1500,6 +1592,8 @@ static BOOL present_mtl4_body_impl(
         if (disp_cur_c) [disp_i_retain addObject:disp_cur_c];
         if (disp_prev_c) [disp_i_retain addObject:disp_prev_c];
         if (split && src) [disp_i_retain addObject:src];
+        if (rs.hold) [disp_i_retain addObject:rs.hold];
+        if (made_fence) [disp_i_retain addObject:made_fence];
 
         [ialloc reset];
         [cb_i4 beginCommandBufferWithAllocator:ialloc];
@@ -1515,16 +1609,17 @@ static BOOL present_mtl4_body_impl(
             if (residency_dirty) { pace_residency(residency); if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
             os_unfair_lock_unlock(&residency_lock);
             id<MTL4ComputeCommandEncoder> sbc = [cb_i4 computeCommandEncoder];
-            if (mtl4_disp_fence_armed) [sbc waitForFence:mtl4_disp_fence beforeEncoderStages:MTLStageBlit];
+            if (rs.job) [sbc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+            else if (mtl4_disp_fence_armed) [sbc waitForFence:mtl4_disp_fence beforeEncoderStages:MTLStageBlit];
             [sbc copyFromTexture:disp_out_c toTexture:fx4_in];
-            [sbc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageBlit];
+            [sbc updateFence:made_fence afterEncoderStages:MTLStageBlit];
             [sbc endEncoding];
             id<MTL4FXSpatialScaler> ss4 = (id<MTL4FXSpatialScaler>)fx4_scaler;
             ss4.colorTexture = fx4_in;
             ss4.outputTexture = fx4_out;
             ss4.inputContentWidth = fx4_iw;
             ss4.inputContentHeight = fx4_ih;
-            ss4.fence = mtl4_disp_fence;
+            ss4.fence = made_fence;
             [ss4 encodeToCommandBuffer:cb_i4];
             ss4.colorTexture = nil; ss4.outputTexture = nil;
         }
@@ -1583,7 +1678,7 @@ static BOOL present_mtl4_body_impl(
         [at_f setTexture:(iscaled ?: disp_out_c).gpuResourceID atIndex:0];
         [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         if (a->overlay && overlay_pipeline) {
-            id<MTLTexture> ov = made_overlay[made_i] ?: OBJ(a->overlay);
+            id<MTLTexture> ov = (rs.ours ? rs.overlay : made_overlay[made_i]) ?: OBJ(a->overlay);
             if (ov) [disp_i_retain addObject:ov];
             [ienc setRenderPipelineState:over_pipe];
             [at_f setTexture:ov.gpuResourceID atIndex:0];
@@ -1600,7 +1695,7 @@ static BOOL present_mtl4_body_impl(
             }
         }
         mtl4_draw_panels(ienc, at_v, at_f, iubuf, &iuused, iviewport, disp_i_retain, &disp_i_unres);
-        if (iscaled) {
+        if (iscaled && !rs.job) {
             [ienc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];
             mtl4_disp_fence_armed = 1;
         }
@@ -1612,18 +1707,27 @@ static BOOL present_mtl4_body_impl(
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
         __block u64 interp_commit_ns = now_ns();
         fg3_writes(writes);
+        id<CAMetalDrawable> made = rs.ours ? rs.made[made_i].to : drawable_interp;
+        const BOOL of_window = made && !fl_is(made);
+        __block WinMacDrawn *idrawn = nil; // failed-pictures.h
+        __block u64 iput = 0; // window-reuse.h
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
-            fg3_written(writes, fb.error != nil);
+            NSError *const wrong = FP_ERROR(fb);
+            fl_is_drawn(made, !wrong);
+            if (of_window) fp_drawn(idrawn, !wrong);
+            wr_begins(iput, wrong ? 0 : fb.GPUStartTime);
+            fg3_written(writes, wrong != nil);
+            al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !wrong);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
-            if (fb.error) {
+            if (wrong) {
                 if (error_word) atomic_fetch_add(error_word, 1);
-                mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
+                mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, wrong);
             }
             dispatch_semaphore_signal(isem);
         }];
-        if (set3 < 0 && !disp_bail_hold && spacing_enabled()) {
+        if (set3 < 0 && !disp_bail_hold && spacing_enabled() && !rs.ahead && !rs_late) {
             static BOOL was_spaced;
             if (disp_reset_fg) spacing_state = (SpacingGate){0};
             spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
@@ -1635,31 +1739,61 @@ static BOOL present_mtl4_body_impl(
                 fg_pace_dt = disp_half_dt;
             }
         }
-        if (before_fg && set3 < 0) pace_display(drawable_interp, frame_id, 1);
-        id<CAMetalDrawable> made = drawable_interp;
+        if (before_fg && set3 < 0 && drawable_interp) pace_display(drawable_interp, frame_id, 1);
+        const u64 made_number = rs.ours ? rs.made[made_i].number : 0;
+        const BOOL timed = rs.ahead || rs_late, of_redstone = rs.ours;
+        const double made_when = rs.ours ? rs.made[made_i].at : 0;
         void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
             interp_commit_ns = now_ns();
             idisp_gen = m4q_epoch(M4Q_SCREEN);
-            if (made) [to waitForDrawable:made];
+            if (made_number) [to waitForEvent:rs_event value:made_number]; // over: the line waited for it
+            if (of_window) [to waitForDrawable:made];
+            al_sends(frame_id, 0);
+            if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
+            if (of_window) { idrawn = fp_watches(); iput = wr_goes(made); }
             [to commit:&cb_i4 count:1 options:iopts];
-            if (made) [to signalDrawable:made];
-            const double when = made && in_turn ? on_step_show(made, frame_id) : 0;
-            if (when > 0) [made presentAtTime:when];
-            else [made present];
+            if (of_window) [to signalDrawable:made];
+            const double when = made_when > 0 ? made_when : made && by_line && !timed ? on_step_show(made, frame_id) : 0;
+            void (^const names)(void) = ^{
+                if (when > 0) [made presentAtTime:when];
+                else [made present];
+            };
+            if (of_window) fp_shows(idrawn, names, ^{ made_lost = YES; });
+            else names();
+            if (of_redstone && !fl_counts(made)) atomic_fetch_add(&rs_seen, 1); // (one that may still be left out is counted by who shows it)
         };
         void (^show_first)(id<MTL4CommandQueue>) = show_made;
-        if (in_turn) show_made = show_first ? ^(id<MTL4CommandQueue> to) { show_first(to); show_it(to); } : show_it;
+        const BOOL is_soon = rs.quick && !made_i;
+        if (is_soon) show_soon = show_it;
+        else if (in_turn) show_made = show_first ? ^(id<MTL4CommandQueue> to) { show_first(to); show_it(to); } : show_it;
         else show_it(dq4);
-        fg_note_shown();
+        if (rs.ours) {
+            void (^leave_first)(void) = leave_made;
+            void (^leave_it)(void) = ^{
+                if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
+                dispatch_semaphore_signal(isem);
+                if (!of_window) [(WinMacLate *)(id)made leftOut];
+            };
+            if (is_soon) leave_soon = leave_it;
+            else leave_made = leave_first ? ^{ leave_first(); leave_it(); } : leave_it;
+        } else fg_note_shown();
         made_shown++;
-    } else if (fg_disp_ready) {
+    } else if (fg_disp_ready && !rs.ours) {
         dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
     }
 
     // Stage 3b: real frame drawable blit on dedicated display queue dq4.
     int rp_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
     if (!mtl4_wait_sem(mtl4_pres_sem[rp_slot], "present_real")) {
-        if (show_made)
+        void (^none)(void) = leave_made ?: ^{ };
+        if (rs.ahead) {
+            rn_send(present_line(), rs.ahead, leave_soon ? ^(BOOL well) { (void)well; leave_soon(); } : nil, none, none, ^(BOOL behind) { (void)behind; });
+        } else if (rs.job) {
+            rs.job->made = none;
+            rs.job->left = none;
+            rs.job->real = ^(BOOL behind) { (void)behind; };
+            rl_send(present_line(), rs.job);
+        } else if (show_made)
             present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
                 pthread_mutex_lock(&m4q_screen_commit);
                 id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
@@ -1678,6 +1812,7 @@ static BOOL present_mtl4_body_impl(
     size_t ruused = 0;
     NSMutableArray *real_retain = [NSMutableArray new];
     if (present_src) [real_retain addObject:present_src];
+    if (rs.hold) [real_retain addObject:rs.hold];
     [ralloc reset];
     [cb_r4 beginCommandBufferWithAllocator:ralloc];
 
@@ -1697,6 +1832,8 @@ static BOOL present_mtl4_body_impl(
         os_unfair_lock_unlock(&residency_lock);
         id<MTL4ComputeCommandEncoder> fbc = [cb_r4 computeCommandEncoder];
         if (mtl4_disp_fence_armed) [fbc waitForFence:mtl4_disp_fence beforeEncoderStages:MTLStageBlit];
+        // The made picture ahead of this one, or of the last ones, tells that fence nothing and uses the same scaler.
+        if (rs_choice.wanted) [fbc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [fbc copyFromTexture:plane toTexture:fx4_in];
         [fbc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageBlit];
         [fbc endEncoding];
@@ -1784,15 +1921,28 @@ static BOOL present_mtl4_body_impl(
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     __block u64 real_commit_ns = now_ns();
     fg3_writes(writes);
+    rp_end bare_ends = rs.ours && !rs.job ? rs_bare(drawable, frame_id, rs_called) : nil; // no made one was wanted: the plan hears how the window does
+    const int first_order = rs_late && fl_first();
+    const BOOL to_window = drawable && !fl_is(drawable);
+    __block WinMacDrawn *rdrawn = nil;
+    __block u64 rput = 0, title_nr = 0;
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
+        NSError *const wrong = FP_ERROR(fb);
+        fl_is_drawn(drawable, !wrong);
+        if (to_window) fp_drawn(rdrawn, !wrong);
+        wr_begins(rput, wrong ? 0 : fb.GPUStartTime);
+        if (title_nr) tp_reads(title_nr, wrong ? 0 : fb.GPUEndTime);
+        if (first_order) fl_begun(fb.GPUStartTime);
+        if (bare_ends) bare_ends(fb.GPUStartTime, wrong ? 0 : fb.GPUEndTime);
         defer_unresident_drain(real_defer_unres);
-        fg3_written(writes, fb.error != nil);
+        fg3_written(writes, wrong != nil);
+        al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !wrong);
         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (real_unres) { for (id<MTLAllocation> al in real_unres) unresident(al); }
-        if (fb.error) {
+        if (wrong) {
             if (error_word) atomic_fetch_add(error_word, 1);
-            mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
+            mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, wrong);
         }
         dispatch_semaphore_signal(rsem);
     }];
@@ -1806,17 +1956,74 @@ static BOOL present_mtl4_body_impl(
     }
     if (before_fg && set3 < 0) pace_display(drawable, frame_id, 0);
     u64 disp_done = ++mtl4_disp_val;
-    mtl4_disp_done_val = disp_done;
+    // The next picture of Redstone's has places of its own that nobody reads any more, so the title's queue waits for nothing (redstone-line.h).
+    if (!rs.ours) mtl4_disp_done_val = disp_done;
+    // The window reads the title's own texture, and nothing had the title's queue wait for that (title-pictures.h). With MetalFX it does, ahead of the next pair.
+    if (src) {
+        const int direct = !rs.ours && present_src == src;
+        const u64 needs = tp_presents((u64)(uintptr_t)(__bridge void *)src, disp_done, direct, &title_nr);
+        if (needs && tp_guards() && !fg_disp_ready && set3 < 0) qg_wait(QG_MAIN, q4, mtl4_disp_ev, needs);
+    }
+    // Redstone's pictures may have their times, and what comes behind one may not overtake it (fg-redstone-neural.h).
+    const double real_when = rs.n || rs.real_at > 0 ? rs.real_at : set3 < 0 && rs_choice.wanted && !fg_paced_real ? rn_alone(0.004) : 0;
+    __block BOOL alone = NO; // the made picture that was to go ahead of it did not
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
-        if (drawable) [to waitForDrawable:drawable];
+        if (to_window) [to waitForDrawable:drawable];
+        al_sends(frame_id, 1);
+        if (drawable && al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
+        if (to_window) { rdrawn = fp_watches(); rput = wr_goes(drawable); }
         [to commit:&cb_r4 count:1 options:ropts];
-        if (drawable) [to signalDrawable:drawable];
+        if (to_window) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
-        if (show_real) show_real();
-        else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
-        else [drawable present];
+        const BOOL by_itself = alone;
+        void (^const names)(void) = ^{
+            if (real_when > 0) [drawable presentAtTime:real_when];
+            else if (by_itself || made_lost) [drawable present]; // nothing to keep a distance from
+            else if (show_real) show_real();
+            else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
+            else [drawable present];
+        };
+        if (to_window) fp_shows(rdrawn, names, nil);
+        else names();
     };
-    if (in_turn) {
+    if (rs.job) {
+        // The line has the title's picture, the network's order and both presents, each in its turn.
+        void (^on_screen)(void (^)(id<MTL4CommandQueue>)) = ^(void (^what)(id<MTL4CommandQueue>)) {
+            pthread_mutex_lock(&m4q_screen_commit);
+            id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
+            [to waitForEvent:mtl4_xev value:handoff_val];
+            what(to);
+            pthread_mutex_unlock(&m4q_screen_commit);
+        };
+        void (^made)(void) = ^{ if (show_made) on_screen(show_made); };
+        void (^left)(void) = ^{ if (leave_made) leave_made(); };
+        void (^real)(BOOL) = ^(BOOL behind) {
+            alone = !behind;
+            rdisp_gen = m4q_epoch(M4Q_SCREEN);
+            real_commit_ns = now_ns();
+            on_screen(show);
+        };
+        if (rs.ahead) rn_send(present_line(), rs.ahead, show_soon ? ^(BOOL well) { if (well) on_screen(show_soon); else leave_soon(); } : nil, made, left, real);
+        else {
+            rs.job->made = made;
+            rs.job->left = left;
+            rs.job->real = real;
+            rl_send(present_line(), rs.job);
+        }
+    } else if (holds) {
+        void (^const hands)(void (^)(id<MTL4CommandQueue>)) = ^(void (^what)(id<MTL4CommandQueue>)) {
+            pthread_mutex_lock(&m4q_screen_commit);
+            id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue; // as it is now: a fault may have replaced it since
+            [to waitForEvent:mtl4_xev value:handoff_val];
+            what(to);
+            pthread_mutex_unlock(&m4q_screen_commit);
+        };
+        wr_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), drawable_interp, show_made ? ^{ hands(show_made); } : nil, drawable, ^{
+            rdisp_gen = m4q_epoch(M4Q_SCREEN);
+            real_commit_ns = now_ns();
+            hands(show);
+        });
+    } else if (in_turn) {
         present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
             // The queue as it is now: a fault may have replaced it since.
             pthread_mutex_lock(&m4q_screen_commit);
@@ -1852,8 +2059,11 @@ static BOOL present_mtl4_body(
     u64 start, u64 before_fg, u64 before_real, u64 real_ns)
 {
     if (@available(macOS 26.0, *)) {
-        return present_mtl4_body_impl(a, drawable, drawable_interp, target, fit, viewport,
-                                      pipeline, start, before_fg, before_real, real_ns);
+        const double begins = gg_begins();
+        const BOOL is = present_mtl4_body_impl(a, drawable, drawable_interp, target, fit, viewport,
+                                               pipeline, start, before_fg, before_real, real_ns);
+        gg_ends("a present has the lock", begins);
+        return is;
     }
     return NO;
 }
@@ -1863,6 +2073,9 @@ static BOOL present_mtl4_body(
 static int mtl4_fx_enabled(void) { return 0; }
 static id mtl4_make_temporal_scaler(struct mfx_temporal_key key) { (void)key; return nil; }
 static void mtl4_fx_init(void) {}
+static int rs_presenting(int mine, int want) { (void)mine; return want; }
+static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real) { (void)asked; (void)want; (void)real; return NO; }
+static void rs_got_drawables(id<CAMetalDrawable> made, u64 held) { (void)made; (void)held; }
 static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,

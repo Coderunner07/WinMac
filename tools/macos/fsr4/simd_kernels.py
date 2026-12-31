@@ -3,7 +3,7 @@ from pathlib import Path
 
 
 def patch(source, sources, out):
-    """`source`: the port's fsr411_runtime.h; writes what it now includes to `out`. Apple family 9 runs it; WINMAC_FSR4_KERNELS=winmac or =port names one on any family."""
+    """`source`: the port's fsr411_runtime.h; writes what it now includes to `out`. build.sh's winmac_own_kernels says when they run: on Apple family 9, or where WINMAC_FSR4_KERNELS or WINMAC_FSR4_WAYS (`kernels`) asks."""
     sources, out = Path(sources), Path(out)
     kernels = (sources / "simd_kernels.metal").read_text()
     if ')KERNELS"' in kernels:
@@ -17,10 +17,7 @@ def patch(source, sources, out):
         ('#include "fsr411_simd_weights.h"\n',
          '#include "fsr411_simd_weights.h"\n#include "simd_epilogue.h"\n#include "winmac_simd_kernels.h"\n'),
         ("        NSString *source=[NSString stringWithContentsOfFile:ns(sourcePath) encoding:NSUTF8StringEncoding error:nil];\n",
-         """        const char *whose=std::getenv("WINMAC_FSR4_KERNELS");
-        // Measured on an M4 Pro (Apple family 9) only: families 7 and 8 keep the port's until asked (`winmac`).
-        const bool ownKernels=useSimd && !s.neuralTileSize
-            && (whose && *whose ? !std::strcmp(whose,"winmac") : [device_ supportsFamily:MTLGPUFamilyApple9]);
+         """        const bool ownKernels=useSimd && !s.neuralTileSize && winmac_own_kernels(device_, s.modelLite);
         NSString *source=ownKernels ? @(kWinMacSimdKernels)
             : [NSString stringWithContentsOfFile:ns(sourcePath) encoding:NSUTF8StringEncoding error:nil];
 """),

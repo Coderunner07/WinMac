@@ -361,6 +361,171 @@ struct LauncherTests {
         return bytes
     }
 
+    /// Frame generation is off, MetalFX or AMD Redstone. The files are stand-ins: nothing of AMD's, no download, no GPU.
+    static func redstone(_ repo: URL, _ temp: URL, _ exe: URL, _ stub: URL, _ run: (Process) throws -> String) throws {
+        let fm = FileManager.default
+        let before = (Settings.frameGeneration, Settings.arm64Supported, Settings.neuralEngine)
+        defer { (Settings.frameGeneration, Settings.arm64Supported, Settings.neuralEngine) = before }
+        (Settings.frameGeneration, Settings.arm64Supported, Settings.neuralEngine) = (true, true, true)
+        let fg = "WINMAC_METALFX_FG", rs = "WINMAC_REDSTONE_FG", neural = "WINMAC_REDSTONE_NEURAL"
+        precondition(generatedFrames.choices.map(\.1) == ["Off", "MetalFX", "AMD Redstone"])
+
+        // Through the launch script: what a saved On and Off meant stays, and a choice made here beats F10's (the last word).
+        try """
+        #!/bin/bash
+        echo "$WINMAC_METALFX_FG/${WINMAC_REDSTONE_FG:-}/$WINMAC_METALFX_FG_EXPLICIT/${WINMAC_REDSTONE_NEURAL:-}/${WINMAC_REDSTONE_ROOT:-}"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        let folder = temp.appendingPathComponent("AMD's files")
+        var s = Settings(exe: exe.path, folder: temp.path)
+        s.extra["WINMAC_REDSTONE_ROOT"] = folder.path
+        for (saved, expected) in [(nil, "1///"), ("1", "1//1/"), ("0", "0//1/"), ("3", "1/1/1/")] as [(String?, String)] {
+            s.values[fg] = saved
+            s = try LaunchProfile().restore(JSONEncoder().encode(s))
+            precondition(s.values[fg] == saved)
+            let sent = try run(s.process(root: repo))
+            precondition(sent == expected + "/" + folder.path + "\n", "\(saved ?? "default"): \(sent)")
+        }
+        precondition(s.command.contains("WINMAC_REDSTONE_FG='1'"))
+        // Only where frames are generated at all.
+        s.values[upscaler.id] = "spatial"
+        precondition(s.environment[fg] == nil && s.environment[rs] == nil)
+        s.values[upscaler.id] = nil
+        // The switch set by hand before there was a menu for it becomes the choice of the menu.
+        var byHand = Settings()
+        byHand.extra = [rs: "1", neural: "0"]
+        byHand = try LaunchProfile().restore(JSONEncoder().encode(byHand))
+        precondition(byHand.values == [fg: "3", neural: "0"] && byHand.extra.isEmpty)
+        byHand.extra[rs] = "1"
+        byHand.values[fg] = "1"
+        precondition(byHand.environment[rs] == nil && byHand.decider(rs)?.id == fg, "the menu decides")
+
+        // The Neural Engine's option: with AMD Redstone, Native ARM64 Wine and an M3 or newer.
+        precondition(s.inactiveReason(neural) == "Needs Native ARM64 Wine. Change Wine runtime first.")
+        precondition(s.neuralSize == nil)
+        s.values[wineRuntime.id] = "arm64-fex"
+        precondition(s.inactiveReason(neural) == nil && s.environment[neural] == nil && s.neuralSize == "1920x1080")
+        s.values[neural] = "0"
+        precondition(s.environment[neural] == "0")
+        Settings.neuralEngine = false
+        precondition(s.inactiveReason(neural) == "Needs an M3 or newer." && s.environment[neural] == nil && s.neuralSize == nil)
+        Settings.neuralEngine = true
+        s.values[fg] = nil
+        precondition(s.inactiveReason(neural) == nil && s.environment[neural] == "0", "AMD Redstone may be chosen with F10")
+        s.values[fg] = "1"
+        precondition(s.inactiveReason(neural) == "Set Frame generation to AMD Redstone first." && s.environment[neural] == nil)
+        s.values = [fg: "3", wineRuntime.id: "arm64-fex"]
+
+        // The menu and the texts say what will run. AMD Redstone is the default where the Neural Engine can do its work.
+        precondition(s.redstoneByDefault && s.frameGenerationLabel("1", "MetalFX", redstone: .missing) == "MetalFX")
+        for (key, value) in [(wineRuntime.id, nil), (neural, "0"), ("WINMAC_OUTPUT", "1152x720")] as [(String, String?)] {
+            var other = s
+            other.values[key] = value
+            precondition(!other.redstoneByDefault && other.frameGenerationLabel("1", "MetalFX", redstone: .ready) == "MetalFX (default)", key)
+            precondition(other.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone", key)
+        }
+        Settings.neuralEngine = false
+        precondition(!s.redstoneByDefault, "an M1 or M2")
+        Settings.neuralEngine = true
+        precondition(s.defaultNote(.ready, neural: .ready) == nil && s.defaultNote(.missing, neural: nil)?.button == "Install…")
+        precondition(s.defaultNote(.ready, neural: .missing)?.button == "Prepare…" && s.defaultNote(.ready, neural: .failed)?.text.contains("MetalFX makes the frames") == true)
+        // Two frames for one unless somebody chooses more, and those are called experimental.
+        precondition(redstonePictures.defaultLabel == "2× (default)" && redstonePictures.choices.map(\.0) == ["3", "4"]
+                     && redstonePictures.choices.allSatisfy { $0.1.contains("(experimental)") })
+        for (chosen, sent) in [(nil, nil), ("3", "3"), ("4", "4")] as [(String?, String?)] {
+            s.values[redstonePictures.id] = chosen
+            precondition(s.inactiveReason(redstonePictures.id) == nil && s.environment[redstonePictures.id] == sent)
+        }
+        s.values[redstonePictures.id] = nil
+        precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .missing) == "AMD Redstone (not installed)")
+        precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone (default)")
+        precondition(s.frameGenerationLabel("0", "Off", redstone: .missing) == "Off")
+        precondition(Settings.redstoneNote(.ready) == nil && Settings.redstoneNote(.missing)?.text.contains("MetalFX makes the frames") == true)
+        precondition(s.frameGenerationHint(redstone: .missing, chosen: true).hasPrefix("AMD Redstone is not installed"))
+        precondition(s.frameGenerationHint(redstone: .missing, chosen: false).hasSuffix("install it on Setup → AMD Redstone."))
+        precondition(s.frameGenerationHint(redstone: .ready, chosen: true) == generatedFrames.hint)
+        s.values["WINMAC_OUTPUT"] = "1152x720"
+        precondition(s.frameGenerationHint(redstone: .ready, chosen: true).hasPrefix("At 1152 × 720 MetalFX makes the frames") && s.neuralSize == nil)
+        s.values["WINMAC_OUTPUT"] = "2304x1440"
+        precondition(s.neuralHint(.missing).hasPrefix("Not prepared for 2304 × 1440 yet") && s.neuralHint(.ready) == redstoneNeural.hint)
+        // The sizes are the converter's own, without the one the bridge refuses.
+        let layout = try String(contentsOfFile: "tools/macos/redstone/layout.py", encoding: .utf8)
+        let sizes = layout[layout.range(of: "DISPLAYS = (")!.upperBound..<layout.range(of: "\nRENDER = ")!.lowerBound]
+            .components(separatedBy: "(").compactMap { part -> String? in
+                let n = part.split { !$0.isNumber }.compactMap { Int($0) }
+                return n.count == 2 ? "\(n[0])x\(n[1])" : nil
+            }
+        precondition(Set(sizes) == Settings.redstoneSizes, "\(sizes)")
+        for (size, _) in quick.first(where: { $0.id == "WINMAC_OUTPUT" })!.choices {
+            precondition(Settings.redstoneSizes.contains(size), size)
+        }
+
+        // The files at a glance, and install.sh's own answer. A stand-in for the script writes down what it was asked.
+        let script = repo.appendingPathComponent("tools/macos/redstone/install.sh"), asked = temp.appendingPathComponent("asked")
+        try fm.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func answer(_ check: Int, neural: Int = 0, install: Int = 0) throws {
+            try? fm.removeItem(at: asked)
+            try """
+            [ -f ./setup.sh ] || exit 9
+            echo "$WINMAC_REDSTONE_ROOT|$*" >> "$(dirname "$WINMAC_REDSTONE_ROOT")/asked"
+            case "$1" in --check) exit \(check) ;; --neural-ready|--neural) exit \(neural) ;; *) echo "redstone: x"; exit \(install) ;; esac
+            """.write(to: script, atomically: true, encoding: .utf8)
+        }
+        func questions() -> [String] {
+            ((try? String(contentsOf: asked, encoding: .utf8)) ?? "").split(separator: "\n").map { $0.replacingOccurrences(of: folder.path + "|", with: "") }
+        }
+        try answer(0)
+        precondition(s.redstoneFolder.path == folder.path && s.redstoneCheck(root: repo) == (.missing, nil) && questions().isEmpty, "nothing is started without files")
+        try fm.createDirectory(at: folder.appendingPathComponent("amd"), withIntermediateDirectories: true)
+        try Data().write(to: folder.appendingPathComponent("amd/model.bin"))
+        precondition(s.redstoneGlance() == .broken)
+        let note = folder.appendingPathComponent("redstone.json")
+        try #"{"v": 1, "tested": {}}"#.write(to: note, atomically: true, encoding: .utf8)
+        precondition(s.redstoneGlance() == .broken)
+        try #"{"v": 1, "tested": {"ok": true}}"#.write(to: note, atomically: true, encoding: .utf8)
+        precondition(s.redstoneGlance() == .ready)
+        precondition(s.redstoneCheck(root: repo) == (.ready, .ready) && questions() == ["--check", "--neural-ready 2304x1440"], "\(questions())")
+        try answer(0, neural: 1)
+        precondition(s.redstoneCheck(root: repo) == (.ready, .missing))
+        try answer(0, neural: 2)
+        precondition(s.redstoneCheck(root: repo) == (.ready, .failed))
+        try answer(3)
+        precondition(s.redstoneCheck(root: repo) == (.outdated, nil) && questions() == ["--check"])
+        try answer(4)
+        precondition(s.redstoneCheck(root: repo) == (.broken, nil))
+        try answer(1)
+        precondition(s.redstoneCheck(root: repo).state == .ready, "without the command line tools the files speak")
+
+        // Installing asks nothing itself: the panel did. The Neural Engine follows where it is used, and may fail.
+        try answer(0, neural: 2)
+        _ = try run(s.redstoneInstall(root: repo, state: .missing))
+        precondition(questions() == ["--yes", "--neural 2304x1440"], "\(questions())")
+        s.values[neural] = "0"
+        try answer(0)
+        _ = try run(s.redstoneInstall(root: repo, state: .outdated))
+        precondition(questions() == ["--yes"], "\(questions())")
+        try answer(0)
+        _ = try run(s.redstoneInstall(root: repo, state: .ready))
+        precondition(questions() == ["--from \(folder.path) --yes"], "\(questions())")
+        s.values[neural] = nil
+        try answer(0, install: 1)
+        let failed = s.redstoneInstall(root: repo, state: .missing)
+        failed.standardOutput = FileHandle.nullDevice
+        try failed.run()
+        failed.waitUntilExit()
+        precondition(failed.terminationStatus == 1 && questions() == ["--yes"], "a failed install stops there")
+
+        // The words of the panel follow those of setup.py and install.sh.
+        let setup = try ["setup.py", "install.sh"].map { try String(contentsOfFile: "tools/macos/redstone/" + $0, encoding: .utf8) }.joined()
+        for (theirs, _) in Settings.redstoneSteps + Settings.redstoneFailures { precondition(setup.contains(theirs), theirs) }
+        precondition(setup.contains("do not run on the Neural Engine"))
+        precondition(Settings.redstoneStep(log: "") == "Starting")
+        precondition(Settings.redstoneStep(log: "redstone: loading AMD's file (37 MB)\nredstone: converting AMD's model and programs for Metal\nredstone: other\n") == "Converting it for this Mac")
+        precondition(Settings.redstoneFailure(log: "redstone: loading AMD's file (37 MB)\nredstone: a.dll could not be loaded (curl: 6). Try again later.\n")?.contains("internet connection") == true)
+        precondition(Settings.redstoneFailure(log: "")?.contains("The log says more") == true)
+        precondition(Settings.redstoneFailure(log: "redstone: both networks do not run on the Neural Engine of this Mac: x\n") == nil)
+        print("AMD Redstone choice and setup passed")
+    }
+
     static func main() throws {
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
@@ -717,6 +882,17 @@ struct LauncherTests {
         try fm.removeItem(at: runtime.appendingPathComponent("build"))
         precondition(!Settings.fsrInstalled(root: repo))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        // What the install measured on this chip takes the place of the general hint. Another chip's numbers do not.
+        precondition(Settings.fsrCost(root: repo, chip: "Apple M1") == nil)
+        try #"{"chip": "Apple M1", "metalfx": {"fsr4_ms": 6.04, "metalfx_ms": 1.5}}"#
+            .write(to: repo.appendingPathComponent("target/metal-fsr4/fsr4-ways.json"), atomically: true, encoding: .utf8)
+        precondition(Settings.fsrCost(root: repo, chip: "Apple M2") == nil)
+        let fsrCost = Settings.fsrCost(root: repo, chip: "Apple M1")
+        precondition(fsrCost?.contains("FSR 4 Lite takes 6.0 ms of GPU time a frame, MetalFX temporal 1.5 ms") == true)
+        precondition(settings.upscalerHint(fsrInstalled: true, fsrCost: fsrCost) == upscaler.hint)
+        Settings.fsrNative = false
+        precondition(settings.upscalerHint(fsrInstalled: true, fsrCost: fsrCost) == upscaler.hint + fsrCost!)
+        Settings.fsrNative = true
         // The reduced-grid choices need the port's v4.7 release: an install of v3.2 lists them as needing a reinstall.
         precondition(!Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true, reducedGrid: false).hasSuffix("(reinstall FSR 4)"))
@@ -745,6 +921,7 @@ struct LauncherTests {
         """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
         let fsrInstall = try run(Settings.fsrProcess(root: repo))
         precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
+        try redstone(repo, temp, exe, stub, run)
         // Optional Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS,
         // Rosetta 2 stays the default on macOS 27+, and selecting CrossArch or FEX translates
         // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR while preserving FSR 4 support.

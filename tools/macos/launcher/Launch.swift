@@ -19,6 +19,8 @@ struct Option: Identifiable {
         case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
         case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
+        case "WINMAC_REDSTONE_NEURAL": "Automatic (default)"
+        case "WINMAC_FG_PICTURES": "2× (default)"
         default: "Default"
         }
     }
@@ -52,10 +54,21 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|fsr4-lite-rg:FSR 4 Lite, reduced grid|fsr4-full-rg:FSR 4.1.1 full, reduced grid|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
     "FSR 4 needs its optional component (Setup → FSR 4 upscaler → Install). Above 1920 × 1080 only FSR 4 Lite runs, and a component installed before 20 Dec 2026 must be installed again for it. Otherwise MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
+// "3" is the launcher's own value, the number F10 has for it too: the game gets frame generation with WINMAC_REDSTONE_FG
+// (tools/macos/redstone). Unset leaves it to F10, and without a choice there AMD Redstone makes them where
+// `redstoneByDefault` says so, else MetalFX. A choice made here beats the one saved with F10.
+let generatedFrames = Option("METALFX_FG", "Frame generation", "0:Off|1:MetalFX|3:AMD Redstone",
+    "Adds a made frame between two drawn ones, so motion looks smoother. AMD Redstone makes the frames with AMD’s network. It is the default with Native ARM64 Wine on an M3 or newer, where the Neural Engine does the work: moving edges are cleaner, and input takes a few milliseconds longer. MetalFX is Apple’s way and the default everywhere else. It also steps in where AMD Redstone cannot. Needs macOS 26, and FSR 4 or MetalFX temporal as the upscaler.")
+let redstoneNeural = Option("REDSTONE_NEURAL", "Neural Engine for Redstone", "0:Off",
+    "Automatic lets the Neural Engine do AMD Redstone’s network, so the graphics chip has less to do. It needs Native ARM64 Wine and an M3 or newer, and is prepared for one output size at a time on Setup → AMD Redstone. Otherwise the graphics chip does all of it.")
+let redstonePictures = Option("FG_PICTURES", "Frame multiplier", "3:Up to 3× (experimental)|4:Up to 4× (experimental)",
+    "How many frames AMD Redstone may show for each drawn one. 2× is the default and the smoothest. 3× and 4× are experimental: they need a 120 Hz screen, frames are spaced less evenly, and input takes longer. The game itself gets no faster. MetalFX always makes one frame between two.")
 let display = [
     renderQuality,
     upscaler,
-    Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
+    generatedFrames,
+    redstoneNeural,
+    redstonePictures,
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
@@ -402,6 +415,12 @@ struct Settings: Codable {
         }
     }
 
+    /// The two switches of AMD Redstone, set by hand under All switches, become the options that decide them.
+    mutating func migrateRedstone() {
+        if extra.removeValue(forKey: "WINMAC_REDSTONE_FG") == "1" { values[generatedFrames.id] = "3" }
+        if let old = extra.removeValue(forKey: redstoneNeural.id), old == "0" { values[redstoneNeural.id] = old }
+    }
+
     static func validCustomKey(_ name: String) -> Bool {
         name.hasPrefix("WINMAC_") && name.utf8.count > 7 && name.utf8.dropFirst(7).allSatisfy {
             (65...90).contains($0) || (48...57).contains($0) || $0 == 95
@@ -435,15 +454,31 @@ struct Settings: Codable {
             .appendingPathComponent("src/fsr41x/fsr41x_reduced_grid.h").path)
     }
 
-    func upscalerHint(fsrInstalled: Bool) -> String {
+    func upscalerHint(fsrInstalled: Bool, fsrCost: String? = nil) -> String {
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
+        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : fsrCost ?? Self.fsrSlowerHint) }
         return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
             + "To use FSR 4, which keeps thin details steady in motion, install it on Setup → FSR 4 upscaler."
     }
 
     /// Said on M1 to M4, where FSR 4 is the default as on M5 and costs more.
     static let fsrSlowerHint = " On M1 to M4 FSR 4 costs more GPU time than on M5: choose MetalFX temporal if the frame rate matters more."
+
+    /// The same with this Mac's own numbers, where the FSR 4 install measured them (tools/macos/fsr4/tune.sh writes the
+    /// file beside the bridge). Nil without them, or if they are from another chip.
+    static func fsrCost(root: URL, chip: String? = nil) -> String? {
+        var size = 0
+        sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0)
+        var name = [CChar](repeating: 0, count: size + 1)
+        sysctlbyname("machdep.cpu.brand_string", &name, &size, nil, 0)
+        guard let data = try? Data(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-ways.json")),
+              let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              result["chip"] as? String == chip ?? String(cString: name),
+              let times = result["metalfx"] as? [String: Any],
+              let fsr = times["fsr4_ms"] as? Double, let metalfx = times["metalfx_ms"] as? Double, fsr > metalfx else { return nil }
+        return String(format: " Measured on this Mac from 1280 × 720 to 1920 × 1080: FSR 4 Lite takes %.1f ms of GPU time a frame, MetalFX temporal %.1f ms. Choose MetalFX temporal if the frame rate matters more.",
+                      locale: Locale(identifier: "en_US_POSIX"), fsr, metalfx)
+    }
 
     /// Native ARM64 Wine requires macOS 27 (for Apple's cross-architecture-support entitlement).
     /// A variable so that the launcher test covers both cases on any Mac.
@@ -561,6 +596,13 @@ struct Settings: Codable {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
+        // Left to F10, AMD Redstone may still be chosen in the game, and the launch script allows the Neural Engine then too.
+        if !options.contains(where: { $0.id == generatedFrames.id }) || !["3", nil].contains(values[generatedFrames.id]) || !neuralPossible {
+            options.removeAll { $0.id == redstoneNeural.id }
+        }
+        if !options.contains(where: { $0.id == generatedFrames.id }) || !["3", nil].contains(values[generatedFrames.id]) {
+            options.removeAll { $0.id == redstonePictures.id }
+        }
         return options
     }
 
@@ -579,6 +621,13 @@ struct Settings: Codable {
             }
             return "Turn on \(name("WINMAC_METALFX_FG")) first."
         }
+        if id == redstonePictures.id { return "Set \(generatedFrames.name) to AMD Redstone first." }
+        if id == redstoneNeural.id {
+            if !["3", nil].contains(values[generatedFrames.id]) || !active.contains(where: { $0.id == generatedFrames.id }) {
+                return "Set \(generatedFrames.name) to AMD Redstone first."
+            }
+            return Self.neuralEngine ? "Needs Native ARM64 Wine. Change \(wineRuntime.name) first." : "Needs an M3 or newer."
+        }
         if xboxLayout && ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains(id) { return "The Xbox control layout decides this one." }
         if compute.contains(where: { $0.id == id }) { return "Set \(name("RAYS")) to Compute rays first." }
         if hybrid.contains(where: { $0.id == id }) { return "Set \(name("RAYS")) to Hybrid first." }
@@ -590,6 +639,7 @@ struct Settings: Codable {
     func decider(_ key: String) -> Option? {
         if ignoredOverrides.contains(key) { return allOptions.first { $0.id == "RAYS" } }
         if fsrMode != nil && ["WINMAC_FSR4", "WINMAC_FSR4_MODE"].contains(key) { return upscaler }
+        if key == "WINMAC_REDSTONE_FG" { return generatedFrames }
         if arm64Translator != nil && ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"].contains(key) { return wineRuntime }
         return nil
     }
@@ -618,6 +668,12 @@ struct Settings: Codable {
             result[upscaler.id] = "temporal"
             result["WINMAC_FSR4"] = "412"
             result["WINMAC_FSR4_MODE"] = mode
+        }
+        // AMD Redstone takes MetalFX's place in frame generation, and MetalFX steps in where it cannot.
+        result.removeValue(forKey: "WINMAC_REDSTONE_FG")
+        if result[generatedFrames.id] == "3" {
+            result[generatedFrames.id] = "1"
+            result["WINMAC_REDSTONE_FG"] = "1"
         }
         // A look saved on a bigger Mac runs as plain Series X where it isn't offered.
         if result["WINMAC_CONSOLE"] == "ps5-pro" {
@@ -790,7 +846,9 @@ struct Settings: Codable {
               fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
         let built = min(dll, so)
         for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
-                       "tools/macos/fsr4/simd_kernels.py", "tools/metal/fsr4/simd_kernels.metal",
+                       "tools/macos/fsr4/simd_kernels.py", "tools/macos/fsr4/ways.py", "tools/macos/fsr4/ways_text.py",
+                       "tools/macos/fsr4/net.py", "tools/macos/fsr4/net_text.py", "tools/macos/fsr4/inline_steps.py",
+                       "tools/metal/fsr4/simd_kernels.metal",
                        "tools/metal/fsr4/simd_epilogue.h", "tools/metal/fg-projection/projected.h"] {
             if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
         }
@@ -816,6 +874,189 @@ struct Settings: Codable {
         env.removeValue(forKey: "WINMAC_FSR4_ROOT")
         p.environment = env
         return p
+    }
+
+    // MARK: AMD Redstone
+
+    /// The optional part, as `tools/macos/redstone/install.sh --check` sees it.
+    enum Redstone: Equatable {
+        case missing, ready
+        /// Made by another version of WinMac.
+        case outdated
+        /// Files are missing or changed, or it was not tested on this Mac.
+        case broken
+    }
+    /// Its networks on the Neural Engine, for one output size (`--neural-ready`).
+    enum RedstoneNeural: Equatable { case missing, ready, failed }
+
+    /// The Neural Engine takes the networks from Apple family 9 (M3) on. A variable so that the launcher test covers both
+    /// cases on any Mac.
+    static var neuralEngine = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple9) ?? false
+
+    /// macOS gives the Neural Engine to no program under Rosetta.
+    var neuralPossible: Bool { Self.neuralEngine && wineArm64 }
+
+    /// Whether AMD Redstone makes the frames when nobody chose: where the Neural Engine can do its work. The launch script
+    /// (play-main-mac.sh) decides the same way and asks for the files too; without them MetalFX makes the frames.
+    var redstoneByDefault: Bool { neuralSize != nil && values[redstoneNeural.id] != "0" }
+
+    /// The output sizes AMD Redstone makes frames for (tools/macos/redstone/layout.py).
+    static let redstoneSizes: Set = ["1920x1080", "2560x1440", "3840x2160", "1920x1200", "2560x1600", "3456x2160", "2560x1080",
+                                     "3440x1440", "3840x1600", "2304x1440", "1728x1080", "1664x936", "1280x720"]
+    var outputSize: String { values["WINMAC_OUTPUT"] ?? "1920x1080" }
+    /// The size to prepare the Neural Engine for, or nil where it would not be used.
+    var neuralSize: String? { neuralPossible && Self.redstoneSizes.contains(outputSize) ? outputSize : nil }
+
+    var redstoneSizeNote: String? {
+        Self.redstoneSizes.contains(outputSize) ? nil : "At \(Self.sizeWords(outputSize)) MetalFX makes the frames, as AMD Redstone does not have this size."
+    }
+
+    static func sizeWords(_ size: String) -> String { size.replacingOccurrences(of: "x", with: " × ") }
+
+    /// Where AMD Redstone's files are: the folder the launch script and install.sh use.
+    var redstoneFolder: URL {
+        let named = extra["WINMAC_REDSTONE_ROOT"] ?? ProcessInfo.processInfo.environment["WINMAC_REDSTONE_ROOT"] ?? ""
+        return named.hasPrefix("/") ? URL(fileURLWithPath: named)
+            : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/WinMac/redstone")
+    }
+
+    func frameGenerationLabel(_ value: String, _ label: String, redstone: Redstone) -> String {
+        switch value {
+        case "1" where !redstoneByDefault: label + " (default)"
+        case "3" where redstoneByDefault && redstone == .ready: label + " (default)"
+        case "3" where redstone == .missing: label + " (not installed)"
+        case "3" where redstone == .outdated: label + " (update it)"
+        case "3" where redstone == .broken: label + " (repair it)"
+        default: label
+        }
+    }
+
+    /// What stands between the choice of AMD Redstone and its frames, and the button that leads to it. Nil when nothing does.
+    static func redstoneNote(_ state: Redstone) -> (text: String, button: String)? {
+        switch state {
+        case .ready: nil
+        case .missing: ("AMD Redstone is not installed, so MetalFX makes the frames.", "Install…")
+        case .outdated: ("AMD Redstone was prepared by another version of WinMac. Update it.", "Update…")
+        case .broken: ("AMD Redstone is not ready on this Mac. MetalFX makes the frames where it cannot.", "Repair…")
+        }
+    }
+
+    /// The same where nobody chose it: as the default it needs its networks for the Neural Engine at this output size.
+    func defaultNote(_ state: Redstone, neural: RedstoneNeural?) -> (text: String, button: String)? {
+        if let note = Self.redstoneNote(state) { return note }
+        switch neural {
+        case .missing: return ("AMD Redstone is not prepared for \(Self.sizeWords(outputSize)) yet, so MetalFX makes the frames.", "Prepare…")
+        case .failed: return ("The Neural Engine did not pass its test at \(Self.sizeWords(outputSize)), so MetalFX makes the frames.", "Details…")
+        case .ready, nil: return nil
+        }
+    }
+
+    /// `chosen`: AMD Redstone is what the game will be asked for, by the launcher or by F10.
+    func frameGenerationHint(redstone: Redstone, chosen: Bool) -> String {
+        if chosen, let note = Self.redstoneNote(redstone) { return note.text + " " + generatedFrames.hint }
+        if chosen, let note = redstoneSizeNote { return note + " " + generatedFrames.hint }
+        return generatedFrames.hint + (redstone == .missing ? " To use AMD Redstone, install it on Setup → AMD Redstone." : "")
+    }
+
+    func neuralHint(_ state: RedstoneNeural?) -> String {
+        guard let size = neuralSize else { return redstoneNeural.hint }
+        switch state {
+        case .missing: return "Not prepared for \(Self.sizeWords(size)) yet: Setup → AMD Redstone → Prepare. " + redstoneNeural.hint
+        case .failed: return "It did not pass its test here at \(Self.sizeWords(size)), so the graphics chip does all of it. " + redstoneNeural.hint
+        case .ready, nil: return redstoneNeural.hint
+        }
+    }
+
+    /// Runs tools/macos/redstone/install.sh. The player was asked before, as nobody can answer its question there.
+    /// With `neural` the networks are made for the Neural Engine as well, for that output size. If that does not work the
+    /// graphics chip does all of it, so it does not count as a failure.
+    func redstoneProcess(root: URL, _ arguments: [String], neural: String? = nil) -> Process {
+        let tool = root.appendingPathComponent("tools/macos/redstone/install.sh").path
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = neural.map {
+            ["-c", #"tool=$1 size=$2; shift 2; sh "$tool" "$@" || exit; sh "$tool" --neural "$size" || :"#, "redstone", tool, $0] + arguments
+        } ?? [tool] + arguments
+        var env = Self.baseEnvironment
+        env["WINMAC_REDSTONE_ROOT"] = redstoneFolder.path
+        p.environment = env
+        return p
+    }
+
+    /// To install, update or repair it; and to make it again out of what is there, which install.sh leaves alone when it is good.
+    func redstoneInstall(root: URL, state: Redstone) -> Process {
+        redstoneProcess(root: root, state == .ready ? ["--from", redstoneFolder.path, "--yes"] : ["--yes"],
+                        neural: values[redstoneNeural.id] == "0" ? nil : neuralSize)
+    }
+
+    /// What the files say at a glance. `redstoneCheck` compares every file, which takes a moment.
+    func redstoneGlance() -> Redstone {
+        guard let data = try? Data(contentsOf: redstoneFolder.appendingPathComponent("redstone.json")) else {
+            return FileManager.default.fileExists(atPath: redstoneFolder.appendingPathComponent("amd/model.bin").path) ? .broken : .missing
+        }
+        let note = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return (note?["tested"] as? [String: Any])?["ok"] as? Bool == true ? .ready : .broken
+    }
+
+    /// Asks install.sh, which knows more than the files show: not on the main thread.
+    func redstoneCheck(root: URL) -> (state: Redstone, neural: RedstoneNeural?) {
+        let glance = redstoneGlance()
+        guard glance != .missing else { return (.missing, nil) }
+        func code(_ arguments: [String]) -> Int32? {
+            let p = redstoneProcess(root: root, arguments)
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else { return nil }
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+        let state: Redstone
+        switch code(["--check"]) {
+        case 0: state = .ready
+        case 3: state = .outdated
+        case 4: state = .broken
+        default: state = glance // without the command line tools it cannot tell
+        }
+        guard state == .ready, let size = neuralSize else { return (state, nil) }
+        switch code(["--neural-ready", size]) {
+        case 0: return (state, .ready)
+        case 2: return (state, .failed)
+        default: return (state, .missing)
+        }
+    }
+
+    /// The step install.sh is at, from the lines of its log. The launcher test holds the words on the left to setup.py.
+    static let redstoneSteps = [
+        ("loading AMD's file", "Downloading AMD’s file"), ("converting AMD's model", "Converting it for this Mac"),
+        ("It is built from its source now", "Building SPIRV-Cross"), ("testing it on this graphics chip", "Testing it on the graphics chip"),
+        ("making both networks for the Neural Engine", "Preparing the Neural Engine")
+    ]
+    static let redstoneFailures = [
+        ("could not be loaded", "The download did not finish. Check your internet connection, then try again."),
+        ("does not match its checksum", "The downloaded file is not the one WinMac expects, so it was not used. Try again later."),
+        ("not enough free space", "There is not enough free space. About 400 MB are needed while it is set up."),
+        ("another setup of AMD Redstone is running", "Another setup of AMD Redstone is running. Wait until it is done, then try again."),
+        ("does not calculate as expected", "It did not pass its test on this Mac’s graphics chip. MetalFX goes on making the frames."),
+        ("was not made by this tool", "The folder for AMD Redstone holds other files, so WinMac left it alone. The log says which folder."),
+        ("spirv-cross could not be built", "SPIRV-Cross could not be built. Install Apple’s command line tools again, then try again."),
+        ("command line tools are missing", "Apple’s command line tools are missing. Run xcode-select --install in Terminal, then try again.")
+    ]
+    private static func redstoneLines(_ log: String) -> [Substring] {
+        log.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("redstone: ") }
+    }
+    static func redstoneStep(log: String) -> String {
+        for line in redstoneLines(log).reversed() {
+            if let step = redstoneSteps.first(where: { line.contains($0.0) }) { return step.1 }
+        }
+        return "Starting"
+    }
+    /// Why a run stopped. A Neural Engine that fails its test is no failure: the panel says so for as long as it holds.
+    static func redstoneFailure(log: String) -> String? {
+        let last = redstoneLines(log).last ?? ""
+        if last.contains("do not run on the Neural Engine") { return nil }
+        return redstoneFailures.first { last.contains($0.0) }?.1 ?? "AMD Redstone could not be set up. The log says more."
     }
 
     static func setupProcess(root: URL, dmg: URL?) -> Process {
@@ -967,6 +1208,7 @@ struct LaunchProfile {
         var saved = data.flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? seed
         saved.migrateAspectRatio()
         saved.migrateGameApp()
+        saved.migrateRedstone()
         saved.migratePad()
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         return saved

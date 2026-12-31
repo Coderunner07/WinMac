@@ -32,6 +32,8 @@ const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
 const COLUMNS: u16 = 76;
+/// Characters that fit into a row.
+pub(super) const LINE: usize = (COLUMNS - 2) as usize;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
@@ -52,6 +54,8 @@ pub(super) struct Menu {
     dualsense: bool,
     usb: winmac_gpu::dualsense::UsbStatus,
     speaker: u32,
+    /// What was shown of who makes the pictures in between.
+    maker: Option<winmac_gpu::live::FrameMaker>,
     /// Per page: the option the cursor is on and the first one shown (on the keys page, the first line shown).
     cursor: [usize; ALL_PAGES],
     top: [usize; ALL_PAGES],
@@ -313,6 +317,7 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            winmac_gpu::live::watch(true);
             s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
             show(s);
         }
@@ -374,7 +379,10 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
     if s.menu.open {
         let usb = winmac_gpu::dualsense::usb_status();
         let speaker = winmac_gpu::dualsense::speaker_status();
-        if act != 0 || (PAGES[s.menu.page] == Some(Page::DualSense) && (usb != s.menu.usb || speaker != s.menu.speaker)) {
+        // Who makes the pictures in between changes by itself: Redstone gets ready, or is too slow for a while.
+        let maker = winmac_gpu::live::frame_maker();
+        let other_maker = maker != std::mem::replace(&mut s.menu.maker, maker) && PAGES[s.menu.page] == Some(Page::Picture);
+        if act != 0 || other_maker || (PAGES[s.menu.page] == Some(Page::DualSense) && (usb != s.menu.usb || speaker != s.menu.speaker)) {
             if speaker != s.menu.speaker {
                 s.menu.note = None;
             }
@@ -392,6 +400,7 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    winmac_gpu::live::watch(false);
     overlay::hide();
 }
 

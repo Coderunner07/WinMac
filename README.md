@@ -203,6 +203,8 @@ RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title
 
 Frame generation is the F10 menu's row (MetalFX, macOS 26 or newer); `WINMAC_METALFX_FG=0` in front of a launcher turns it off, whatever that row says.
 
+**AMD Redstone (recommended on an M3 or newer with Native ARM64 Wine).** AMD's network makes the generated frames there, on the Neural Engine; everywhere else, and until it is installed, MetalFX does. WinMac does not contain AMD's files. In WinMac.app, **Setup → AMD Redstone** installs it (a 37 MB download from AMD, after a question; it needs Apple's command line tools), and **Settings → Picture → Frame generation** chooses between the two. **Frame multiplier** there shows 2× (default), 3× or 4× (both experimental). MetalFX steps in where AMD Redstone cannot. Played on an M5 Pro only so far ([docs/tuning.md](docs/tuning.md)).
+
 **Compute lighting** changes translation settings and may trigger a separate shader preparation pass.
 
 ### Which to choose
@@ -226,6 +228,12 @@ Frame generation (on by default, macOS 26) doubles the frames shown in every mod
 Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is family 7, M2 is family 8, M3 and M4 are family 9, M5 is family 10. `sysctl -n machdep.cpu.brand_string` prints your chip. A fix marked for another family may only cost you frame rate.
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
+
+### Ray-traced light gone after a GPU error
+
+**Applies to every Apple family with `RAYS=1`, tested on family 10 (M5 Pro) only, with made-up errors.** The ray scene is built on a GPU queue of its own (`WINMAC_MTL4_RT_QUEUE`). If the GPU loses one of these builds, rays hit nothing until you start the game again, because a ray in a half-built scene can hang the GPU. The log says `mtl4 ray queue given up`. Start the game again. If it comes back, set `WINMAC_MTL4_RT_QUEUE=0`: the scene is then built between the other passes, as before.
+
+On Apple family 9 (M3, M4) three more guards are on with `RAYS=1`: `WINMAC_MTL4_TURNS=2`, `WINMAC_MTL4_RAY_START=6` and `WINMAC_MTL4_RAY_START_AFTER_ERROR=8`. They only make the GPU wait, and nobody has yet shown on these chips that they help. Set the first two to `0` if you never see a GPU error and want the time back.
 
 ### Uneven motion with MetalFX frame generation at low frame rates
 
@@ -270,7 +278,7 @@ A soft white light came down from under the top bar, mostly on the right, and co
 
 **Applies to:** every Apple family, as none has conservative rasterization. Played on an M5 Pro (family 10) and an M3 Max (family 9) only.
 
-Lamps lose their light in whole squares of the picture, which come and go as you move past, mostly at the foot of buildings; small and distant lamps may stay dark. Set `WINMAC_CONSERVATIVE_GRID=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is on by default on Apple family 9 (M3, M4) and off on the others, and cost about 1 fps on one drive by day on the M5 Pro (35.1 to 34.0, one start each).
+Lamps lose their light in whole squares of the picture, which come and go as you move past, mostly at the foot of buildings; small and distant lamps may stay dark. `WINMAC_GRID_CORNERS=1`, on by default on every family, is meant to light those squares (not yet played on any); it can still miss a lamp smaller than such a square. If you see them all the same, set `WINMAC_CONSERVATIVE_GRID=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is on by default on Apple family 9 (M3, M4) and off on the others, and cost about 1 fps on one drive by day on the M5 Pro (35.1 to 34.0, one start each).
 
 ### Teeth on steep edges in the sun, and dots in soft shadows
 

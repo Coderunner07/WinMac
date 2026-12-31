@@ -704,19 +704,19 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
-        self.render_pipeline_with(first, fragment, targets, inputs, false)
+        self.render_pipeline_with(first, fragment, targets, inputs, 0)
     }
 
-    /// [`Self::render_pipeline`]; with `keep_bounds` the stages' reads past a view's end give 0 also where
-    /// `WINMAC_METAL_BOUNDS=0` would leave the checks out (`WINMAC_METAL_BOUNDS_FOR`, kind flag
-    /// [`bridge::KEEP_BOUNDS`]).
+    /// [`Self::render_pipeline`] with kind flags: [`bridge::KEEP_BOUNDS`], the stages' reads past a view's end give 0 also
+    /// where `WINMAC_METAL_BOUNDS=0` would leave the checks out (`WINMAC_METAL_BOUNDS_FOR`); [`bridge::GRID_APART`], its
+    /// drawings may go to layers of their own (`crate::grid_corners::apart`).
     pub(crate) fn render_pipeline_with(
         &self,
         first: Program<'_>,
         fragment: Option<&[u8]>,
         targets: &RenderTargets,
         inputs: &[VertexInput],
-        keep_bounds: bool,
+        flags: u64,
     ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
@@ -729,7 +729,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind: kind | cached_kind() | if keep_bounds { bridge::KEEP_BOUNDS } else { 0 },
+            kind: kind | cached_kind() | flags,
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -816,12 +816,37 @@ impl Metal {
         (desc.ok != 0).then_some(desc.handle)
     }
 
+    /// What the title's own threads tell the bridge for [`crate::anti_lag`]; returns once the title may go on.
+    pub(crate) fn anti_lag(&self, told: crate::anti_lag::Told) {
+        use crate::anti_lag::Told;
+        let ns = |d: Duration| d.as_nanos() as u64;
+        let mut a = match told {
+            Told::Begins { picture, ago } => bridge::AntiLagArgs { what: 0, picture, ago: ns(ago), ..Default::default() },
+            Told::Presents { picture, ago, tick, slack } => bridge::AntiLagArgs {
+                what: 1,
+                picture,
+                ago: ns(ago),
+                tick: tick.unwrap_or(0),
+                apart: tick.is_some().into(),
+                slack: ns(slack),
+            },
+            Told::Looks { picture, tick, apart } => {
+                bridge::AntiLagArgs { what: 2, picture, tick, apart: ns(apart), ..Default::default() }
+            }
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::AntiLag, &mut a) };
+    }
+
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        self.submit_waited(stream, 0)
+    }
+    pub(crate) fn submit_waited(&self, stream: &mut Stream, waited: u64) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
         let began = Instant::now();
@@ -832,8 +857,12 @@ impl Metal {
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    #[cfg(test)]
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_waited(words, 0)
+    }
+    pub(crate) fn submit_words_waited(&self, words: &[u64], waited: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();
@@ -1274,6 +1303,13 @@ impl Metal {
         // The settings menu's panel and what it changed, ahead of the present that shows them.
         if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
+        }
+        // What the menu says of frame generation goes with what happens, not only with what was chosen.
+        if crate::live::asks_maker(frame) {
+            let mut args = PanelArgs { op: 3, ..Default::default() };
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+            crate::live::maker_answered(args.value, args.ok != 0);
         }
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();

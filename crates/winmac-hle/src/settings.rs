@@ -43,6 +43,14 @@ fn explicit_frame_options_override_only_their_own_saved_choice() {
     }
 }
 
+#[test]
+fn frame_generation_takes_the_old_word_and_the_makers() {
+    let s = SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+    let value = |text| parse(s, text).unwrap().map(|i| s.choices[i].value);
+    assert_eq!([value("off"), value("on"), value("metalfx"), value("Redstone"), value("default")], [Some(0.), Some(1.), Some(1.), Some(3.), None]);
+    assert_eq!([value("0"), value("1"), value("3")], [Some(0.), Some(1.), Some(3.)]);
+}
+
 struct Opt {
     def: &'static Setting,
     /// The choice for this run. None uses the launcher's value.
@@ -80,8 +88,10 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     let raw = match def.target {
         Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
+        Target::FrameGeneration if env("WINMAC_REDSTONE_FG").as_deref() == Some("1") => "3".to_owned(),
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
+        Target::AntiLag => env("WINMAC_ANTI_LAG")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
@@ -145,6 +155,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if s.key == "dualsense_scanner" && value.eq_ignore_ascii_case("on") {
         return s.choices.iter().position(|c| c.value == 1.).map(Some);
     }
+    // And MetalFX was the only maker of generated frames.
+    if s.key == "frame_generation" && value.eq_ignore_ascii_case("on") {
+        return s.choices.iter().position(|c| c.value == 1.).map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices.iter().position(|c| (c.value - n).abs() < 1e-4).map(Some)
 }
@@ -186,6 +200,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
+        Target::AntiLag => live::ask(Live::AntiLag, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Hdr(tune) => {
@@ -268,6 +283,34 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// Who really makes the pictures in between, and why it is not the one chosen. The menu has one line for it.
+fn frame_maker_text(maker: winmac_gpu::live::FrameMaker) -> &'static str {
+    use winmac_gpu::live::FrameMaker as M;
+    match maker {
+        M::Nobody => "Off.",
+        M::MetalFx => "MetalFX makes the pictures.",
+        M::Redstone => "AMD Redstone makes the pictures, on the graphics chip.",
+        M::RedstoneNeural => "AMD Redstone makes the pictures, on the Neural Engine.",
+        M::Prepares => "MetalFX makes the pictures: AMD Redstone is getting ready.",
+        M::LacksSize => "MetalFX makes the pictures: AMD Redstone does not have this size.",
+        M::Rests => "MetalFX makes the pictures: AMD Redstone was too slow, tries again soon.",
+        M::GivenUp => "MetalFX makes the pictures: AMD Redstone failed. Off and on tries again.",
+        M::Missing => "MetalFX makes the pictures: AMD Redstone is not set up on this Mac.",
+        M::Cannot => "MetalFX makes the pictures: AMD Redstone cannot here, the log says why.",
+        M::NotNow => "No extra pictures now: they are made while the world is drawn.",
+    }
+}
+
+#[test]
+fn the_makers_lines_fit_into_the_menu() {
+    use winmac_gpu::live::FrameMaker;
+    for maker in FrameMaker::ALL {
+        let text = frame_maker_text(maker);
+        assert!(text.len() <= menu::LINE, "{} characters: {text}", text.len());
+        assert_eq!(text.starts_with("MetalFX makes the pictures:"), (FrameMaker::Prepares as u32..=FrameMaker::Cannot as u32).contains(&(maker as u32)));
+    }
+}
+
 /// How an option stands, where it can say: a line for the menu, empty
 /// with nothing to say.
 fn ours_status(target: Target) -> String {
@@ -277,13 +320,16 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler => upscaler_status(),
         Target::FrameGeneration => match live::state(Live::FrameGeneration) {
             Some((_, false)) => "Not on this Mac: MetalFX frame interpolation needs macOS 26.".to_owned(),
-            Some((1, true)) => "On: needs the temporal upscaler, and shows while the world is drawn.".to_owned(),
-            Some((_, true)) => "Off.".to_owned(),
-            None => String::new(),
+            _ => live::frame_maker().map_or("", frame_maker_text).to_owned(),
         },
         Target::FrameGenerationClean => match live::state(Live::FrameGenerationClean) {
             Some((1, _)) => "On.".to_owned(),
             Some(_) => "Off: the title's motion vectors as they are, and a fixed camera.".to_owned(),
+            None => String::new(),
+        },
+        Target::AntiLag => match live::state(Live::AntiLag) {
+            Some((1, _)) => "On.".to_owned(),
+            Some(_) => "Off.".to_owned(),
             None => String::new(),
         },
         Target::PresentFilter => match live::state(Live::PresentFilter) {

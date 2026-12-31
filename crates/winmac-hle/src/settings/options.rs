@@ -22,6 +22,8 @@ pub enum Target {
     /// Frame interpolation's motion vectors mended (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameGenerationClean,
+    /// Anti-lag (`winmac_gpu::anti_lag`): 0 off, 1 on.
+    AntiLag,
     /// How the title's output is scaled to the window (`winmac_gpu::live`):
     /// 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter,
@@ -176,9 +178,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "MetalFX frame interpolation: a picture made between every two of the title's, so the window shows twice its rate. Needs the temporal upscaler.",
+        about: "A picture made between every two of the title's, so the window shows twice its rate: by MetalFX, or by AMD's Redstone network where its files are set up. Needs the temporal upscaler.",
         target: Target::FrameGeneration,
-        choices: SWITCH,
+        choices: &[c("off", 0.0), c("MetalFX", 1.0), c("Redstone", 3.0)],
         when: When::Now,
     },
     Setting {
@@ -187,6 +189,15 @@ pub const SETTINGS: &[Setting] = &[
         label: "FG motion clean-up",
         about: "Frame generation gets mended motion vectors and the title's real camera: meant to lessen the flicker around moving objects.",
         target: Target::FrameGenerationClean,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "Anti-lag",
+        about: "The game reads the controller or the keys as late as it can without the graphics chip having to wait: what you press is on the screen sooner.",
+        target: Target::AntiLag,
         choices: SWITCH,
         when: When::Now,
     },

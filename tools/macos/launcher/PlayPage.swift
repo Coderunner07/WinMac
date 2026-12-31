@@ -34,7 +34,11 @@ struct PlayPage: View {
                 tips
             }
         }
-        .task { await look() }
+        .task {
+            await look()
+            // An update of WinMac can need AMD Redstone prepared anew, which only a closer look shows.
+            if s.redstoneChosen { await s.checkRedstone() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await look() } }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidConnect)) { _ in count() }
         .onReceive(NotificationCenter.default.publisher(for: .GCControllerDidDisconnect)) { _ in count() }
@@ -224,6 +228,7 @@ struct PlayPage: View {
                 check("The engine is ready")
                 check(s.fsrInstalled ? "FSR 4 upscaler is installed" : "MetalFX upscales. FSR 4 is an optional part",
                       symbol: s.fsrInstalled ? nil : "info.circle")
+                if let note = s.redstoneMissing { check(note.text, symbol: "info.circle") }
             }
             check(controllers == 0 ? "No controller connected. Keyboard and mouse work" : controllers == 1 ? "Controller connected" : "\(controllers) controllers connected",
                   symbol: controllers == 0 ? "keyboard" : nil)

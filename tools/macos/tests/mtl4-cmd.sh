@@ -453,6 +453,11 @@ static int fault(const char *where, u64 serial, uint32_t epoch, long code) API_A
 {
     return mtl4_note_fault_gen(where, serial, epoch, [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:code userInfo:nil]);
 }
+static int victim(u64 serial, uint32_t epoch) API_AVAILABLE(macos(26.0))
+{
+    NSError *under = [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain" code:5 userInfo:nil];
+    return mtl4_note_fault_gen("submit", serial, epoch, [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:@{ NSUnderlyingErrorKey: under }]);
+}
 static int reported(int serial)
 {
     char text[64];
@@ -472,6 +477,10 @@ static void check_faults(void) API_AVAILABLE(macos(26.0))
     atomic_store(&lives[M4Q_MAIN].epoch, 2);
     u64 count = atomic_load(&mtl4_fault_logged);
     CHECK(!fault("submit", 9201, 1, revoked) && !reported(9201));
+    CHECK(atomic_load(&mtl4_fault_logged) == count && asked(M4Q_MAIN) == -1);
+    // The victim of another order's fault: told as that and as no fault, and nothing follows from it. On a queue that was given up it is not a word either.
+    CHECK(!victim(9221, 2) && !victim(9222, 1));
+    CHECK(said("serial 9221 failed as the victim of another order's fault", "winmac_metal: mtl4 ") == 1 && !said("serial 9221 failed: domain", "") && !reported(9222));
     CHECK(atomic_load(&mtl4_fault_logged) == count && asked(M4Q_MAIN) == -1);
     fault("submit", 9202, 2, internal); fault("submit", 9203, 2, internal);
     CHECK(reported(9202) == notes && !reported(9203));
@@ -707,7 +716,7 @@ OBJC
 } > "$TMP/lifeline.m"
 /usr/bin/clang -include "$TMP/out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -w -fobjc-arc \
     -Werror=unguarded-availability-new -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" \
-    -I"$ROOT" -x objective-c "$TMP/lifeline.m" "$ROOT/tools/metal/bridge/dualsense.m" -framework CoreAudio \
+    -I"$ROOT" -x objective-c "$TMP/lifeline.m" "$ROOT/tools/metal/bridge/dualsense.m" -x objective-c "$ROOT/tools/metal/bridge/redstone-none.h" -x none -framework CoreAudio \
     -framework GameController -framework CoreHaptics -framework Metal -framework MetalFX -framework QuartzCore \
     -framework Foundation -framework AppKit -o "$TMP/lifeline"
 

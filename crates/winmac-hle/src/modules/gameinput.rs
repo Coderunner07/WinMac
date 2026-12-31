@@ -422,6 +422,8 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+/// So long the title waits at most for a reading made for it ([`Hub::freshen`]); it is there after a small part of that.
+const PATIENCE: Duration = Duration::from_millis(2);
 
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
 /// lists it under Controls.
@@ -968,6 +970,11 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// How many looks of the title's were announced, and up to which one the host has been read ([`Hub::freshen`]).
+    wanted: Mutex<[u64; 2]>,
+    /// A look was announced; the host has been read for one.
+    want: Condvar,
+    read: Condvar,
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -1011,6 +1018,9 @@ impl Hub {
                 controls_watcher: bind::Watcher::default(),
             }),
             returned: Condvar::new(),
+            wanted: Mutex::new([0; 2]),
+            want: Condvar::new(),
+            read: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -1033,7 +1043,12 @@ impl Hub {
             // input the title got; a poll that panics is logged and the next one runs.
             let mut panics = 0u32;
             loop {
-                winmac_gpu::pause::sleep(POLL);
+                let wanted = if winmac_gpu::input_fresh() {
+                    hub.until_wanted()
+                } else {
+                    winmac_gpu::pause::sleep(POLL);
+                    lock(&hub.wanted)[0]
+                };
                 crate::population::look_beside_input();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.poll())).is_err() {
                     panics += 1;
@@ -1041,6 +1056,8 @@ impl Hub {
                         tracing::error!(panics, "input: a poll panicked; input goes on with the next poll");
                     }
                 }
+                lock(&hub.wanted)[1] = wanted;
+                hub.read.notify_all();
             }
         });
         hub
@@ -1048,6 +1065,21 @@ impl Hub {
 
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// The poll thread's wait for the next poll: `POLL`, or until the title is about to look. The number of the look it is for.
+    fn until_wanted(&self) -> u64 {
+        let wanted = lock(&self.wanted);
+        self.want.wait_timeout_while(wanted, POLL, |w| w[0] == w[1]).unwrap_or_else(|e| e.into_inner()).0[0]
+    }
+
+    /// The title is about to look (`WINMAC_INPUT_FRESH`): has the host read now. By the poll thread, for it also runs the title's callbacks.
+    fn freshen(&self) {
+        let mut wanted = lock(&self.wanted);
+        wanted[0] += 1;
+        let mine = wanted[0];
+        self.want.notify_one();
+        let _ = self.read.wait_timeout_while(wanted, PATIENCE, |w| w[1] < mine);
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
@@ -1513,6 +1545,9 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    // `WINMAC_ANTI_LAG`: the title begins a picture with this and is held here, before it knows any input.
+    #[cfg(windows)]
+    winmac_gpu::anti_lag::looks(winmac_gpu::input_fresh().then_some(|| hub.freshen()));
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
