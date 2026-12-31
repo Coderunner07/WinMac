@@ -55,6 +55,7 @@ static id<MTLTexture> mtl4_proj_res_d, mtl4_proj_res_m;
 // still inside MetalFX's temporal scaler. The present's wait ran out exactly 4.0 s after its commit, and the scaler then
 // finished within 2 to 14 ms: each kept the other from going on. With the present held back there is no wait on the GPU
 // for the scaler to meet. The event is still waited for there, so the order is the same; it has only happened already.
+#include "failed-pictures.h"
 static int present_when_done(void)
 {
     static int on = -1;
@@ -1564,6 +1565,7 @@ static BOOL present_mtl4_body_impl(
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
     int made_shown = 0;
+    __block BOOL made_lost = NO; // its drawing failed, and it is not shown
     if (rs.ours ? rs.n > 0 : fg_disp_ready && itex) for (int made_i = 0; made_i < (rs.ours ? rs.n : disp_out2 ? 2 : 1); made_i++) {
         if (rs.ours) {
             disp_ip_slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -1704,16 +1706,20 @@ static BOOL present_mtl4_body_impl(
         __block u64 interp_commit_ns = now_ns();
         fg3_writes(writes);
         id<CAMetalDrawable> made = rs.ours ? rs.made[made_i].to : drawable_interp;
+        const BOOL of_window = made && !fl_is(made);
+        __block WinMacDrawn *idrawn = nil; // failed-pictures.h
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
-            fl_is_drawn(made, !fb.error);
-            fg3_written(writes, fb.error != nil);
-            al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
+            NSError *const wrong = FP_ERROR(fb);
+            fl_is_drawn(made, !wrong);
+            if (of_window) fp_drawn(idrawn, !wrong);
+            fg3_written(writes, wrong != nil);
+            al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !wrong);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             if (disp_i_unres) { for (id<MTLAllocation> al in disp_i_unres) unresident(al); }
-            if (fb.error) {
+            if (wrong) {
                 if (error_word) atomic_fetch_add(error_word, 1);
-                mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
+                mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, wrong);
             }
             dispatch_semaphore_signal(isem);
         }];
@@ -1731,7 +1737,7 @@ static BOOL present_mtl4_body_impl(
         }
         if (before_fg && set3 < 0 && drawable_interp) pace_display(drawable_interp, frame_id, 1);
         const u64 made_number = rs.ours ? rs.made[made_i].number : 0;
-        const BOOL timed = rs.ahead || rs_late, of_window = made && !fl_is(made), of_redstone = rs.ours;
+        const BOOL timed = rs.ahead || rs_late, of_redstone = rs.ours;
         const double made_when = rs.ours ? rs.made[made_i].at : 0;
         void (^show_it)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
             interp_commit_ns = now_ns();
@@ -1740,11 +1746,16 @@ static BOOL present_mtl4_body_impl(
             if (of_window) [to waitForDrawable:made];
             al_sends(frame_id, 0);
             if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
+            if (of_window) idrawn = fp_watches();
             [to commit:&cb_i4 count:1 options:iopts];
             if (of_window) [to signalDrawable:made];
             const double when = made_when > 0 ? made_when : made && in_turn && !timed ? on_step_show(made, frame_id) : 0;
-            if (when > 0) [made presentAtTime:when];
-            else [made present];
+            void (^const names)(void) = ^{
+                if (when > 0) [made presentAtTime:when];
+                else [made present];
+            };
+            if (of_window) fp_shows(idrawn, names, ^{ made_lost = YES; });
+            else names();
             if (of_redstone && !fl_counts(made)) atomic_fetch_add(&rs_seen, 1); // (one that may still be left out is counted by who shows it)
         };
         void (^show_first)(id<MTL4CommandQueue>) = show_made;
@@ -1908,19 +1919,23 @@ static BOOL present_mtl4_body_impl(
     fg3_writes(writes);
     rp_end bare_ends = rs.ours && !rs.job ? rs_bare(drawable, frame_id, rs_called) : nil; // no made one was wanted: the plan hears how the window does
     const int first_order = rs_late && fl_first();
+    const BOOL to_window = drawable && !fl_is(drawable);
+    __block WinMacDrawn *rdrawn = nil;
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
-        fl_is_drawn(drawable, !fb.error);
+        NSError *const wrong = FP_ERROR(fb);
+        fl_is_drawn(drawable, !wrong);
+        if (to_window) fp_drawn(rdrawn, !wrong);
         if (first_order) fl_begun(fb.GPUStartTime);
-        if (bare_ends) bare_ends(fb.GPUStartTime, fb.error ? 0 : fb.GPUEndTime);
+        if (bare_ends) bare_ends(fb.GPUStartTime, wrong ? 0 : fb.GPUEndTime);
         defer_unresident_drain(real_defer_unres);
-        fg3_written(writes, fb.error != nil);
-        al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
+        fg3_written(writes, wrong != nil);
+        al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !wrong);
         mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (real_unres) { for (id<MTLAllocation> al in real_unres) unresident(al); }
-        if (fb.error) {
+        if (wrong) {
             if (error_word) atomic_fetch_add(error_word, 1);
-            mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
+            mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, wrong);
         }
         dispatch_semaphore_signal(rsem);
     }];
@@ -1940,17 +1955,23 @@ static BOOL present_mtl4_body_impl(
     const double real_when = rs.n || rs.real_at > 0 ? rs.real_at : set3 < 0 && rs_choice.wanted && !fg_paced_real ? rn_alone(0.004) : 0;
     __block BOOL alone = NO; // the made picture that was to go ahead of it did not
     void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
-        if (drawable && !fl_is(drawable)) [to waitForDrawable:drawable];
+        if (to_window) [to waitForDrawable:drawable];
         al_sends(frame_id, 1);
         if (drawable && al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
+        if (to_window) rdrawn = fp_watches();
         [to commit:&cb_r4 count:1 options:ropts];
-        if (drawable && !fl_is(drawable)) [to signalDrawable:drawable];
+        if (to_window) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
-        if (real_when > 0) [drawable presentAtTime:real_when];
-        else if (alone) [drawable present];
-        else if (show_real) show_real();
-        else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
-        else [drawable present];
+        const BOOL by_itself = alone;
+        void (^const names)(void) = ^{
+            if (real_when > 0) [drawable presentAtTime:real_when];
+            else if (by_itself || made_lost) [drawable present]; // nothing to keep a distance from
+            else if (show_real) show_real();
+            else if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
+            else [drawable present];
+        };
+        if (to_window) fp_shows(rdrawn, names, nil);
+        else names();
     };
     if (rs.job) {
         // The line has the title's picture, the network's order and both presents, each in its turn.

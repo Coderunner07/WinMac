@@ -748,7 +748,7 @@ inline bool begin(RSNet *net, id<MTLCommandBuffer> commands, const RSInput *in, 
 {
     const auto refuse = [&](const char *what) { wrong = what; return false; };
     if (!net || !in || !frame || !commands || commands.device != net->device || commands.status >= MTLCommandBufferStatusCommitted ||
-        (net->queue && commands.commandQueue != net->queue)) return refuse("no open command buffer of the queue the pictures began on");
+        (net->queue && commands.commandQueue != net->queue && !frame->reset)) return refuse("no open command buffer of the queue the pictures began on");
     const Plan &plan = net->plan;
     id<MTLDevice> device = net->device;
     const MTLTextureUsage read = MTLTextureUsageShaderRead;
@@ -893,7 +893,7 @@ inline void passed(RSNet *net, id<MTLCommandBuffer> commands, const RSFrame *fra
 } // namespace rsnet
 
 // Puts one picture into `commands`. -1: nothing was put in and the history is as it was (`why`). 0: this picture begins a history. 1: `output` gets the picture
-// between the last one and this one. One thread at a time, all command buffers of one queue, committed in this order.
+// between the last one and this one. One thread at a time, all command buffers of one queue, committed in this order. A picture that is told to begin a history may come on another queue, where the one before was lost.
 inline int rs_encode(RSNet *net, id<MTLCommandBuffer> commands, const RSInput *in, const RSFrame *frame, char *why, size_t n)
 {
     using namespace rsnet;

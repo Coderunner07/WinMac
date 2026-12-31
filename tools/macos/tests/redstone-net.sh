@@ -424,7 +424,10 @@ int main(int argc, char **argv)
         camera.length = 100; no("a short camera"); camera.length = 144; in.depth_before = (id<MTLTexture>)before; no("too short for our step"); camera.length = 208; in.depth_before = nil;
         f.motion_scale[0] = 0; no("no scale"); f.motion_scale[0] = NAN; no("a scale that is no number"); f.motion_scale[0] = 1; f.jitter[1] = INFINITY; no("jitter without end"); f.jitter[1] = 0;
         in.camera = nil; f.up[1] = 3; no("a bent camera"); f.up[1] = 1; f.near_plane = 0; no("no near plane"); f.near_plane = 0.1f; in.camera = (id<MTLBuffer>)camera;
-        { Queue *other = [Queue new]; other.device = c; Queue *was = queue; queue = other; no("another queue"); queue = was; }
+        { Queue *other = [Queue new]; other.device = c; Queue *was = queue; queue = other; no("another queue");
+          // Where a queue was lost the next one begins a history, and from then on that is the one.
+          f.reset = true; go(0, "a history that begins on another queue"); f.reset = false; go(1, "and goes on there");
+          queue = was; go(-1, "the queue from before"); f.reset = true; go(0, "until a history begins there again"); f.reset = false; go(1, "back again"); }
         { told.clear(); Commands *cb = [queue commandBuffer]; cb.status = MTLCommandBufferStatusCommitted; is(rs_encode(net, (id<MTLCommandBuffer>)cb, &in, &f, why, sizeof why) == -1 && told.empty(), "a command buffer that is on its way"); }
         go(1, "and it goes on as before");
         rs_close(net);

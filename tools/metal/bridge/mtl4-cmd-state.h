@@ -335,9 +335,11 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
         ? m4q_epoch(M4Q_SCREEN)
         : m4q_epoch(M4Q_MAIN);
     fm_failed(residency, &residency_lock);
-    // Neither counts for what follows, but the log says that they were: a fault may have victims alone, and then nobody of ours made it.
+    // A victim counts for nothing that follows, but the log says that it was one: a fault may have victims alone, and then nobody of ours made it. What a queue still had when it was given up fails with it. That is no
+    // news and no fault, so nothing is told of it, but to who looks for one (fault-map.h).
     const long told_as = mtl4_iogpu_err_code(err, 0);
-    if ((qgen != 0 && qgen < cur_gen) || told_as == 5) {
+    const int given_up = qgen != 0 && qgen < cur_gen;
+    if (given_up ? fm_on() : told_as == 5) {
         static _Atomic int quiet;
         const int so_far = atomic_fetch_add(&quiet, 1) + 1;
         if (so_far <= 64) fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed %s (iogpu=%ld, %d of these so far)\n", where ?: "?", serial,

@@ -368,7 +368,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     if (since > 0.25) { rs_anew = 1; fg_ema_dt = 1.0 / 30.0; }
     else fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * fmin(fmax(since, 0.008), 0.125);
     if (fg_snap_reset || atomic_load(&rl_broken) >= rs_chain) rs_anew = 1;
-    if (atomic_exchange(&rs_queue_lost, 0)) rs_queue = nil;
+    if (atomic_exchange(&rs_queue_lost, 0)) { rs_queue = nil; rs_anew = 1; }       // on another queue the network only begins a new history
     if (!rs_queue) { rs_queue = [device newCommandQueueWithMaxCommandBufferCount:16]; rs_queue.label = @"winmac.redstone"; }
     if (!rs_event) rs_event = [device newSharedEvent];
     t->hold = [WinMacRedHold now:t->place before:-1 out:-1];

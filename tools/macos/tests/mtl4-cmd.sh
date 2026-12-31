@@ -453,6 +453,11 @@ static int fault(const char *where, u64 serial, uint32_t epoch, long code) API_A
 {
     return mtl4_note_fault_gen(where, serial, epoch, [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:code userInfo:nil]);
 }
+static int victim(u64 serial, uint32_t epoch) API_AVAILABLE(macos(26.0))
+{
+    NSError *under = [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain" code:5 userInfo:nil];
+    return mtl4_note_fault_gen("submit", serial, epoch, [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorInternal userInfo:@{ NSUnderlyingErrorKey: under }]);
+}
 static int reported(int serial)
 {
     char text[64];
@@ -472,6 +477,10 @@ static void check_faults(void) API_AVAILABLE(macos(26.0))
     atomic_store(&lives[M4Q_MAIN].epoch, 2);
     u64 count = atomic_load(&mtl4_fault_logged);
     CHECK(!fault("submit", 9201, 1, revoked) && !reported(9201));
+    CHECK(atomic_load(&mtl4_fault_logged) == count && asked(M4Q_MAIN) == -1);
+    // The victim of another order's fault: told as that and as no fault, and nothing follows from it. On a queue that was given up it is not a word either.
+    CHECK(!victim(9221, 2) && !victim(9222, 1));
+    CHECK(said("serial 9221 failed as the victim of another order's fault", "winmac_metal: mtl4 ") == 1 && !said("serial 9221 failed: domain", "") && !reported(9222));
     CHECK(atomic_load(&mtl4_fault_logged) == count && asked(M4Q_MAIN) == -1);
     fault("submit", 9202, 2, internal); fault("submit", 9203, 2, internal);
     CHECK(reported(9202) == notes && !reported(9203));
