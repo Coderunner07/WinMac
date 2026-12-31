@@ -30,7 +30,10 @@ int main(void)
     // To and fro: MetalFX keeps them in the end.
     int got = 0;
     for (int i = 0; i < 30; i++) { NEXT(10 + i, odd, -1); got += NEXT(10.5 + i, hd, 1) == RS_REDSTONE; }
-    assert(got == RS_BACK - 2 && !rs_makes(&c));
+    assert(got == RS_BACK - 1 && !rs_makes(&c));
+    // Made anew again and again, as with films without HDR between: that never costs it the pictures.
+    rs_choose(&c, 0); rs_choose(&c, 1);
+    for (int i = 0; i < 40; i++) { assert(NEXT(60 + i, hd, 0) == RS_METALFX); assert(NEXT(60.5 + i, hd, 1) == RS_REDSTONE); }
     // Chosen anew, late ones: single ones do nothing, five in a row give it a rest, twice as long when it comes again soon.
     rs_choose(&c, 0); rs_choose(&c, 1);
     assert(NEXT(100, hd, 1) == RS_REDSTONE);

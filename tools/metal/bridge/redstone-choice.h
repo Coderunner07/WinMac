@@ -22,7 +22,7 @@ struct rs_choice {
     os_unfair_lock lock;
     int wanted;                         // the player chose it
     int makes;                          // who makes the next one
-    int waits, refused, back;           // it is being made; it refused `no_of`; how often it got the pictures back from MetalFX
+    int waits, refused, back, made;     // it is being made; it refused `no_of`; how often it got the pictures back behind that; it had them already
     struct rs_size no_of;
     uint64_t looks; int row, losses;    // which of the last ones were late, how many in a row; how many were refused, or lost by the GPU
     double again, rests, since;         // when to try once more (0: it is not resting), how long that break was, since when it goes
@@ -56,8 +56,10 @@ static int rs_next(struct rs_choice *c, double now, struct rs_size of, int ready
     } else if (before == RS_REDSTONE) makes = RS_REDSTONE;
     else if (c->back < RS_BACK) {
         makes = RS_REDSTONE;
-        snprintf(line, room, "AMD Redstone makes the pictures in between%s", c->back || c->again > 0 ? " again" : "");
-        c->back += !(c->again > 0);
+        snprintf(line, room, "AMD Redstone makes the pictures in between%s", c->made || c->again > 0 ? " again" : "");
+        c->made = 1;
+        c->back += c->refused;                      // being made anew, as behind a film without HDR, is no reason to leave it be
+        c->refused = 0;
         c->again = 0;
         c->since = now;
         c->looks = 0;

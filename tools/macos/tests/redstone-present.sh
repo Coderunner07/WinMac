@@ -3,7 +3,7 @@
 # AMD Redstone in the Metal 4 presenter (tools/metal/bridge/fg-redstone.h, fg-late.h, mtl4-fx.h), with the whole bridge in one file, a network of the
 # test's own that mixes two pictures half and half (redstone-stub.sh) and a layer without a window. The bridge gets what a title sends: an upscale
 # with depth and motion, a picture of one colour, a HUD in a plane of its own, a present. What it gives to the window is read back. What has to hold: the
-# title's own pictures all come, once and in their order; one ahead of them lies between its two; the HUD has its own colour in both; nothing
+# title's own pictures all come, once and in their order; in HDR10 a made and a real one of the same light have the same codes; one ahead of them lies between its two; the HUD has its own colour in both; nothing
 # is black and nothing stalls, whatever the network does; MetalFX makes the pictures where Redstone cannot, and F10 changes between them.
 # macOS 26 on an Apple silicon Mac. Compiles the bridge once (about half a minute), then some two minutes of mostly light GPU work; its slow cases overload the GPU on purpose, so not beside a game that is timed.
 set -eu
@@ -199,6 +199,150 @@ static int looks(const char *name, int with_hud, int mixed)
 }
 static u64 f10(u64 value) { struct panel_args a = { .op = 2, .slot = 0, .value = value }; panel(&a); CHECK(a.ok); return a.value; }
 
+// ---- HDR10: the title's picture has 10 bits a channel, PQ codes. A picture of the window is told by its red code of 10 bits.
+static u64 ten[3], film[3];
+static int ten_format;
+enum { LEVELS = 7 };
+static const int codes_[LEVELS] = { 200, 460, 300, 620, 380, 700, 540 };       // PQ codes: from a nit to several hundred
+static int ten_level(int n) { return codes_[n % LEVELS]; }
+static uint32_t ten_bits(int r, int g, int b)
+{
+    const uint32_t low = (uint32_t)(ten_format == MTLPixelFormatRGB10A2Unorm ? r : b), high = (uint32_t)(ten_format == MTLPixelFormatRGB10A2Unorm ? b : r);
+    return low | (uint32_t)g << 10 | high << 20 | 3u << 30;
+}
+// `code`: red, green is 40 more and blue 40 less, so that no channel takes another's place unseen. `is_film`: 8 bits without HDR.
+static void picture10(int code, int with_hud, BOOL is_film)
+{
+    @autoreleasepool {
+        const int n = ++nr;
+        const u64 at = (u64)(n % 8) * 65536 * 4, whole = at + 65536 * 4 * 8, covers = 65536 * 4 * 16, to = (is_film ? film : ten)[n % 3];
+        struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
+        call(8, &before);
+        uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at), *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
+        const uint32_t v = is_film ? 0xff000000u | (uint32_t)(code >> 2) << 16 | (uint32_t)((code + 40) >> 2) << 8 | (uint32_t)((code - 40) >> 2) : ten_bits(code, code + 40, code - 40);
+        for (int i = 0; i < W * H; i++) { c[i] = v; l[i] = i % W < 32 && i / W < 32 ? ten_bits(900, 500, 100) : v; }
+        words_n = 0;
+        PUT(K_TEMPORAL_UPSCALE, color, depth_, motion, 0, 0, scaled, (u64)IW | (u64)IH << 32, (u64)W | (u64)H << 32, (u64)IW | (u64)IH << 32, 0,
+            bits(1, 1), bits(1, 0), 0x8ull, bits(0.1f, 1000), bits(60, 1.0f / 30));
+        PUT(K_UPLOAD, up.handle, with_hud == IN_PICTURE ? whole : at, W * 4, W * 4 * H, to, 0, 0, 0, 0, 0, W, H, 1);
+        if (with_hud == IN_PICTURE) {               // the scene ahead of its HUD, and the HUD's cover (fg-scene.h)
+            pthread_mutex_lock(&submit_lock);
+            id<MTLTexture> scene = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage, W, H, (MTLPixelFormat)ten_format,
+                                                          MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg_ui_color_extra_usage, nil);
+            id<MTLTexture> cover = mfx_ensure_private_tex(&fg_scene_cover, &fg_scene_cw, &fg_scene_ch, &fg_scene_cfmt, &fg_scene_cusage, W, H, MTLPixelFormatR8Unorm,
+                                                          MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, nil);
+            pthread_mutex_unlock(&submit_lock);
+            uint8_t *k = (uint8_t *)(uintptr_t)up.cpu + covers;
+            for (int i = 0; i < W * H; i++) k[i] = i % W < 32 && i / W < 32 ? 255 : 0;
+            PUT(K_UPLOAD, up.handle, at, W * 4, W * 4 * H, (u64)(uintptr_t)(__bridge void *)scene, 0, 0, 0, 0, 0, W, H, 1);
+            PUT(K_UPLOAD, up.handle, covers, W, W * H, (u64)(uintptr_t)(__bridge void *)cover, 0, 0, 0, 0, 0, W, H, 1);
+        }
+        struct submit_args s = { .stream = (u64)(uintptr_t)words, .words = words_n };
+        call(7, &s);
+        CHECK(s.ok, "stopped at word %llu", s.bad);
+        last_serials[n % 3] = s.serial;
+        if (with_hud == IN_PICTURE) { fg_composite_target = OBJ(to); fg_scene_shown = YES; }
+        struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0, .pq = !is_film };
+        present(&p);
+        CHECK(p.ok, "picture %d was not presented", n);
+        usleep((useconds_t)title_us);
+    }
+}
+// Of picture `i` of the window: in the middle or in the HUD's corner; channel 0 red.
+static int window10(int i, int corner, int channel)
+{
+    uint32_t v;
+    memcpy(&v, (const uint8_t *)pixels.contents + ((NSUInteger)i * 2 + (NSUInteger)corner) * AT, 4);
+    return (int)(v >> (20 - 10 * channel) & 1023);
+}
+static int through(void)
+{
+    for (int i = 0; i < 2000 && (atomic_load(&rl_under_way) || atomic_load(&present_line_has) || fl_open); i++) usleep(1000);
+    usleep(60000);
+    for (int i = 0; i < 2000 && atomic_load(&copied_n) < atomic_load(&seen_n); i++) usleep(1000);
+    stands_n = 0;
+    return atomic_load(&seen_n);
+}
+// Pictures that stand still: every one of the window, made or the title's own, has to have the same codes to within one. Returns the red one.
+static int still(int code, int with_hud, BOOL is_film, int *hud_code)
+{
+    for (int i = 0; i < 4; i++) picture10(code, with_hud, is_film);
+    const int from = through();
+    for (int i = 0; i < 8; i++) picture10(code, with_hud, is_film);
+    const int all = through();
+    CHECK(all - from >= 14, "%d pictures of the window for 8 of the title's: there are no made ones", all - from);
+    int least[2] = { 0 };
+    for (int k = 0; k < 2; k++) for (int c = 0; c < 3; c++) {
+        int low = 1023, high = 0;
+        for (int i = from; i < all; i++) { const int v = window10(i, k, c); low = MIN(low, v); high = MAX(high, v); }
+        CHECK(high - low <= 1, "code %d, %s, channel %d: made and real ones go from %d to %d", code, k ? "the corner" : "the middle", c, low, high);
+        if (!c) least[k] = low;
+    }
+    if (hud_code) *hud_code = least[1];
+    return least[0];
+}
+static void hdr10(void)
+{
+    layer.pixelFormat = hdr_present_format();
+    for (int i = 0; i < 3; i++) { ten[i] = texture_((MTLPixelFormat)ten_format, W, H); film[i] = texture_(MTLPixelFormatBGRA8Unorm, W, H); }
+    title_us = fl_asked() ? 28000 : 9000;
+    if (fl_asked()) { atomic_store(&rp_least_ns, 8333333); atomic_store(&rp_step_ns, 8333333); }
+    for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), OWN_PLANE, NO);
+    through();
+    CHECK(rs_makes(&rs_choice), "MetalFX has the pictures");
+    // What the window makes of each level, and of the middle between each two that follow one another.
+    int shown[LEVELS], middle[LEVELS], own_hud = 0, in_hud = 0;
+    for (int k = 0; k < LEVELS; k++) {
+        int corner;
+        shown[k] = still(codes_[k], k & 1 ? OWN_PLANE : NO_HUD, NO, &corner);
+        if (k & 1) own_hud = corner;
+        middle[k] = still((codes_[k] + codes_[(k + 1) % LEVELS]) / 2, NO_HUD, NO, NULL);
+    }
+    still(codes_[0], IN_PICTURE, NO, &in_hud);
+    CHECK(own_hud && in_hud);
+    printf("redstone-present: HDR10, format %d: made and real ones within one code on %d levels\n", ten_format, 2 * LEVELS + 1);
+    for (int with_hud = NO_HUD; with_hud <= IN_PICTURE; with_hud++) {
+        picture10(ten_level(nr + 1), with_hud, NO);
+        const int from = through();
+        int next = nr + 1, made = 0;
+        for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), with_hud, NO);
+        const int all = through();
+        for (int i = from; i < all; i++) {
+            const int v = window10(i, 0, 0), h = window10(i, 1, 0), half = middle[(next - 1) % LEVELS];
+            if (with_hud) CHECK(abs(h - (with_hud == OWN_PLANE ? own_hud : in_hud)) <= 1, "the HUD (%d) of picture %d has %d", with_hud, i, h);
+            if (abs(v - shown[next % LEVELS]) <= 1) { next++; continue; }
+            CHECK(abs(v - half) <= 1, "HUD %d: picture %d of the window has %d; half way from %d to %d is %d", with_hud, i, v, shown[(next - 1) % LEVELS], shown[next % LEVELS], half);
+            made++;
+        }
+        CHECK(next == nr + 1 && made >= 54, "HUD %d: %d made ones, the last real one is %d of %d", with_hud, made, next - 1, nr);
+        printf("redstone-present: HDR10, HUD %d: 60 pictures, %d made ones, each half way between its two in codes\n", with_hud, made);
+    }
+    // A film without HDR and back, without a pause: nothing is made of one of each.
+    const int as_hdr = still(600, NO_HUD, NO, NULL), as_film = still(300, NO_HUD, YES, NULL);
+    CHECK(abs(as_hdr - as_film) > 20);
+    const int from = through();
+    int films = 0, scenes = 0;
+    for (int i = 0; i < 48; i++) { const BOOL is_film = i / 6 & 1; picture10(is_film ? 300 : 600, NO_HUD, is_film); }
+    const int all = through();
+    for (int i = from; i < all; i++) {
+        const int v = window10(i, 0, 0);
+        if (abs(v - as_film) <= 1) films++;
+        else { CHECK(abs(v - as_hdr) <= 1, "picture %d of the window has %d: that is neither HDR's %d nor the film's %d", i, v, as_hdr, as_film); scenes++; }
+    }
+    CHECK(films >= 36 && scenes >= 36 && rs_makes(&rs_choice), "%d of films, %d of scenes", films, scenes);
+    // HDR turned off in F10 and on again (in thousandths and one more, hdr-options.h), where the title's codes stay what they are.
+    for (int turn = 0; turn < 4; turn++) {
+        atomic_store(&hdr_menu[HDR_OUTPUT], turn & 1 ? 1001 : 1);
+        for (int i = 0; i < 3; i++) picture10(700, NO_HUD, NO);
+        const int v = still(700, NO_HUD, NO, NULL);
+        CHECK(turn & 1 ? abs(v - shown[5]) <= 1 : v < shown[5] - 20, "HDR %s in F10: %d, with HDR it was %d", turn & 1 ? "on" : "off", v, shown[5]);
+    }
+    CHECK(!atomic_load(&stub.wrong) && !atomic_load(error_word) && rs_makes(&rs_choice));
+    printf("redstone-present: PASS, HDR10 in format %d, films and F10 between%s\n", ten_format, fl_asked() ? ", the window asked late" : "");
+    fflush(NULL);
+    _exit(0);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -224,7 +368,7 @@ int main(void)
             { @selector(addPresentedHandler:), (IMP)hears_ }, { @selector(presentedTime), (IMP)time_ } };
         for (int i = 0; i < 5; i++) class_replaceMethod(k, with[i].s, with[i].f, method_getTypeEncoding(class_getInstanceMethod(k, with[i].s)));
         one = nil;
-        up.len = 65536 * 4 * 16;
+        up.len = 65536 * 4 * 17;
         call(16, &up);
         CHECK(up.ok);
         color = texture_(MTLPixelFormatRGBA16Float, IW, IH);
@@ -245,6 +389,12 @@ int main(void)
         stub.rounds = 50;
         id<MTLCommandBuffer> warm = [reads commandBuffer];                // the stand-in's program, which the first picture must not wait for
         stub_encode(warm, OBJ(pictures[0]), OBJ(pictures[1]), OBJ(hud), nil, nil);
+
+        ten_format = getenv("TEST_TEN") ? atoi(getenv("TEST_TEN")) : 0;
+        if (ten_format) {
+            if (!hdr_on()) { puts("redstone-present: SKIPPED, HDR10: no screen of this Mac shows HDR now"); fflush(NULL); _exit(0); }
+            hdr10();
+        }
 
         // Being made in the background: MetalFX has the pictures meanwhile, and gives them away.
         stub.ready = 0;
@@ -389,6 +539,8 @@ run() {
 }
 run WINMAC_FG_LATE=0
 for pictures in 2 3 4; do for neural in 0 1; do run WINMAC_FG_PICTURES=$pictures WINMAC_REDSTONE_NEURAL=$neural; done; done
+# The title's HDR10 pictures: RGB10A2 and BGR10A2.
+for ten in 90 94; do for late in 0 1; do run TEST_TEN=$ten WINMAC_HDR=1 WINMAC_FG_LATE=$late; done; done
 run WINMAC_FG_LATE=0 WINMAC_REDSTONE_NEURAL=1
 grep -q 'computes on the graphics chip again, for 5 s' "$TMP/log" || { echo "late networks kept the pictures"; exit 1; }
 grep -q 'for good: the Neural Engine says: the test wants it' "$TMP/log" || { echo "a network that failed kept the pictures"; exit 1; }
