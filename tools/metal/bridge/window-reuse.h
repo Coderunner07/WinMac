@@ -3,8 +3,9 @@
 // straight to the screen, and its memory is compressed: drawn to too soon, rows of it could be read as tiles whose description does not fit any more (a player filmed bars of solid magenta).
 //
 // Here every picture is noted that goes to the window: which piece of memory it is in, when the GPU began to draw it, and when macOS says that it showed. So for each piece that comes back it is known whether the GPU
-// began while the screen still had the last one. A picture reaches the screen in two ways, through the desktop or straight; only the straight one takes half steps of 4.17 ms on a screen of 120 Hz, so a change from one
-// way to the other shows in the times as well, and the log tells how many of those drawn to too soon were beside one. The log says so (wr_line), and WINMAC_WINDOW_HOLD (wr_waits) has whoever draws wait for the screen. On any thread.
+// began while the screen still had the last one. A picture reaches the screen in two ways, through the desktop or straight; only the straight one takes half steps of 4.17 ms on a screen of 120 Hz. So where
+// half steps begin the picture goes straight. Where they end it need not go through the desktop again: a plan may ask for whole ones alone (plan_coarse in redstone-pacing.h). The log tells how many of those drawn to too
+// soon were beside such a change of steps. The log says so (wr_line), and WINMAC_WINDOW_HOLD (wr_waits) has whoever draws wait for the screen. On any thread.
 #pragma once
 #include <dlfcn.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -163,7 +164,7 @@ static int wr_line(char *to, size_t room)
     for (int i = 0; i < s.early && i < WR_EARLY; i++) for (int k = 0; k < s.changes && k < WR_CHANGES; k++) if (fabs(s.at[i] - s.change[k]) < WR_BESIDE) { beside++; break; }
     int at = snprintf(to, room, "%d pictures of the window were drawn to again: %d while the screen still had them, by %.2f ms at most, %d within %.1f ms behind that; %.2f ms behind at the least",
                       s.n, s.stood, s.most * 1e3, s.scan, WR_SCAN * 1e3, s.least * 1e3);
-    if (at > 0 && (size_t)at < room) at += snprintf(to + at, room - (size_t)at, "; %d changes between the desktop's way and the straight one, %d of the %d beside one", s.changes, beside, s.early);
+    if (at > 0 && (size_t)at < room) at += snprintf(to + at, room - (size_t)at, "; the screen went from whole steps to half ones or back %d times, %d of the %d were beside that", s.changes, beside, s.early);
     if (s.held && at > 0 && (size_t)at < room) snprintf(to + at, room - (size_t)at, "; %d waited for the screen, %.2f ms on average, %.2f at most (WINMAC_WINDOW_HOLD)", s.held, s.waited * 1e3 / s.held, s.longest * 1e3);
     return s.n;
 }

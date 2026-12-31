@@ -67,7 +67,7 @@ static void numbers(void)
         shows(g, t);
         if (i == 22 || i == 75) wr_begins(k, t - 5 * WR_SCAN);
     }
-    IS(wr_line(line, sizeof line) == 2 && strstr(line, "; 2 changes between") && strstr(line, ", 1 of the 2 beside one"), "%s", line);
+    IS(wr_line(line, sizeof line) == 2 && strstr(line, "or back 2 times, 1 of the 2 were beside that"), "%s", line);
     // Who draws waits until that time and `behind` it, no longer, and not at all where it is over; and for no more than WR_LOST where nobody tells.
     anew();
     for (int i = 0; i < 3; i++) { f[i] = fake(p[i]); wr_goes((id)f[i]); }
