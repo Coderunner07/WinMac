@@ -289,6 +289,14 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
   [ -z "${WINMAC_REDSTONE_FG:-}" ] || export WINMAC_METALFX_FG_EXPLICIT=1
   d WINMAC_METALFX_FG 1
+  # A picture of the window is drawn to again only when the screen has let go of it: in full screen it was read half drawn, as bars of magenta. 0 turns it off.
+  d WINMAC_WINDOW_HOLD 1
+  # And its memory is not compressed, for the moment in which macOS changes how it shows the window and nobody can wait in time. 0 turns it off.
+  d WINMAC_WINDOW_PLAIN 1
+  # After the GPU gave up a picture, the ones behind it wait until they are drawn, and a failed one is not shown. 0 turns it off.
+  d WINMAC_HIDE_FAILED_PICTURES 1
+  # AMD Redstone at 2x notices within seconds that its frames reach the screen sooner, as in full screen. 0 turns it off.
+  d WINMAC_FG_SOONER 1
   # A wrap that overlaps no other is added without the lock that every heap slot built on a recording thread reads,
   # and on which those threads stood. 0 turns it off.
   d WINMAC_METAL_WRAP_FAST 1
@@ -346,7 +354,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
   # AMD Redstone, a second maker of generated frames beside MetalFX (WINMAC_REDSTONE_FG=1; tools/macos/redstone/README.md).
-  # MetalFX stays the default on every Apple family. The folder is named whenever it is there, so that F10 can choose it.
+  # It is the default where the Neural Engine does its work: Apple family 9 and later under native ARM64 Wine, once Setup has
+  # made and tested its networks for this output size. Everywhere else MetalFX is. A choice of the caller's or one saved with
+  # F10 comes before both, and MetalFX steps in where Redstone cannot. The folder is named whenever it is there, so that F10 can choose it.
   # Its two networks may run on the Neural Engine on Apple family 9 and later if they were made for that (install.sh
   # --neural), which leaves the GPU less of the work; families 7 and 8 keep them on the GPU unless WINMAC_REDSTONE_NEURAL=1 asks for it. Only under native ARM64 Wine:
   # macOS gives the Neural Engine to no program under Rosetta. This only allows it: the networks are opened when Redstone is
@@ -356,6 +366,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     d WINMAC_REDSTONE_ROOT "$redstone_dir"
     if [ "$fg_family" -ge 1009 ] && [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ -d "$redstone_dir/neural" ]; then
       d WINMAC_REDSTONE_NEURAL 1
+      # Not for whoever named a maker or turned the Neural Engine off, and not where its test failed on this Mac.
+      if [ -z "$WINMAC_METALFX_FG_EXPLICIT" ] && [ "$WINMAC_REDSTONE_NEURAL" != 0 ] \
+          && grep -q '"ok": *true' "$redstone_dir/neural/${WINMAC_OUTPUT:-1920x1080}/redstone.json" 2> /dev/null; then
+        d WINMAC_REDSTONE_FG 1
+      fi
     fi
   elif [ "${WINMAC_REDSTONE_FG:-0}" = 1 ]; then
     echo "AMD Redstone was asked for and is not set up: MetalFX makes the generated frames. Setup: sh tools/macos/redstone/install.sh" >&2

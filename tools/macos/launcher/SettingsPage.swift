@@ -104,7 +104,7 @@ struct OptionRow: View {
 
     /// AMD Redstone is chosen and not ready: what happens instead, and the way to its panel.
     private var missing: (text: String, button: String)? {
-        option.id == generatedFrames.id && s.redstoneChosen ? Settings.redstoneNote(s.redstone) : nil
+        option.id == generatedFrames.id ? s.redstoneMissing : nil
     }
 
     private var hint: String {
@@ -177,7 +177,7 @@ struct OptionPicker: View {
         let grid = !isUpscaler || s.fsrReducedGrid
         let isFrames = option.id == generatedFrames.id
         return Picker(option.name, selection: Binding(
-            get: { s.settings.values[option.id] ?? (isFrames ? "1" : nil) }, set: { s.settings.choose(option.id, $0); changed() })) {
+            get: { s.settings.values[option.id] ?? (isFrames ? (s.settings.redstoneByDefault ? "3" : "1") : nil) }, set: { s.settings.choose(option.id, $0); changed() })) {
             // Frame generation has its default among its three choices, and says so there.
             if !isFrames { Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: fsr)
                  : PadOptions.byKey[option.id] != nil ? s.settings.padDefault(option) : defaultLabel).tag(nil as String?) }

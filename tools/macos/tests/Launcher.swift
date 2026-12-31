@@ -415,10 +415,29 @@ struct LauncherTests {
         precondition(s.inactiveReason(neural) == "Set Frame generation to AMD Redstone first." && s.environment[neural] == nil)
         s.values = [fg: "3", wineRuntime.id: "arm64-fex"]
 
-        // The menu and the texts say what will run.
-        precondition(s.frameGenerationLabel("1", "MetalFX", redstone: .missing) == "MetalFX (default, recommended)")
+        // The menu and the texts say what will run. AMD Redstone is the default where the Neural Engine can do its work.
+        precondition(s.redstoneByDefault && s.frameGenerationLabel("1", "MetalFX", redstone: .missing) == "MetalFX")
+        for (key, value) in [(wineRuntime.id, nil), (neural, "0"), ("WINMAC_OUTPUT", "1152x720")] as [(String, String?)] {
+            var other = s
+            other.values[key] = value
+            precondition(!other.redstoneByDefault && other.frameGenerationLabel("1", "MetalFX", redstone: .ready) == "MetalFX (default)", key)
+            precondition(other.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone", key)
+        }
+        Settings.neuralEngine = false
+        precondition(!s.redstoneByDefault, "an M1 or M2")
+        Settings.neuralEngine = true
+        precondition(s.defaultNote(.ready, neural: .ready) == nil && s.defaultNote(.missing, neural: nil)?.button == "Install…")
+        precondition(s.defaultNote(.ready, neural: .missing)?.button == "Prepare…" && s.defaultNote(.ready, neural: .failed)?.text.contains("MetalFX makes the frames") == true)
+        // Two frames for one unless somebody chooses more, and those are called experimental.
+        precondition(redstonePictures.defaultLabel == "2× (default)" && redstonePictures.choices.map(\.0) == ["3", "4"]
+                     && redstonePictures.choices.allSatisfy { $0.1.contains("(experimental)") })
+        for (chosen, sent) in [(nil, nil), ("3", "3"), ("4", "4")] as [(String?, String?)] {
+            s.values[redstonePictures.id] = chosen
+            precondition(s.inactiveReason(redstonePictures.id) == nil && s.environment[redstonePictures.id] == sent)
+        }
+        s.values[redstonePictures.id] = nil
         precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .missing) == "AMD Redstone (not installed)")
-        precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone")
+        precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone (default)")
         precondition(s.frameGenerationLabel("0", "Off", redstone: .missing) == "Off")
         precondition(Settings.redstoneNote(.ready) == nil && Settings.redstoneNote(.missing)?.text.contains("MetalFX makes the frames") == true)
         precondition(s.frameGenerationHint(redstone: .missing, chosen: true).hasPrefix("AMD Redstone is not installed"))

@@ -264,10 +264,23 @@ final class Session: ObservableObject {
     @Published private(set) var installingRedstone = false
     @Published private(set) var redstoneFailure: String?
 
-    /// Chosen here, or with F10 while the choice is left to the game.
+    /// Chosen here, or with F10 while the choice is left to the game, or the default where neither chose.
     var redstoneChosen: Bool {
         guard settings.inactiveReason(generatedFrames.id) == nil else { return false }
-        return settings.values[generatedFrames.id].map { $0 == "3" } ?? (f10["frame_generation"]?.lowercased() == "redstone")
+        if let here = settings.values[generatedFrames.id] { return here == "3" }
+        guard let there = f10["frame_generation"]?.lowercased(), there != "default" else { return settings.redstoneByDefault }
+        return there == "redstone"
+    }
+
+    /// It makes the frames because nobody chose, here or with F10.
+    var redstoneIsDefault: Bool {
+        settings.values[generatedFrames.id] == nil && ["default", nil].contains(f10["frame_generation"]?.lowercased()) && settings.redstoneByDefault
+    }
+
+    /// What stands between AMD Redstone and its frames, for the settings and the Play page. Nil when nothing does, or it is not chosen.
+    var redstoneMissing: (text: String, button: String)? {
+        guard redstoneChosen else { return nil }
+        return redstoneIsDefault ? settings.defaultNote(redstone, neural: redstoneNeural) : Settings.redstoneNote(redstone)
     }
 
     /// What it depends on besides the files: another folder, output size or Wine needs another look.

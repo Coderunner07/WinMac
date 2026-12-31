@@ -206,7 +206,9 @@ enum F10 {
             let own = environment[choice.target]
             if choice.yields && own != nil { return nil }
             // A pad's default depends on its other options: only a choice of the player's own is said to lose.
+            // The maker of generated frames goes by the Mac, the Wine and the output size.
             let usual = PadOptions.keys.contains(choice.target) ? nil
+                : choice.target == generatedFrames.id && settings.redstoneByDefault ? "3"
                 : catalogue[choice.target]?.defaultValue(family: MacHardware.familyNumber)
             guard let asked = own ?? usual, !["unset", "auto", "unknown"].contains(asked), asked != picked.value,
                   !equal(asked, picked.value) else { return nil }

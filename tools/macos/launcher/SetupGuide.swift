@@ -439,7 +439,8 @@ struct SetupGuide: View {
         }
     }
 
-    /// The optional AMD Redstone: another maker of generated frames beside MetalFX, which stays the default.
+    /// AMD Redstone, the maker of generated frames where the Neural Engine can help. WinMac does not contain it, so it is
+    /// installed here, or skipped: MetalFX makes the frames then.
     @ViewBuilder var redstone: some View {
         let state = s.redstone
         let tools = prerequisites?.tools
@@ -447,7 +448,7 @@ struct SetupGuide: View {
         Panel {
             HStack {
                 Text("AMD Redstone").font(.title3.bold())
-                Text("Optional").font(.callout).foregroundStyle(.secondary)
+                Text(s.settings.redstoneByDefault ? "Recommended" : "Optional").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if Settings.frameGeneration, state != .missing || redstoneSkipped {
                     Button(action) { confirmRedstone = true }.disabled(s.running || tools != true)
@@ -489,7 +490,9 @@ struct SetupGuide: View {
                 case .missing where redstoneSkipped:
                     Text("Skipped. MetalFX makes the frames of frame generation until you install it.").foregroundStyle(.secondary)
                 case .missing:
-                    Text("Makes the added frames of frame generation with AMD’s network instead of MetalFX. At higher output sizes it costs more graphics time than MetalFX, unless the Neural Engine helps. That needs Native ARM64 Wine and an M3 or newer. MetalFX stays the default until you choose AMD Redstone.")
+                    Text((s.settings.redstoneByDefault
+                         ? "Makes the added frames of frame generation with AMD’s network on this Mac’s Neural Engine. Moving edges are cleaner than with MetalFX, and input takes a few milliseconds longer. Once installed it is the default. Until then, or if you skip it, MetalFX makes the frames."
+                         : "Makes the added frames of frame generation with AMD’s network instead of MetalFX. At higher output sizes it costs more graphics time than MetalFX, unless the Neural Engine helps. That needs Native ARM64 Wine and an M3 or newer. Here MetalFX stays the default until you choose AMD Redstone."))
                         .fixedSize(horizontal: false, vertical: true)
                     Text("Installing downloads 37 MB from AMD and keeps about 35 MB in your Library folder.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

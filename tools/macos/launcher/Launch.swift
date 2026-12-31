@@ -55,13 +55,14 @@ let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|fsr4-lite-rg:FSR 4 Lite, reduced grid|fsr4-full-rg:FSR 4.1.1 full, reduced grid|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
     "FSR 4 needs its optional component (Setup → FSR 4 upscaler → Install). Above 1920 × 1080 only FSR 4 Lite runs, and a component installed before 20 Dec 2026 must be installed again for it. Otherwise MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
 // "3" is the launcher's own value, the number F10 has for it too: the game gets frame generation with WINMAC_REDSTONE_FG
-// (tools/macos/redstone). Unset is MetalFX. A choice made here beats the one saved with F10; unset leaves it to F10.
+// (tools/macos/redstone). Unset leaves it to F10, and without a choice there AMD Redstone makes them where
+// `redstoneByDefault` says so, else MetalFX. A choice made here beats the one saved with F10.
 let generatedFrames = Option("METALFX_FG", "Frame generation", "0:Off|1:MetalFX|3:AMD Redstone",
-    "Adds a made frame between two drawn ones, so motion looks smoother. MetalFX is Apple’s way, and recommended. AMD Redstone makes the frames with AMD’s network. At higher output sizes it costs more graphics time than MetalFX, unless the Neural Engine helps. Needs macOS 26, and FSR 4 or MetalFX temporal as the upscaler.")
+    "Adds a made frame between two drawn ones, so motion looks smoother. AMD Redstone makes the frames with AMD’s network. It is the default with Native ARM64 Wine on an M3 or newer, where the Neural Engine does the work: moving edges are cleaner, and input takes a few milliseconds longer. MetalFX is Apple’s way and the default everywhere else. It also steps in where AMD Redstone cannot. Needs macOS 26, and FSR 4 or MetalFX temporal as the upscaler.")
 let redstoneNeural = Option("REDSTONE_NEURAL", "Neural Engine for Redstone", "0:Off",
     "Automatic lets the Neural Engine do AMD Redstone’s network, so the graphics chip has less to do. It needs Native ARM64 Wine and an M3 or newer, and is prepared for one output size at a time on Setup → AMD Redstone. Otherwise the graphics chip does all of it.")
-let redstonePictures = Option("FG_PICTURES", "Frame multiplier for Redstone", "3:Up to 3×|4:Up to 4×",
-    "How many frames AMD Redstone may show for each drawn one, as many as your screen has room for. 3× and 4× are meant for 120 Hz; at 60 Hz they change little. The game itself gets no faster, and each made frame takes some graphics time.")
+let redstonePictures = Option("FG_PICTURES", "Frame multiplier", "3:Up to 3× (experimental)|4:Up to 4× (experimental)",
+    "How many frames AMD Redstone may show for each drawn one. 2× is the default and the smoothest. 3× and 4× are experimental: they need a 120 Hz screen, frames are spaced less evenly, and input takes longer. The game itself gets no faster. MetalFX always makes one frame between two.")
 let display = [
     renderQuality,
     upscaler,
@@ -895,6 +896,10 @@ struct Settings: Codable {
     /// macOS gives the Neural Engine to no program under Rosetta.
     var neuralPossible: Bool { Self.neuralEngine && wineArm64 }
 
+    /// Whether AMD Redstone makes the frames when nobody chose: where the Neural Engine can do its work. The launch script
+    /// (play-main-mac.sh) decides the same way and asks for the files too; without them MetalFX makes the frames.
+    var redstoneByDefault: Bool { neuralSize != nil && values[redstoneNeural.id] != "0" }
+
     /// The output sizes AMD Redstone makes frames for (tools/macos/redstone/layout.py).
     static let redstoneSizes: Set = ["1920x1080", "2560x1440", "3840x2160", "1920x1200", "2560x1600", "3456x2160", "2560x1080",
                                      "3440x1440", "3840x1600", "2304x1440", "1728x1080", "1664x936", "1280x720"]
@@ -917,7 +922,8 @@ struct Settings: Codable {
 
     func frameGenerationLabel(_ value: String, _ label: String, redstone: Redstone) -> String {
         switch value {
-        case "1": label + " (default, recommended)"
+        case "1" where !redstoneByDefault: label + " (default)"
+        case "3" where redstoneByDefault && redstone == .ready: label + " (default)"
         case "3" where redstone == .missing: label + " (not installed)"
         case "3" where redstone == .outdated: label + " (update it)"
         case "3" where redstone == .broken: label + " (repair it)"
@@ -932,6 +938,16 @@ struct Settings: Codable {
         case .missing: ("AMD Redstone is not installed, so MetalFX makes the frames.", "Install…")
         case .outdated: ("AMD Redstone was prepared by another version of WinMac. Update it.", "Update…")
         case .broken: ("AMD Redstone is not ready on this Mac. MetalFX makes the frames where it cannot.", "Repair…")
+        }
+    }
+
+    /// The same where nobody chose it: as the default it needs its networks for the Neural Engine at this output size.
+    func defaultNote(_ state: Redstone, neural: RedstoneNeural?) -> (text: String, button: String)? {
+        if let note = Self.redstoneNote(state) { return note }
+        switch neural {
+        case .missing: return ("AMD Redstone is not prepared for \(Self.sizeWords(outputSize)) yet, so MetalFX makes the frames.", "Prepare…")
+        case .failed: return ("The Neural Engine did not pass its test at \(Self.sizeWords(outputSize)), so MetalFX makes the frames.", "Details…")
+        case .ready, nil: return nil
         }
     }
 

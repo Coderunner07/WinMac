@@ -1,8 +1,9 @@
 # AMD Redstone frame generation for WinMac
 
-An option. AMD's frame generation of the FidelityFX SDK 2.4.0 ("ML Frame Generation 4.0.2", part of what AMD calls
-Redstone) makes the picture between two rendered ones with two neural networks. **MetalFX stays the default** for
-generated frames; without this folder nothing changes.
+AMD's frame generation of the FidelityFX SDK 2.4.0 ("ML Frame Generation 4.0.2", part of what AMD calls
+Redstone) makes the picture between two rendered ones with two neural networks. It is the default for
+generated frames on Apple family 9 (M3, M4) and later with native ARM64 Wine, once its networks for the Neural Engine are made
+and tested for the output size. **Everywhere else MetalFX is**, and without this folder nothing changes.
 
 Nothing of AMD's is in this repository. `install.sh` takes what it needs from AMD's own file, on your Mac.
 

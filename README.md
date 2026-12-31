@@ -203,7 +203,7 @@ RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title
 
 Frame generation is the F10 menu's row (MetalFX, macOS 26 or newer); `WINMAC_METALFX_FG=0` in front of a launcher turns it off, whatever that row says.
 
-**AMD Redstone (optional).** AMD's network can make the generated frames instead of MetalFX, which stays the default. In WinMac.app, **Setup → AMD Redstone** installs it (a 37 MB download from AMD, after a question; it needs Apple's command line tools), and **Settings → Picture → Frame generation** chooses it. MetalFX steps in where it cannot. Not measured on any Mac with WinMac yet ([docs/tuning.md](docs/tuning.md)).
+**AMD Redstone (recommended on an M3 or newer with Native ARM64 Wine).** AMD's network makes the generated frames there, on the Neural Engine; everywhere else, and until it is installed, MetalFX does. WinMac does not contain AMD's files. In WinMac.app, **Setup → AMD Redstone** installs it (a 37 MB download from AMD, after a question; it needs Apple's command line tools), and **Settings → Picture → Frame generation** chooses between the two. **Frame multiplier** there shows 2× (default), 3× or 4× (both experimental). MetalFX steps in where AMD Redstone cannot. Played on an M5 Pro only so far ([docs/tuning.md](docs/tuning.md)).
 
 **Compute lighting** changes translation settings and may trigger a separate shader preparation pass.
 
