@@ -419,7 +419,8 @@ struct LauncherTests {
         precondition(factor.extra.isEmpty && factor.values["WINMAC_METALFX_FG_FACTOR"] == "3")
         if Settings.frameGeneration { precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == "3") }
         factor.values["WINMAC_METALFX_FG"] = "0"
-        precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == nil)
+        factor.values["WINMAC_METALFX_FG_TARGET"] = "120"
+        precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == nil && factor.environment["WINMAC_METALFX_FG_TARGET"] == nil)
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")

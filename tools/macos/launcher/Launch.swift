@@ -11,6 +11,7 @@ struct Option: Identifiable {
         switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
         case "WINMAC_METALFX_FG_FACTOR": "2× (default)"
+        case "WINMAC_METALFX_FG_TARGET": "Off (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
         case "WINMAC_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
@@ -59,6 +60,8 @@ let display = [
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_FACTOR", "Frame generation multiplier", "2:2×|3:3×|4:4×",
            "How many frames are shown for each one the game draws: 30 becomes 60, 90 or 120. More look smoother, cost GPU time and make the controls answer a little later. Use 4× on a 120 Hz screen. Measured on M5 only. Also in the game: F10, FG multiplier."),
+    Option("METALFX_FG_TARGET", "Adaptive frame generation", "0:Off|60:60 a second|80:80 a second|120:120 a second",
+           "Shows this many frames a second, evenly, while the game's own rate goes up and down: more or fewer are made as needed. It decides in place of the multiplier. Best at or under your screen's refresh rate. Measured on M5 only. Also in the game: F10, FG target."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
@@ -571,7 +574,7 @@ struct Settings: Codable {
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
-        if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { ["WINMAC_METALFX_FG_CLEAN", "WINMAC_METALFX_FG_FACTOR"].contains($0.id) } }
+        if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { ["WINMAC_METALFX_FG_CLEAN", "WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_TARGET"].contains($0.id) } }
         return options
     }
 

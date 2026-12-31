@@ -95,6 +95,74 @@ int main(void) {
     fg3_plan(&c, 800 + dt - 0.0084, dt, 4, four); fg3_sooner(&c, 4, four);
     for (int i = 1; i < 4; i++) { assert(fabs(four[i] - last - dt / 4) < 0.0005); last = four[i]; }
     assert(NEAR(c.next - last, dt / 4));
+    // A target: 80 a second from frames of 22 to 45 ms that are ready up to 6 ms early or late. After the first two seconds
+    // 98 % of the steps are even to a millisecond (96 % at 120: 45 ms take more than the five there are), what they show
+    // moves as far as the time between them, and the wait stays bounded.
+    for (int fps = 60; fps <= 120; fps += fps == 60 ? 20 : 40) {
+        FGAGrid g = {0}; FGAClock k = {0}; FGAPlan p; double d[FGA_MOST];
+        const double step = 1.0 / fps;
+        double t = 0, world = 0, shown = 0, seen = 0, most = 0; int many = 0, odd = 0, off = 0;
+        for (int n = 0; n < 6000; n++) {
+            const double len = 0.0335 + 0.0115 * sin(n / 40.0);
+            t += len;
+            fga_grid(&g, len, len, step, &p);
+            fga_due(&k, 1000 + t + 0.012 * ((double)rand() / RAND_MAX), &p, d);
+            assert(p.count >= 1 && p.count <= FGA_MOST);
+            for (int i = 0; i < p.count; i++) {
+                const double what = world + p.at[i] * p.dt;
+                assert(p.at[i] > 0 && p.at[i] <= 1 && (!shown || d[i] > shown));
+                if (n > 60) { many++; odd += fabs(d[i] - shown - step) > 0.001; off += fabs(what - seen - step) > 0.13 * step + 0.0002; }
+                shown = d[i]; seen = what;
+            }
+            world += p.dt;
+            if (n > 60 && d[p.count - 1] - (1000 + t) > most) most = d[p.count - 1] - (1000 + t);
+        }
+        printf("target %d: %d pictures in %.0f s, %.2f %% of the steps off by over 1 ms, %.2f %% of the motion, at most %.0f ms after the frame\n", fps, many, t, 100.0 * odd / many, 100.0 * off / many, most * 1e3);
+        assert(fabs(many / t - fps) < fps * (fps > 80 ? 0.04 : 0.02) && odd < many / (fps > 80 ? 30 : 50) && off < many / 50 && most < 0.045 + 0.012 + FG3_LEAD + FGA_CALM);
+        // A hitch of 200 ms: gone through in an ordinary frame's time, and it leaves no wait. One that is drawn 150 ms late
+        // too leaves one, which is gone within three seconds.
+        FGAGrid g2 = g; FGAClock k2 = k; double t2 = t + 0.2;
+        fga_grid(&g2, 0.2, 0.2, step, &p); fga_due(&k2, 1000 + t2, &p, d); assert(d[p.count - 1] - (1000 + t2) < 0.07);
+        t2 += dt; fga_grid(&g2, dt, dt, step, &p); fga_due(&k2, 1000 + t2, &p, d); assert(d[p.count - 1] - (1000 + t2) < 0.07);
+        fga_grid(&g, 0.2, 0.2, step, &p); assert(p.count >= 1 && p.real && p.at[p.count - 1] == 1 && p.dt < 0.05);
+        t += 0.2; fga_due(&k, 1000 + t + 0.15, &p, d); // (drawn 150 ms late too)
+        shown = d[p.count - 1];
+        for (int n = 0; n < 90; n++) { t += dt; fga_grid(&g, dt, dt, step, &p); fga_due(&k, 1000 + t, &p, d); assert(d[0] > shown); shown = d[p.count - 1]; }
+        assert(k.spare[(k.n - 1) % FGA_SEEN] < FGA_HOLD + 0.002);
+    }
+    { // On the screen: asked for close to the edge of a refresh and moving about it, each still gets a step of two. Seen at odd
+      // times (no fixed refresh), or at a target that does not fit, nothing is moved.
+        FGAScreen s = {0}; const double r = 1 / 120.0; double last = 0, was = 0;
+        for (int n = 0; n < 80; n++) fga_screen_seen(&s, 500 + 2 * n * r + 1e-4 * (n % 3), r);
+        assert(s.steady > FGA_REGULAR);
+        for (int n = 0; n < 500; n++) {
+            const double due = 501 + 2 * n * r + 0.003 * ((double)rand() / RAND_MAX - 0.5), at = fga_snap(&s, &last, 2 * r, due);
+            assert(at - due > -0.06 * r && at - due < 1.45 * r && (n < 100 || fabs(at - was - 2 * r) < 1e-6)); // (it finds its place once)
+            was = at;
+        }
+        const double jump = fga_snap(&s, &last, 2 * r, was + 4.8 * r); assert(fabs(jump - was - 5 * r) < 1e-6); // a late frame
+        assert(fga_snap(&s, &last, 2 * r, jump - 9 * r) > jump); // never back
+        assert(fga_snap(&s, &last, 1.5 * r, 700.001) == 700.001 && !last);
+        for (int n = 0; n < 40; n++) fga_screen_seen(&s, 600 + n * 0.0117, r);
+        assert(fga_snap(&s, &last, 2 * r, 700.001) == 700.001);
+        // A screen that shows each when it is asked for: it is tried a few times in ten minutes, and else nothing is moved.
+        s = (FGAScreen){0}; last = 0; int moved = 0;
+        for (int n = 0; n < 36000; n++) {
+            const double due = 1000 + 2 * n * r + 0.003 * sin(n / 900.0), at = fga_snap(&s, &last, 2 * r, due);
+            moved += at != due;
+            fga_screen_seen(&s, at + 0.0013, r);
+        }
+        assert(moved < 20);
+    }
+    { // 60 from an even 30: the rendered pictures come to be shown themselves. From 90: fewer than are rendered.
+        FGAGrid g = {.left = 0.005}; FGAPlan p; int real = 0, all = 0;
+        for (int n = 0; n < 300; n++) { fga_grid(&g, dt, dt, 1 / 60.0, &p); all += p.count; if (n >= 200) { real += p.real; assert(p.count == 2); } }
+        assert(real == 100 && all >= 600 && all <= 601); // (one more, once, as the grid comes onto them)
+        all = 0;
+        for (int n = 0; n < 900; n++) { fga_grid(&g, 1 / 90.0, 1 / 90.0, 1 / 60.0, &p); all += p.count; }
+        assert(abs(all - 600) < 6);
+        fga_grid(&g, NAN, NAN, 1 / 60.0, &p); assert(p.dt > 0 && p.dt < 0.3); // no number does no harm
+    }
     puts("clock passed");
 }
 C
@@ -120,11 +188,15 @@ static _Atomic u64 errors, *error_word = &errors;
 static _Atomic int resident;
 static void make_resident(id<MTLAllocation> a) { (void)a; atomic_fetch_add(&resident, 1); }
 static void unresident(id<MTLAllocation> a) { (void)a; atomic_fetch_sub(&resident, 1); }
+static int target;
 static int pace_on(void) { return 0; }
 static void pace_display(id<CAMetalDrawable> d, u64 frame, int made) { (void)d; (void)frame; (void)made; }
-enum { FG_PROJECT_MORE = 2 };
+enum { FG_PROJECT_MORE = 4 };
+static _Atomic int fg3_screen_hz;
+static int fg_project_target(void) { return target; }
 static int fg_project_factor(void) { return atoi(getenv("WINMAC_METALFX_FG_FACTOR")); }
 #include "tools/metal/bridge/fg-triple.h"
+#define fg3_submit(SET, MADE, EV, VALUE, LIMIT, DT, FRAME, FRESH) fg3_submit(SET, fg3_show(MADE, DT, NO), EV, VALUE, LIMIT, FRAME, FRESH)
 static void idle(void) { dispatch_sync(fg3_line, ^{}); }
 int main(void) { @autoreleasepool {
     device = MTLCreateSystemDefaultDevice();
@@ -183,6 +255,21 @@ int main(void) { @autoreleasepool {
     from = CACurrentMediaTime(); fg3_drain(); took = CACurrentMediaTime() - from; assert(took < 0.35);
     idle(); assert(layer->asked == 1 && !atomic_load(&fg3_showing)); layer->slow = 0;
     set = fg3_take(); assert(set >= 0); fg3_submit(set, made, ev, 3, 5, dt, 8, YES); idle(); assert(layer->asked == 1 + of); // and on again
+    // A target: as many as are due, a made one last or the rendered one, a third set, and none at all when it is faster.
+#undef fg3_submit
+    target = 80; fga_before = CACurrentMediaTime() - dt;
+    for (int n = 0; n < 6; n++) {
+        usleep(20000); layer->asked = 0; fga_next(0.033, n > 0);
+        set = fg3_take(); assert(set >= 0 && fga_on);
+        const FG3Show show = fg3_show(MAX(fga_plan.count - fga_plan.real, 1), dt, YES);
+        assert(show.plan.count == fga_plan.count && (!fga_plan.real || show.tex[show.plan.count - 1] == FG3_REAL));
+        fg3_submit(set, show, ev, 3, 5, 9, NO); idle(); assert(layer->asked == show.plan.count);
+    }
+    fga_plan.count = 0; set = fg3_take(); layer->asked = 0; fg3_submit(set, fg3_show(1, dt, YES), ev, 3, 5, 9, NO); idle(); assert(!layer->asked);
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    int held[3]; for (int i = 0; i < 3; i++) assert((held[i] = fg3_take()) >= 0);
+    for (int i = 0; i < 3; i++) { fg3_written(fg3_sets[held[i]].writes, NO); fg3_give_back(held[i]); }
+    target = 0; fga_next(0, YES); set = fg3_take(); assert(!fg3_third && !fga_on); fg3_written(fg3_sets[set].writes, NO); fg3_give_back(set);
     // Copies that fail: a new queue twice, then the ordinary way.
     NSError *bad = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout userInfo:nil];
     for (int i = 0; i < 3; i++) { assert(fg3_on()); id q = fg3_queue; fg3_copy_failed(bad); idle(); assert(fg3_queue && fg3_queue != q); }
@@ -196,7 +283,8 @@ for factor in 3 4; do WINMAC_METALFX_FG_FACTOR=$factor MTL_DEBUG_LAYER=1 "$tmp/l
 grep -q 'fg3_on() && mfx_fg_enabled' tools/macos/metal-bridge.sh
 # No set to be had: the frame goes the ordinary way and is not lost.
 grep -q 'if (triple && set3 < 0) { triple = NO; fg3_drain(); }' tools/macos/metal-bridge.sh
-grep -q '0.5f - 1.0f / (extra + 2)' tools/metal/bridge/mtl4-fx.h
+grep -q '(float)(i + 1) / (extra + 2)' tools/metal/bridge/mtl4-fx.h
+grep -q '0.5f - at\[0\]' tools/metal/bridge/mtl4-fx.h
 if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ]; then echo 'FG factor 3: clock only (macOS 26 or newer for the rest)'; exit 0; fi
 pids=
 for shape in ADAPTIVE BALANCED; do for third in 1 2; do

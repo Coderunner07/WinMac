@@ -40,7 +40,9 @@ static id<MTLComputePipelineState> fg_settle_third_pso[2]; // the same two for a
 static id<MTLComputePipelineState> fg_around_pso; // its helper, there with it
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
-enum { FG_PROJECT_MORE = 2 };
+enum { FG_PROJECT_MORE = 4 };
+static float fg_project_at[1 + FG_PROJECT_MORE]; // the times of the next call's pictures, 0 the one before and 1 the new one; [0] = 0: evenly spread
+static _Atomic int fg_target_asked = -1; // pictures a second the settings menu asks for (0 none), -1 for what the environment says
 static id<MTLTexture> fg_project_more[FG_PROJECT_MORE]; // the made pictures after the first of the next call, with WINMAC_METALFX_FG_FACTOR=3 or 4 (mtl4-fx.h)
 static BOOL fg_project_failed, fg_project_ready;
 static BOOL fg_project_no_depth; // the last picture's depth was not kept: the settle step does without
@@ -58,14 +60,24 @@ static id<MTLTexture> fg_project_plane(id<MTLDevice> d, id<MTLTexture> src)
     return [d newTextureWithDescriptor:desc];
 }
 
+// WINMAC_METALFX_FG_TARGET: pictures a second to show, whatever the title draws (fg-triple-clock.h). 0: none asked for.
+static int fg_project_target(void)
+{
+    const int asked = atomic_load(&fg_target_asked);
+    const char *e = getenv("WINMAC_METALFX_FG_TARGET");
+    const int fps = asked >= 0 ? asked : e ? atoi(e) : 0;
+    return fps >= 40 && fps <= 240 ? fps : 0;
+}
 // Pictures shown for each rendered one: 2, or 3 or 4 as WINMAC_METALFX_FG_FACTOR says.
-static int fg_project_factor(void)
+static int fg_project_multiplier(void)
 {
     const int asked = atomic_load(&fg_factor_asked);
     if (asked) return asked;
     const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
     return e && (!strcmp(e, "3") || !strcmp(e, "4")) ? *e - '0' : 2;
 }
+// The same with a target: more than one made picture, how many is the target's.
+static int fg_project_factor(void) { return fg_project_target() ? 4 : fg_project_multiplier(); }
 static id<MTLComputePipelineState> fg_settle_variant(id<MTLDevice> d, bool is_layered, bool third, NSError **err)
 {
     MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];

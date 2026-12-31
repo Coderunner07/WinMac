@@ -809,8 +809,12 @@ static void sync_arm64_metal_view(void *mv_ptr);
 
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
+static _Atomic int fg3_screen_hz; // the most the window's screen shows a second; 0: not known (fg-triple.h)
 static CGSize fit_layer_main(void)
 {
+    NSView *shown_in = (__bridge NSView *)metal_view;
+    NSScreen *on = [shown_in isKindOfClass:[NSView class]] ? shown_in.window.screen : nil;
+    atomic_store(&fg3_screen_hz, (int)(on ?: NSScreen.mainScreen).maximumFramesPerSecond);
     // Frame interpolation holds two drawables at a time.
     if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
         layer.maximumDrawableCount = 3;
@@ -1664,7 +1668,8 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says);
-//         4: pictures shown for each of the title's (2, 3 or 4, 0 as WINMAC_METALFX_FG_FACTOR says).
+//         4: pictures shown for each of the title's (2, 3 or 4, 0 as WINMAC_METALFX_FG_FACTOR says);
+//         5: pictures shown a second, whatever the title draws (0 off, 40 to 240, 1 as WINMAC_METALFX_FG_TARGET says).
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -1741,11 +1746,18 @@ static NTSTATUS panel(void *p)
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;
             a->value = fg_clean_on;
             a->ok = 1;
+        } else if (a->op == 2 && a->slot == 5) {
+            mfx_fg_init();
+            const int was = fg_project_target();
+            atomic_store(&fg_target_asked, a->value == 1 ? -1 : (int)a->value);
+            a->value = fg_project_target();
+            a->ok = mfx_fg_ok && mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled();
+            if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG target %llu a second (the settings)\n", a->value);
         } else if (a->op == 2 && a->slot == 4) {
             mfx_fg_init();
-            const int was = fg_project_factor();
+            const int was = fg_project_multiplier();
             atomic_store(&fg_factor_asked, a->value >= 2 && a->value <= 4 ? (int)a->value : 0);
-            a->value = fg_project_factor();
+            a->value = fg_project_multiplier();
             // More than one made picture is the settle step's work on the Metal 4 presenter (fg-triple.h).
             a->ok = mfx_fg_ok && mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled();
             if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG factor %llu (the settings)\n", a->value);
@@ -2381,6 +2393,7 @@ static NTSTATUS present(void *p)
         BOOL triple = fg3_on() && mfx_fg_enabled && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
+        if (triple) fga_next(fg_clean() && atomic_load(&fg_snap_valid) ? fg_snap_dt : 0, want_fg); else fga_on = 0;
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
         id<CAMetalDrawable> drawable_interp = want_fg && !triple ? [layer nextDrawable] : nil;

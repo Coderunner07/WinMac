@@ -61,19 +61,19 @@ static BOOL fg_overlay_init(NSUInteger w, NSUInteger h, int count)
 
 // The original overlay can be reused by the game. Snapshot it after matching
 // and display that same snapshot on the real frame. A gap seeds a new pair. `out` gets the overlays of `count` made
-// pictures, evenly spread.
-static BOOL fg_overlay_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> overlay, id<MTLTexture> __strong *out, int count,
+// pictures, evenly spread or at `times` (times[0] > 0).
+static BOOL fg_overlay_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> overlay, id<MTLTexture> __strong *out, int count, const float *times,
     id<MTLBuffer> ubuf, size_t *uused, u64 frame, NSMutableArray *keep) API_AVAILABLE(macos(26.0))
 {
     NSUInteger w = overlay.width, h = overlay.height;
     if (overlay.pixelFormat != MTLPixelFormatRGBA8Unorm || overlay.textureType != MTLTextureType2D
-        || w > 3840 || h > 2160 || !fg_overlay_init(w, h, count)) return NO;
+        || w > 3840 || h > 2160 || !fg_overlay_init(w, h, fg_project_target() ? MAX(count, 3) : count)) return NO; // (with a target the number changes: not new ones each time)
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     if (!ce) return NO;
     [ce waitForFence:mtl4_fence beforeEncoderStages:(MTLStageDispatch | MTLStageBlit)];
     BOOL pair = fg_overlay_frame && frame == fg_overlay_frame + 1;
     if (pair) for (int i = 0; i < count; i++) {
-        const float back = 1.0f - (float)(i + 1) / (count + 1);
+        const float back = 1.0f - (times[0] > 0 ? times[i] : (float)(i + 1) / (count + 1));
         NSUInteger tw = (w + 15) / 16, th = (h + 15) / 16;
         [ce fillBuffer:fg_overlay_field range:NSMakeRange(0, FG_HUD_HEADER) value:0];
         [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];

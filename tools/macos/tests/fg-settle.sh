@@ -888,6 +888,7 @@ static void pair(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4Com
     [cb beginCommandBufferWithAllocator:al];
     size_t used = 0;
     for (int i = 1; i < fg_project_factor() - 1; i++) fg_project_more[i - 1] = out[i];
+    if (fg_project_target()) { fg_project_at[0] = .125f; fg_project_at[1] = .375f; fg_project_at[2] = .875f; }
     BOOL ok = fg_project_encode_mtl4(cb, at, numbers, &used, p.cur, p.prev, p.ui, out[0], p.depth, p.motion, 1.0f, 1.0f, 60.0f, YES, p.reset, [NSMutableArray new], YES, p.layered);
     assert(ok && !fg_project_more[0] && !fg_project_more[1]);
     [cb endCommandBuffer];
@@ -899,6 +900,10 @@ static void parts(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4Co
 {
     const NSUInteger row = OW * 4;
     const int of = fg_project_factor(), made = of - 1;
+    // (with a target: four eighths that are not evenly spread)
+    static const float TIMES[OUTS] = { .125f, .375f, .875f };
+    const BOOL timed = fg_project_target() > 0;
+#define WAY(I) (timed ? (int)(TIMES[I] * STEP) : ((I) + 1) * STEP / of)
     const MTLRegion all = MTLRegionMake2D(0, 0, OW, OH), drawn = MTLRegionMake2D(0, 0, W, H);
     id<MTLTexture> out[OUTS] = { picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH) }, twin = picture(ui.pixelFormat, OW, OH), bare = picture(ui.pixelFormat, OW, OH);
     uint32_t *px = malloc(row * OH), *want = malloc(row * OH);
@@ -912,10 +917,10 @@ static void parts(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4Co
         pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out);
         for (int i = 0; i < made; i++) {
             READ(out[i], px);
-            const int left = was + (part - 1) * STEP + (i + 1) * STEP / of;
+            const int left = was + (part - 1) * STEP + WAY(i);
             const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / of);
             printf("fg-settle: %d/%d%s: off by %.4f in the box, %.4f if it were the one beside it\n", i + 1, of, part ? "" : " without a history", here, other);
-            assert(here < 0.01 && other > 0.05);
+            assert(here < 0.01 && other > (timed ? 0.02 : 0.05));
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
         }
     }
@@ -930,7 +935,7 @@ static void parts(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4Co
     [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
     HUD(pic[1]);
     pair(q, al, cb, at, numbers, done, (Pair){ pic[1], pic[2], bare, depth[1], back, YES, NO }, out);
-    for (int i = 0; i < made; i++) { READ(out[i], px); const double e = BOX(was + (made - i) * STEP / of); const int left = was + (made - i) * STEP / of; const double sure = off(px, left + 12, left + BOX_W - STEP - 12, left);
+    for (int i = 0; i < made; i++) { READ(out[i], px); const double e = BOX(was + STEP - WAY(i)); const int left = was + STEP - WAY(i); const double sure = off(px, left + 12, left + BOX_W - STEP - 12, left);
         printf("fg-settle: backward %d/%d: off by %.4f, %.4f without the edge it leaves\n", i + 1, of, e, sure); assert(e < (of == 3 ? 0.01 : 0.012) && sure < 0.003); }
     // Two pictures alike and motion that is no number, or off the screen: the same picture, untouched.
     READ(pic[1], want);
@@ -1071,5 +1076,6 @@ for div in 2 4; do
     for factor in 3 4; do
         MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=$factor WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
     done
+    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_TARGET=80 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
 done
 echo 'FG settle checks passed'

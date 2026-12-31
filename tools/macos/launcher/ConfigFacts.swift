@@ -117,6 +117,7 @@ enum F10 {
         Choice(key: "upscaler", target: upscaler.id, values: same(["temporal", "spatial", "bilinear"])),
         Choice(key: "frame_generation", target: "WINMAC_METALFX_FG", values: onOff, yields: true),
         Choice(key: "frame_generation_factor", target: "WINMAC_METALFX_FG_FACTOR", values: [("2x", "2"), ("3x", "3"), ("4x", "4")], yields: true),
+        Choice(key: "frame_generation_target", target: "WINMAC_METALFX_FG_TARGET", values: [("off", "0"), ("60", "60"), ("80", "80"), ("120", "120")], yields: true),
         Choice(key: "frame_generation_cleanup", target: "WINMAC_METALFX_FG_CLEAN", values: onOff, yields: true),
         Choice(key: "present_filter", target: "WINMAC_METAL_PRESENT_FILTER", values: same(["nearest", "linear", "metalfx"])),
         Choice(key: "frame_counter", target: "WINMAC_METAL_FPS_OVERLAY", values: onOff),

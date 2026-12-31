@@ -22,9 +22,11 @@ pub enum Live {
     FrameGenerationClean = 3,
     /// Pictures shown for each of the title's: 2, 3 or 4.
     FrameGenerationFactor = 4,
+    /// Pictures shown a second, however many the title makes: 0 off, 40 to 240.
+    FrameGenerationTarget = 5,
 }
 
-const OPTIONS: usize = 5;
+const OPTIONS: usize = 6;
 /// Nothing asked, or nothing answered yet.
 const NONE: u32 = u32::MAX;
 
@@ -43,6 +45,7 @@ impl Live {
             Live::FrameGeneration | Live::FrameCounter | Live::FrameGenerationClean => 2,
             Live::PresentFilter => 3,
             Live::FrameGenerationFactor => 0,
+            Live::FrameGenerationTarget => 1,
         }
     }
 }
@@ -117,9 +120,10 @@ mod tests {
         ask(Live::FrameGeneration, Some(1));
         ask(Live::PresentFilter, None);
         ask(Live::FrameGenerationFactor, None);
+        ask(Live::FrameGenerationTarget, None);
         ask(Live::FrameGeneration, Some(0));
         assert!(pending());
-        assert_eq!(take(), vec![(0, 0), (2, 3), (4, 0)]);
+        assert_eq!(take(), vec![(0, 0), (2, 3), (4, 0), (5, 1)]);
         assert!(!pending());
         assert!(take().is_empty());
         assert_eq!(state(Live::FrameGeneration), None);

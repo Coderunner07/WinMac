@@ -607,7 +607,7 @@ static int fg_pass_capture_mtl4(
 #include "hdr-hud.h"
 
 // With fg_project_more set for this call (the settle step only) `dst` and those are spread evenly over the interval, `dst`
-// first; else `dst` is the middle one.
+// first; else `dst` is the middle one. fg_project_at gives them other times.
 static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
@@ -617,6 +617,9 @@ static BOOL fg_project_encode_mtl4(
     id<MTLTexture> more[FG_PROJECT_MORE];
     int extra = 0;
     for (int i = 0; i < FG_PROJECT_MORE; i++) { if (fg_project_more[i]) more[extra++] = fg_project_more[i]; fg_project_more[i] = nil; }
+    float at[1 + FG_PROJECT_MORE];
+    for (int i = 0; i <= FG_PROJECT_MORE; i++) at[i] = fg_project_at[0] > 0 ? fg_project_at[i] : (float)(i + 1) / (extra + 2);
+    fg_project_at[0] = 0;
     BOOL valid = fg_project_ready && !reset;
     fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
@@ -640,7 +643,8 @@ static BOOL fg_project_encode_mtl4(
         if (more[i] == dst || more[i] == current || more[i] == previous || more[i] == ui
             || !fg_project_match(more[i], fmt, outW, outH, read | MTLTextureUsageShaderWrite)) return NO;
     if (!fg_project_init(device, depth, mv) || (settle && !fg_flow_init(outW, outH, w * h))) return NO;
-    if (extra && !fg_settle_third_pso[layered]) return NO;
+    const BOOL timed = extra || at[0] != 0.5f;
+    if (timed && (!settle || !fg_settle_third_pso[layered])) return NO;
     mtl4_fg_project_sync_residency();
 
     valid = valid && fg_project_previous.w == w && fg_project_previous.h == h
@@ -653,7 +657,7 @@ static BOOL fg_project_encode_mtl4(
     FGProjectParams args = {
         (uint32_t)w, (uint32_t)h, (uint32_t)outW, (uint32_t)outH,
         sx, sy, (uint32_t)reverse, (valid ? 1u : 0u) | (need_past ? 0u : 2u),
-        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), 0.5f - 1.0f / (extra + 2)
+        focal, 1.0f / focal, (float)(outW * h) / (float)(outH * w), 0.5f - at[0]
     };
 
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
@@ -726,7 +730,7 @@ static BOOL fg_project_encode_mtl4(
         [at_c setTexture:(layered ? fg_scene_cover : ui).gpuResourceID atIndex:8];
         if (layered && fg_retain) [fg_retain addObject:fg_scene_cover];
     }
-    [ce setComputePipelineState:settle ? (extra ? fg_settle_third_pso[layered] : layered ? fg_settle_layered_pso : fg_settle_pso) : fg_synthesize_pso];
+    [ce setComputePipelineState:settle ? (timed ? fg_settle_third_pso[layered] : layered ? fg_settle_layered_pso : fg_settle_pso) : fg_synthesize_pso];
     [at_c setTexture:ui.gpuResourceID atIndex:4];
     [at_c setTexture:dst.gpuResourceID atIndex:5];
     // (upright groups for the settle step: 8 x 4 pixels that run together go the same way more often than 16 x 2)
@@ -734,7 +738,7 @@ static BOOL fg_project_encode_mtl4(
     for (int i = 0; i < extra; i++) {
         // The next picture: the same flow, camera and history, landed at its own time.
         FGProjectParams later = args;
-        later.shift = 0.5f - (float)(i + 2) / (extra + 2);
+        later.shift = 0.5f - at[i + 1];
         const float back2 = 0.5f + later.shift;
         const uint64_t numbers2 = mtl4_pres_push(ubuf, uused, &later, sizeof(later), fg_retain, NULL);
         void (^then)(MTLStages) = ^(MTLStages next) {
@@ -959,6 +963,8 @@ static BOOL present_mtl4_body_impl(
         : atomic_load_explicit(&fg_prev_ready, memory_order_acquire) ? fg3_sets[set3].tex[0] : nil;
     id<MTLTexture> disp_more[FG_PROJECT_MORE] = {nil}; // the made ones after the first
     int disp_extra = 0;
+    float made_at[1 + FG_PROJECT_MORE] = {0}; // their times, when they are not evenly spread
+    BOOL disp_aimed = NO; // they are those of fga_plan
     // The title's HDR10 picture fitted to the screen, where that is asked (hdr-picture.h). Else what layer-hud.h made.
     struct hdr_picture tune;
     id<MTLRenderPipelineState> linear_pipe = present_linear_pipeline, over_pipe = overlay_pipeline;
@@ -1209,7 +1215,11 @@ static BOOL present_mtl4_body_impl(
                             static id<MTLTexture> out2[FG_PROJECT_MORE];
                             static u64 out2_w[FG_PROJECT_MORE], out2_h[FG_PROJECT_MORE], out2_fmt[FG_PROJECT_MORE], out2_usage[FG_PROJECT_MORE];
                             id<MTLTexture> more[FG_PROJECT_MORE] = {nil};
-                            int extra = set3 >= 0 && settle && !risky && !reset_fg && fg_settle_thirds_ready(device) ? fg_project_factor() - 2 : 0;
+                            const BOOL several = set3 >= 0 && settle && !risky && !reset_fg && fg_settle_thirds_ready(device);
+                            const FGAPlan *const aim = several && fga_on ? &fga_plan : NULL;
+                            // (none to make: the middle one is, and not shown, so that the next frame has its history)
+                            const int wanted = aim ? MAX(aim->count - aim->real, 1) : fg_project_factor() - 1;
+                            int extra = several ? wanted - 1 : 0;
                             for (int i = 0; i < extra; i++) {
                                 more[i] = mfx_ensure_private_tex(&out2[i], &out2_w[i], &out2_h[i], &out2_fmt[i], &out2_usage[i],
                                                                  out_w, out_h, src.pixelFormat, out_u, fg_retain);
@@ -1222,11 +1232,16 @@ static BOOL present_mtl4_body_impl(
                                 os_unfair_lock_unlock(&residency_lock);
                             }
                             for (int i = 0; i < extra; i++) fg_project_more[i] = more[i];
+                            const BOOL aimed = aim && extra == wanted - 1;
+                            if (aimed) for (int i = 0; i <= extra; i++) made_at[i] = aim->count > aim->real ? (float)aim->at[i] : 0.5f;
+                            memcpy(fg_project_at, made_at, sizeof(made_at));
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
                                 mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, layered);
                             for (int i = 0; i < FG_PROJECT_MORE; i++) fg_project_more[i] = nil;
+                            fg_project_at[0] = 0;
+                            disp_aimed = projected && aimed;
                             BOOL repeated = !projected && split && !mfx_split;
                             fg_split_refused((split && !mfx_split) && !reset_fg && !risky, projected);
                             fg_made_note(projected ? FG_MADE_HERE : repeated ? FG_MADE_REPEATED : FG_MADE_METALFX);
@@ -1302,7 +1317,7 @@ static BOOL present_mtl4_body_impl(
                                 });
                             }
                             if (projected && settle && separate && !split) {
-                                if (fg_overlay_encode(cb_fg4, OBJ(a->overlay), made_overlay, extra + 1, fgubuf, &fguused, frame_id, fg_retain))
+                                if (fg_overlay_encode(cb_fg4, OBJ(a->overlay), made_overlay, extra + 1, made_at, fgubuf, &fguused, frame_id, fg_retain))
                                     real_overlay = fg_overlay_prev;
                             }
                             if (fg_gth) {
@@ -1375,7 +1390,7 @@ static BOOL present_mtl4_body_impl(
                             if (disp_extra) {
                                 static dispatch_once_t m4_triple_notice;
                                 dispatch_once(&m4_triple_notice, ^{
-                                    fprintf(stderr, "winmac_metal: FG factor %d active: %d pictures made between two (mtl4, %lux%lu to %lux%lu)\n", extra + 2, extra + 1,
+                                    fprintf(stderr, "winmac_metal: FG %s active: %d pictures made between two (mtl4, %lux%lu to %lux%lu)\n", disp_aimed ? "target" : "factor", extra + 1,
                                             (unsigned long)in_w, (unsigned long)in_h, (unsigned long)out_w, (unsigned long)out_h);
                                 });
                             }
@@ -1659,7 +1674,7 @@ static BOOL present_mtl4_body_impl(
         void (^show_first)(id<MTL4CommandQueue>) = show_made;
         if (in_turn) show_made = show_first ? ^(id<MTL4CommandQueue> to) { show_first(to); show_it(to); } : show_it;
         else show_it(dq4);
-        fg_note_shown();
+        if (!disp_aimed) fg_note_shown();
         made_shown++;
     } else if (fg_disp_ready) {
         dispatch_semaphore_signal(mtl4_pres_sem[disp_ip_slot]);
@@ -1841,8 +1856,10 @@ static BOOL present_mtl4_body_impl(
         show(dq4);
     }
     if (set3 >= 0) {
-        fg3_submit(set3, made_shown, mtl4_disp_ev, disp_done, mtl4_wait_secs(), made_shown ? fg_ema_dt : 0, // alone: as soon as it is ready
-                    frame_id, disp_reset_fg);
+        // alone: as soon as it is ready
+        const FG3Show showing = fg3_show(made_shown, made_shown ? fg_ema_dt : 0, disp_aimed);
+        if (disp_aimed) for (int i = 1; i < showing.plan.count; i++) fg_note_shown(); // (the counter has the title's own already)
+        fg3_submit(set3, showing, mtl4_disp_ev, disp_done, mtl4_wait_secs(), frame_id, disp_reset_fg);
         fg3_sent = YES;
     }
 
