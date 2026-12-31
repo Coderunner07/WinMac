@@ -407,6 +407,7 @@ static int ct_on(void)
 // WINMAC_ANTI_LAG: the title looks at the controller later.
 #include "anti-lag.h"
 #include "anti-lag-glue.h"
+#include "gpu-gaps.h"
 #include "fg-spacing.h"
 
 static FGSpacing spacing;
@@ -2221,6 +2222,7 @@ static NTSTATUS present(void *p)
         u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
         id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
+        gg_back((asked + a->waited_ns) * 1e-9);
         u64 real_ns = asked + a->waited_ns - before_real;
         al_got(a->frame, asked, asked + a->waited_ns);
         if (!late) rs_got_drawables(drawable_interp, a->waited_ns);

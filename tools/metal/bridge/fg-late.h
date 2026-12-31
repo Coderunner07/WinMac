@@ -249,6 +249,7 @@ static void fl_copies(WinMacLate *l)
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         const int well = done.status == MTLCommandBufferStatusCompleted;
         [l leaves];
+        gg_note("copy to the window", done.kernelStartTime, done.GPUStartTime, done.GPUEndTime);
         if (!well) {
             if (error_word) atomic_fetch_add(error_word, 1);
             note_present_error(done.error);

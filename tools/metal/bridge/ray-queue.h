@@ -936,7 +936,9 @@ static void rq_close_block(struct rq_turn *t, WinMacRaySub *sub) API_AVAILABLE(m
     os_unfair_lock_unlock(&rq_lock);
     NSArray *keep = t->keep, *tops = t->built_tops;
     MTL4CommitOptions *options = [MTL4CommitOptions new];
+    const double handed = now_ns() * 1e-9;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        gg_note("rays", handed, fb.GPUStartTime, fb.GPUEndTime);
         (void)keep; (void)tops; // for as long as the GPU may be at them
         atomic_fetch_add(&rq_reported_n, 1);
         if (fb.error) {

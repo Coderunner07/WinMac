@@ -79,10 +79,11 @@ static id<MTLTexture> rs_ensure(struct rs_texture *x, NSUInteger w, NSUInteger h
 static void rs_say(const char *line) { if (line[0]) fprintf(stderr, "winmac_metal: %s\n", line); }
 
 // An order of the network's is over: what it cost, or what is told of an error. On a thread of Metal's.
-static void rs_spent(id<MTLCommandBuffer> done)
+static void rs_spent(id<MTLCommandBuffer> done, const char *what)
 {
     const BOOL well = done.status == MTLCommandBufferStatusCompleted;
     const double from = done.GPUStartTime, to = done.GPUEndTime;
+    gg_note(what, done.kernelStartTime, from, to);      // when macOS took it up, which is right behind the hand-over
     if (well) { if (gpu_word && to > from && to - from < 60) atomic_fetch_add(gpu_word, (u64)((to - from) * 1e9)); return; }
     if (error_word) atomic_fetch_add(error_word, 1);
     note_present_error(done.error);
@@ -549,7 +550,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
         const BOOL well = done.status == MTLCommandBufferStatusCompleted;
         const double from = done.GPUStartTime, to = done.GPUEndTime;
         al_pair_over(1, frame_id, from, to, well);
-        rs_spent(done);
+        rs_spent(done, a ? "Redstone, act 1" : "Redstone");
         if (soon) soon(well ? to : 0);
         if (a) {
             a->from[0] = from;
