@@ -119,12 +119,14 @@ typedef struct {
     // When the window had something to draw to for each of them, and behind those for the real one (fg-late.h; 0: nobody says). While pictures queue up that is later than when they were done, and it is no part of the way.
     double got[PLAN_MOST + 1];
 } FGPair;
-enum { PLAN_COARSE = 90, PLAN_AGAIN = 12 };
+enum { PLAN_COARSE = 90, PLAN_AGAIN = 12, PLAN_LOOKS = 20 };
 // It does not do fine steps after all, for now. Tried again after a while, and each time in vain costs a few late pictures: so after twice as long the next time, up to 15 to 30 seconds.
 static void plan_coarse(FGPlan *s)
 {
     s->rough = s->rough && s->coarse > -PLAN_AGAIN ? (int)fmin(2 * s->rough, 10 * PLAN_COARSE) : PLAN_COARSE;
     s->coarse = s->rough;
+    // By way of the desktop, and it does not even show them later than asked for: then only a fine step tells when that is over.
+    if (s->desk && s->shift < 0.001) s->coarse = (int)fmin(s->coarse, PLAN_LOOKS);
     s->odd = 0;
 }
 #define PLAN_DONE 0.0005        // sooner after the chip is done than this a screen that waits for it shows nothing: 0.96 ms was the least of 16,000 on an M5 Pro
@@ -195,7 +197,9 @@ static void plan_turns(FGPlan *s, int desk, double now)
     s->turned = s->nr;
     s->late = s->sign = s->moved = s->odd = 0;
     s->kept = 0;
-    s->coarse = desk ? (int)fmax(s->coarse, PLAN_COARSE) : (int)fmin(s->coarse, 0);
+    if (!desk) s->coarse = (int)fmin(s->coarse, 0);
+    else if (s->shift > 0.001) s->coarse = (int)fmax(s->coarse, PLAN_COARSE);
+    else s->coarse = PLAN_LOOKS;
 }
 // `before`: when the real one ahead of the pair showed. 0: the pair was planned for the other of the two, so nothing is to be learned of it.
 static int plan_side(FGPlan *s, const FGPair *p, double before)
