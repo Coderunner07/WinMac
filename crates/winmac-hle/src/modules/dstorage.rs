@@ -2269,6 +2269,14 @@ fn into_destination_inner(
         // GPU side's guard on title buffers; open them first.
         let _writing = winmac_gpu::kernel_will_write(request.destination as usize, len);
         let at = request.destination as usize;
+        // A page may still become read-only between the look and the end of the write: its fault opens it (not with
+        // `WINMAC_DSTORAGE_CHECK=0`).
+        let own = (check_mode() != 3).then(|| winmac_gpu::own_write(at, len));
+        let note_opened = || {
+            if own.as_ref().is_some_and(|own| own.opened() != 0) {
+                warn_once(&CLOSED_WARNED, at, len, "dstorage: a destination became read-only while it was written; its fault opened it");
+            }
+        };
         match destination_state(at, len) {
             Destination::Writable => {}
             Destination::Missing => {
@@ -2285,18 +2293,15 @@ fn into_destination_inner(
                 // SAFETY: committed title memory of at least `len` bytes, writable until `restore` runs.
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, n) };
                 close_after_write(restore);
+                note_opened();
                 return Ok(());
             }
         }
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        // A page may still become read-only during the write: its fault opens it (not with `WINMAC_DSTORAGE_CHECK=0`).
-        let own = (check_mode() != 3).then(|| winmac_gpu::own_write(at, len));
         let done = fill(out).map(drop);
-        if own.is_some_and(|own| own.opened() != 0) {
-            warn_once(&CLOSED_WARNED, at, len, "dstorage: a destination became read-only while it was written; its fault opened it");
-        }
+        note_opened();
         return done;
     }
     let offset = (request.page_offset & 0xffff) as usize;
