@@ -5,6 +5,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "../bridge/fg-settle-source.h" // there, as every header of that folder is tracked for a rebuild
@@ -32,6 +33,9 @@ _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
 static id<MTLComputePipelineState> fg_settle_pso, fg_settle_layered_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
 static BOOL fg_settle_third_failed; // one picture is made then
+static id<MTLLibrary> fg_settle_lib;  // kept so that the settings menu can ask for 3 or 4 while the title runs
+static _Atomic int fg_settle_thirds;  // the two below: 0 not made, 1 being made, 2 there. Read them at 2 only
+static _Atomic int fg_factor_asked;   // what the settings menu asks for: 2, 3 or 4, and 0 for what the environment says
 static id<MTLComputePipelineState> fg_settle_third_pso[2]; // the same two for a time other than the middle, with WINMAC_METALFX_FG_FACTOR=3 or 4
 static id<MTLComputePipelineState> fg_around_pso; // its helper, there with it
 static id<MTLBuffer> fg_project_map, fg_project_camera;
@@ -57,8 +61,18 @@ static id<MTLTexture> fg_project_plane(id<MTLDevice> d, id<MTLTexture> src)
 // Pictures shown for each rendered one: 2, or 3 or 4 as WINMAC_METALFX_FG_FACTOR says.
 static int fg_project_factor(void)
 {
+    const int asked = atomic_load(&fg_factor_asked);
+    if (asked) return asked;
     const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
     return e && (!strcmp(e, "3") || !strcmp(e, "4")) ? *e - '0' : 2;
+}
+static id<MTLComputePipelineState> fg_settle_variant(id<MTLDevice> d, bool is_layered, bool third, NSError **err)
+{
+    MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+    [fc setConstantValue:&is_layered type:MTLDataTypeBool atIndex:0];
+    [fc setConstantValue:&third type:MTLDataTypeBool atIndex:1];
+    id<MTLFunction> fn = [fg_settle_lib newFunctionWithName:@"wmSettle" constantValues:fc error:err];
+    return fn ? [d newComputePipelineStateWithFunction:fn error:err] : nil;
 }
 // The middle picture does not need the two for other times: without them it is made alone.
 static void fg_settle_check_thirds(void)
@@ -68,6 +82,23 @@ static void fg_settle_check_thirds(void)
     fprintf(stderr, "winmac_metal: FG factor %d unavailable: its settle step did not compile, going on with 2\n", fg_project_factor());
     fg_settle_third_pso[0] = fg_settle_third_pso[1] = nil;
     fg_settle_third_failed = YES;
+}
+static void fg_settle_make_thirds(id<MTLDevice> d)
+{
+    for (int k = 0; k < 2; k++) fg_settle_third_pso[k] = fg_settle_variant(d, k, true, NULL);
+    fg_settle_check_thirds();
+}
+// Whether 3 or 4 can be made now. Asked for during play the two programs are built on another thread, and one picture is
+// made until they are there. On the presenting thread.
+__attribute__((unused)) static BOOL fg_settle_thirds_ready(id<MTLDevice> d)
+{
+    if (fg_project_factor() < 3 || !fg_settle_pso) return NO;
+    int none = 0;
+    if (atomic_compare_exchange_strong(&fg_settle_thirds, &none, 1))
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool { fg_settle_make_thirds(d); atomic_store(&fg_settle_thirds, 2); }
+        });
+    return atomic_load(&fg_settle_thirds) == 2 && !fg_settle_third_failed;
 }
 
 static BOOL fg_project_compile(id<MTLDevice> d)
@@ -416,15 +447,9 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         if (fg_settle_mode()) {
             id<MTLFunction> around = [lib newFunctionWithName:@"wmAround"];
             fg_around_pso = around ? [d newComputePipelineStateWithFunction:around error:&err] : nil;
-            for (int k = 0; k < (fg_project_factor() > 2 ? 4 : 2); k++) {
-                bool is_layered = k & 1, third = k > 1;
-                MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
-                [fc setConstantValue:&is_layered type:MTLDataTypeBool atIndex:0];
-                [fc setConstantValue:&third type:MTLDataTypeBool atIndex:1];
-                id<MTLFunction> fn = [lib newFunctionWithName:@"wmSettle" constantValues:fc error:&err];
-                id<MTLComputePipelineState> pso = fn ? [d newComputePipelineStateWithFunction:fn error:&err] : nil;
-                if (third) fg_settle_third_pso[is_layered] = pso; else if (k) fg_settle_layered_pso = pso; else fg_settle_pso = pso;
-            }
+            fg_settle_lib = lib;
+            fg_settle_pso = fg_settle_variant(d, false, false, &err);
+            fg_settle_layered_pso = fg_settle_variant(d, true, false, &err);
         }
         if (fg_settle_mode() && (!fg_settle_pso || fg_settle_pso.maxTotalThreadsPerThreadgroup < 128 ||
                                  !fg_settle_layered_pso || fg_settle_layered_pso.maxTotalThreadsPerThreadgroup < 128 ||
@@ -432,7 +457,11 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             fprintf(stderr, "winmac_metal: FG settle unavailable: %s\n", err.localizedDescription.UTF8String ?: "shape");
             fg_settle_pso = fg_settle_layered_pso = nil;
         }
-        fg_settle_check_thirds();
+        // Asked for from the start: made here, so that the first frames have them.
+        if (fg_settle_pso && fg_project_factor() > 2 && !atomic_exchange(&fg_settle_thirds, 1)) {
+            fg_settle_make_thirds(d);
+            atomic_store(&fg_settle_thirds, 2);
+        }
         if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
             !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||
             !fg_synthesize_pso || fg_project_pso.maxTotalThreadsPerThreadgroup < 128 ||

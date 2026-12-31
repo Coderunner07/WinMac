@@ -20,9 +20,11 @@ pub enum Live {
     PresentFilter = 2,
     /// Frame interpolation's mended motion vectors and real camera: 0 off, 1 on.
     FrameGenerationClean = 3,
+    /// Pictures shown for each of the title's: 2, 3 or 4.
+    FrameGenerationFactor = 4,
 }
 
-const OPTIONS: usize = 4;
+const OPTIONS: usize = 5;
 /// Nothing asked, or nothing answered yet.
 const NONE: u32 = u32::MAX;
 
@@ -40,6 +42,7 @@ impl Live {
         match self {
             Live::FrameGeneration | Live::FrameCounter | Live::FrameGenerationClean => 2,
             Live::PresentFilter => 3,
+            Live::FrameGenerationFactor => 0,
         }
     }
 }
@@ -113,9 +116,10 @@ mod tests {
         assert!(!pending());
         ask(Live::FrameGeneration, Some(1));
         ask(Live::PresentFilter, None);
+        ask(Live::FrameGenerationFactor, None);
         ask(Live::FrameGeneration, Some(0));
         assert!(pending());
-        assert_eq!(take(), vec![(0, 0), (2, 3)]);
+        assert_eq!(take(), vec![(0, 0), (2, 3), (4, 0)]);
         assert!(!pending());
         assert!(take().is_empty());
         assert_eq!(state(Live::FrameGeneration), None);

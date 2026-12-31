@@ -412,6 +412,14 @@ struct LauncherTests {
         precondition(app.extra["WINMAC_APP"] == nil && app.environment["WINMAC_APP"] == "1")
         app.values["WINMAC_APP"] = "0"
         precondition(app.environment["WINMAC_APP"] == "0")
+        // The multiplier of frame generation had no menu at first either. It goes with frame generation.
+        var factor = Settings()
+        factor.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        factor.migrateFrameFactor()
+        precondition(factor.extra.isEmpty && factor.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        if Settings.frameGeneration { precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == "3") }
+        factor.values["WINMAC_METALFX_FG"] = "0"
+        precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == nil)
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")

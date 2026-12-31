@@ -74,6 +74,27 @@ int main(void) {
     c = (FG3Clock){0}; fg3_plan(&c, 1, 9, 3, due); assert(due[2] < 1.2);
     c = (FG3Clock){0}; fg3_plan(&c, 1, NAN, 3, due); assert(isfinite(due[2]) && due[2] < 1.1);
     assert(!fg3_stale(1.0, 1.0, dt, 3) && !fg3_stale(1.010, 1.0, dt, 3) && fg3_stale(1.012, 1.0, dt, 3));
+    // A queue at the display: one picture is left out after half a second of it, and none for a frame late now and then.
+    FG3Behind b = {0};
+    const double fine = FG3_LEAD + 0.75 * dt + FG3_SCREEN;
+    for (int n = 0; n < 600; n++) assert(!fg3_behind(&b, n % 10 ? fine : fine + 0.03, dt, 4));
+    int out = 0;
+    for (int n = 0; n < FG3_PATIENCE; n++) out += fg3_behind(&b, fine + 0.019, dt, 4);
+    assert(out == 1);
+    // It does not help: ever more seldom, eight times in 100 s. Once calm for ten seconds it is as quick as before.
+    for (int n = 0; n < 3000; n++) out += fg3_behind(&b, fine + 0.019, dt, 4);
+    assert(out > 3 && out <= 9);
+    for (int n = 0; n < FG3_CALM; n++) assert(!fg3_behind(&b, fine, dt, 4));
+    assert(b.patience == FG3_PATIENCE && !fg3_behind(&b, NAN, dt, 4));
+    // It helps each time: the next is left out as soon as the first was.
+    b = (FG3Behind){0}; out = 0;
+    for (int n = 0; n < 3 * FG3_PATIENCE; n++) out += fg3_behind(&b, fine + 0.029 - out * 0.0083, dt, 4);
+    assert(out == 3);
+    // The pictures after the one left out keep their steps, from the frame before to the frame after.
+    c = (FG3Clock){0}; fg3_plan(&c, 800, dt, 4, four); last = four[3];
+    fg3_plan(&c, 800 + dt - 0.0084, dt, 4, four); fg3_sooner(&c, 4, four);
+    for (int i = 1; i < 4; i++) { assert(fabs(four[i] - last - dt / 4) < 0.0005); last = four[i]; }
+    assert(NEAR(c.next - last, dt / 4));
     puts("clock passed");
 }
 C

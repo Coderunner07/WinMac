@@ -24,6 +24,8 @@ fn launch_pick(target: Target, saved: Pick, explicit: impl Fn(&str) -> bool) -> 
     match target {
         Target::FrameGeneration if explicit("WINMAC_METALFX_FG_EXPLICIT") => None,
         Target::FrameGenerationClean if explicit("WINMAC_METALFX_FG_CLEAN_EXPLICIT") => None,
+        // (the launch scripts set no default for it, so its being there is the player's choice)
+        Target::FrameGenerationFactor if explicit("WINMAC_METALFX_FG_FACTOR") => None,
         _ => saved,
     }
 }
@@ -39,6 +41,8 @@ fn explicit_frame_options_override_only_their_own_saved_choice() {
         assert_eq!(launch_pick(FrameGenerationClean, saved, clean), None);
         assert_eq!(launch_pick(FrameGenerationClean, saved, fg), saved);
         assert_eq!(launch_pick(FrameCounter, saved, |_| true), saved);
+        assert_eq!(launch_pick(Target::FrameGenerationFactor, saved, |key| key == "WINMAC_METALFX_FG_FACTOR"), None);
+        assert_eq!(launch_pick(Target::FrameGenerationFactor, saved, fg), saved);
         assert_eq!(launch_pick(FrameGeneration, saved, |_| false), saved);
     }
 }
@@ -82,6 +86,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
+        Target::FrameGenerationFactor => env("WINMAC_METALFX_FG_FACTOR").unwrap_or_else(|| "2".to_owned()),
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
         Target::FrameRate => env("WINMAC_FRAME_RATE")?,
@@ -186,6 +191,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
+        Target::FrameGenerationFactor => live::ask(Live::FrameGenerationFactor, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Hdr(tune) => {
@@ -285,6 +291,12 @@ fn ours_status(target: Target) -> String {
             Some((1, _)) => "On.".to_owned(),
             Some(_) => "Off: the title's motion vectors as they are, and a fixed camera.".to_owned(),
             None => String::new(),
+        },
+        Target::FrameGenerationFactor => match (live::state(Live::FrameGenerationFactor), live::state(Live::FrameGeneration)) {
+            (Some((3.., false)), _) => "Not here: 3x and 4x need macOS 26 and the Metal 4 presenter; 2x is shown.".to_owned(),
+            (Some((3.., true)), Some((0, _))) => "Waits for Frame generation to be on.".to_owned(),
+            (Some((n, _)), _) => format!("{n} pictures for each of the title's."),
+            (None, _) => String::new(),
         },
         Target::PresentFilter => match live::state(Live::PresentFilter) {
             Some((0, _)) => "Nearest texel.".to_owned(),
@@ -490,7 +502,9 @@ pub fn load(path: PathBuf, drawn: bool) {
     // The launcher also supplies defaults. Only explicit switches override
     // the saved choice for this launch. Keep the file and live menu editable.
     for o in &mut opts {
-        o.wanted = launch_pick(o.def.target, o.wanted, |key| std::env::var(key).as_deref() == Ok("1"));
+        o.wanted = launch_pick(o.def.target, o.wanted, |key| {
+            std::env::var(key).is_ok_and(|v| if key.ends_with("_EXPLICIT") { v == "1" } else { !v.is_empty() })
+        });
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts

@@ -1209,7 +1209,7 @@ static BOOL present_mtl4_body_impl(
                             static id<MTLTexture> out2[FG_PROJECT_MORE];
                             static u64 out2_w[FG_PROJECT_MORE], out2_h[FG_PROJECT_MORE], out2_fmt[FG_PROJECT_MORE], out2_usage[FG_PROJECT_MORE];
                             id<MTLTexture> more[FG_PROJECT_MORE] = {nil};
-                            int extra = set3 >= 0 && settle && !fg_settle_third_failed && !risky && !reset_fg ? fg_project_factor() - 2 : 0;
+                            int extra = set3 >= 0 && settle && !risky && !reset_fg && fg_settle_thirds_ready(device) ? fg_project_factor() - 2 : 0;
                             for (int i = 0; i < extra; i++) {
                                 more[i] = mfx_ensure_private_tex(&out2[i], &out2_w[i], &out2_h[i], &out2_fmt[i], &out2_usage[i],
                                                                  out_w, out_h, src.pixelFormat, out_u, fg_retain);

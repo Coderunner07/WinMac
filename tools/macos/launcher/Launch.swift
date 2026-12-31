@@ -10,6 +10,7 @@ struct Option: Identifiable {
     var defaultLabel: String {
         switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
+        case "WINMAC_METALFX_FG_FACTOR": "2× (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
         case "WINMAC_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
@@ -56,6 +57,8 @@ let display = [
     renderQuality,
     upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
+    Option("METALFX_FG_FACTOR", "Frame generation multiplier", "2:2×|3:3×|4:4×",
+           "How many frames are shown for each one the game draws: 30 becomes 60, 90 or 120. More look smoother, cost GPU time and make the controls answer a little later. Use 4× on a 120 Hz screen. Measured on M5 only. Also in the game: F10, FG multiplier."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
@@ -402,6 +405,14 @@ struct Settings: Codable {
         }
     }
 
+    // And the multiplier of frame generation, before it had a menu.
+    mutating func migrateFrameFactor() {
+        let key = "WINMAC_METALFX_FG_FACTOR"
+        if let old = extra.removeValue(forKey: key), values[key] == nil, ["2", "3", "4"].contains(old) {
+            values[key] = old
+        }
+    }
+
     static func validCustomKey(_ name: String) -> Bool {
         name.hasPrefix("WINMAC_") && name.utf8.count > 7 && name.utf8.dropFirst(7).allSatisfy {
             (65...90).contains($0) || (48...57).contains($0) || $0 == 95
@@ -560,7 +571,7 @@ struct Settings: Codable {
             || (fsrMode == nil && values[upscaler.id] ?? "temporal" != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
-        if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
+        if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { ["WINMAC_METALFX_FG_CLEAN", "WINMAC_METALFX_FG_FACTOR"].contains($0.id) } }
         return options
     }
 
@@ -967,6 +978,7 @@ struct LaunchProfile {
         var saved = data.flatMap { try? JSONDecoder().decode(Settings.self, from: $0) } ?? seed
         saved.migrateAspectRatio()
         saved.migrateGameApp()
+        saved.migrateFrameFactor()
         saved.migratePad()
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         return saved

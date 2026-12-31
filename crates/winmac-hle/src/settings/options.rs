@@ -2,7 +2,7 @@
 //! offer (`crate::settings`): the native Metal backend's picture options
 //! and input controls. Each left at default is as its environment variable
 //! says, which the launcher sets (`WINMAC_FIDELITYFX_METALFX`,
-//! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN`,
+//! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_FACTOR`, `WINMAC_METALFX_FG_CLEAN`,
 //! `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_FPS_OVERLAY`,
 //! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
 
@@ -22,6 +22,8 @@ pub enum Target {
     /// Frame interpolation's motion vectors mended (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameGenerationClean,
+    /// Pictures shown for each of the title's with frame generation (`winmac_gpu::live`): 2, 3 or 4.
+    FrameGenerationFactor,
     /// How the title's output is scaled to the window (`winmac_gpu::live`):
     /// 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter,
@@ -179,6 +181,15 @@ pub const SETTINGS: &[Setting] = &[
         about: "MetalFX frame interpolation: a picture made between every two of the title's, so the window shows twice its rate. Needs the temporal upscaler.",
         target: Target::FrameGeneration,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_generation_factor",
+        page: Page::Picture,
+        label: "FG multiplier",
+        about: "How many pictures are shown for each one the title makes: 2x, 3x or 4x (30 becomes 60, 90 or 120). More look smoother, cost GPU time and show the title's own picture later. Use 4x on a 120 Hz screen. Measured on M5 only.",
+        target: Target::FrameGenerationFactor,
+        choices: &[c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
         when: When::Now,
     },
     Setting {

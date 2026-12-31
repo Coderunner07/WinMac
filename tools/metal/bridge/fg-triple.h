@@ -1,4 +1,4 @@
-// WINMAC_METALFX_FG_FACTOR=3 or 4 (off unless set; measured on Apple family 10, an M5 Pro, only): two or three pictures are made
+// WINMAC_METALFX_FG_FACTOR=3 or 4, or the same in the settings menu (off unless asked for; measured on Apple family 10, an M5 Pro, only): two or three pictures are made
 // between every two of the title's, evenly spread, by the settle step (fg-settle-source.h). MetalFX's own
 // interpolator has no time to choose, it makes the middle one only, so where the settle step cannot run one picture is
 // made as without the switch.
@@ -21,6 +21,7 @@ enum { FG3_SETS = 2, FG3_REAL = 1 + FG_PROJECT_MORE, FG3_PICTURES };
     os_unfair_lock lock;
     int left; // command buffers not done, and one for the frame itself until it is handed over
     BOOL failed;
+    double finished; // when the pictures were drawn
     dispatch_semaphore_t done;
     NSArray<id<MTLTexture>> *old; // textures nobody else has any more, to let go of after the last write
 }
@@ -46,7 +47,7 @@ static void fg3_written(WinMacFG3Writes *w, BOOL failed)
     os_unfair_lock_lock(&w->lock);
     if (failed) w->failed = YES;
     const BOOL last = --w->left == 0;
-    if (last) { old = w->old; w->old = nil; }
+    if (last) { old = w->old; w->old = nil; if (!w->finished) w->finished = CACurrentMediaTime(); }
     os_unfair_lock_unlock(&w->lock);
     for (id<MTLTexture> t in old) unresident(t);
     if (last) dispatch_semaphore_signal(w->done);
@@ -69,6 +70,8 @@ static int fg3_used;          // the presenting thread's
 static _Atomic int fg3_bad;   // the ordinary way from now on
 static _Atomic int fg3_turn;    // goes up when the ordinary way does not wait any longer: older frames are not shown
 static os_unfair_lock fg3_hand = OS_UNFAIR_LOCK_INIT; // held to change it, and from its check to the present
+static FG3Behind fg3_late;      // under fg3_lock
+static _Atomic int fg3_leave_out; // the next frame shows one made picture less (WINMAC_METALFX_FG_CATCH_UP)
 static _Atomic int fg3_showing; // drawables given to the display and not shown yet
 static int fg3_now = -1;      // the set of the frame being presented, under submit_lock; -1: the ordinary way
 static BOOL fg3_sent;         // with it: the set is the line's now
@@ -76,14 +79,35 @@ static BOOL fg3_sent;         // with it: the set is the line's now
 static int fg3_on(void)
 {
     static dispatch_once_t once;
-    static int on;
     dispatch_once(&once, ^{
         const char *e = getenv("WINMAC_METALFX_FG_FACTOR");
-        on = fg_project_factor() > 2;
-        if (e && e[0] && !on && strcmp(e, "2"))
+        if (e && e[0] && strcmp(e, "2") && strcmp(e, "3") && strcmp(e, "4"))
             fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG_FACTOR=%s is not 2, 3 or 4: 2\n", e);
     });
-    return on && !fg3_bad;
+    return fg_project_factor() > 2 && !fg3_bad; // (the settings menu changes it between two presents)
+}
+
+static BOOL fg3_catch_up(void)
+{
+    static dispatch_once_t once;
+    static BOOL on;
+    dispatch_once(&once, ^{ const char *e = getenv("WINMAC_METALFX_FG_CATCH_UP"); on = !e || strcmp(e, "0"); });
+    return on;
+}
+
+// A whole frame's real picture was on the screen at `shown`.
+static void fg3_seen(double finished, double shown, double dt, int count)
+{
+    if (!(shown > 0) || !fg3_catch_up()) return; // (0: it never was)
+    os_unfair_lock_lock(&fg3_lock);
+    const int behind = fg3_behind(&fg3_late, shown - finished, dt, count);
+    os_unfair_lock_unlock(&fg3_lock);
+    if (!behind) return;
+    atomic_store(&fg3_leave_out, 1);
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 8)
+        fprintf(stderr, "winmac_metal: FG factor %d: %.0f ms from drawn to shown, one made picture is left out to catch up\n",
+                count, (shown - finished) * 1e3);
 }
 
 static void fg3_give_back(int set)
@@ -246,10 +270,14 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
             double due[FG3_PICTURES], ready = CACurrentMediaTime();
             if (fresh) fg3_clock = (FG3Clock){0};
             fg3_plan(&fg3_clock, ready, dt, count, due);
+            // A queue at the display has built up: the first made picture is not shown, and all after it come a step sooner.
+            const int skip = count > 2 && !fresh && atomic_exchange(&fg3_leave_out, 0);
+            if (skip) fg3_sooner(&fg3_clock, count, due);
+            const double finished = writes->finished, step = fg3_clock.step;
             if (trace) fprintf(stderr, "pace32 triple frame=%llu made=%d ready_ns=%llu due_ns=%llu dt_us=%.0f\n",
                                frame, made, (u64)(ready * 1e9), (u64)(due[count - 1] * 1e9), dt * 1e6);
             BOOL handed = NO;
-            for (int i = 0; i < count; i++) @autoreleasepool {
+            for (int i = skip; i < count; i++) @autoreleasepool {
                 BOOL real = i == count - 1;
                 if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) continue;
                 id<CAMetalDrawable> d = [layer nextDrawable];
@@ -272,10 +300,16 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                     fg3_written(writes, NO);
                     if (done.error) fg3_copy_failed(done.error);
-                    if (real) fg3_give_back(set);
+                    if (!real) return;
+                    // The title may be waiting for this set. Given back a step sooner it would only fill the place again.
+                    if (skip) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(step * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ fg3_give_back(set); });
+                    else fg3_give_back(set);
                 }];
                 atomic_fetch_add(&fg3_showing, 1);
-                [d addPresentedHandler:^(id<MTLDrawable> shown) { (void)shown; atomic_fetch_sub(&fg3_showing, 1); }];
+                [d addPresentedHandler:^(id<MTLDrawable> shown) {
+                    atomic_fetch_sub(&fg3_showing, 1);
+                    if (real && count > 2 && !skip) fg3_seen(finished, shown.presentedTime, dt, count);
+                }];
                 [cb presentDrawable:d atTime:due[i]];
                 [cb commit];
                 os_unfair_lock_unlock(&fg3_hand);

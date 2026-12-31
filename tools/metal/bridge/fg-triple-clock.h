@@ -37,3 +37,41 @@ static void fg3_plan(FG3Clock *c, double ready, double dt, int count, double *du
 
 // A made picture whose time has gone by a whole step only delays those after it.
 static int fg3_stale(double now, double due, double dt, int count) { return now > due + dt / count; }
+
+// The display takes one picture a refresh. With 4 from 30 on a 120 Hz display none is left over, so pictures that once queued
+// up there stay queued, and every later one is shown that much later. One made picture left out takes a refresh off it.
+#define FG3_SCREEN 0.016 // from the time a picture is due to the screen with nothing queued (M5 Pro, built-in display)
+#define FG3_QUEUED 0.010 // over that: more than a refresh of 120 Hz
+enum { FG3_PATIENCE = 15, FG3_PATIENCE_MOST = 960, FG3_CALM = 300 }; // frames
+
+typedef struct { int late, calm, patience; double sum, before; } FG3Behind; // before: the mean the last time one was left out
+
+// `took`: from drawn to shown, of a frame's real picture. 1 when a made one is to be left out: that many frames in a row were
+// late. Where it does not help (a slower display, a GPU that never keeps up) it is tried half as often each time.
+static int fg3_behind(FG3Behind *b, double took, double dt, int count)
+{
+    if (b->patience < FG3_PATIENCE) b->patience = FG3_PATIENCE;
+    if (!(took > FG3_LEAD + (count - 1) * dt / count + FG3_SCREEN + FG3_QUEUED)) {
+        b->late = 0;
+        b->sum = 0;
+        if (++b->calm >= FG3_CALM) { b->calm = 0; b->patience = FG3_PATIENCE; b->before = 0; }
+        return 0;
+    }
+    b->calm = 0;
+    b->sum += took;
+    if (++b->late < b->patience) return 0;
+    const double mean = b->sum / b->late;
+    if (b->before > 0 && mean > b->before - 0.004) b->patience = b->patience * 2 < FG3_PATIENCE_MOST ? b->patience * 2 : FG3_PATIENCE_MOST;
+    else b->patience = FG3_PATIENCE;
+    b->before = mean;
+    b->late = 0;
+    b->sum = 0;
+    return 1;
+}
+
+// Without the first of `count` pictures the others, and the next interval, are due a step sooner. The steps stay even.
+static void fg3_sooner(FG3Clock *c, int count, double *due)
+{
+    for (int i = count - 1; i > 0; i--) due[i] = due[i - 1];
+    c->next -= c->step;
+}
