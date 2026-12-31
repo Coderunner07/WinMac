@@ -319,6 +319,7 @@ static double fl_until(double called)               // so long the title is held
     pthread_mutex_unlock(&fl_lock);
     return until;
 }
+static double fl_share_held;                        // how much of the last hold was for FL_SHARE, on purpose, and not for anybody (s). The presenting thread's
 static u64 fl_lets(int bare, double until)
 {
     const u64 began = now_ns();
@@ -328,7 +329,9 @@ static u64 fl_lets(int bare, double until)
     fl_through = fl_handed;                         // one that is late, or never comes back, holds up nobody twice
     const double left = fmin(fl_began + fmin(FL_SHARE * fl_pace, FL_HOLD), until) - fl_clock();
     pthread_mutex_unlock(&fl_lock);
+    const double slept = fl_clock();
     if (left > 0) al_sleep(fmin(left, FL_HOLD));
+    fl_share_held = fl_clock() - slept;
     fl_new = 1;
     return now_ns() - began;
 }
