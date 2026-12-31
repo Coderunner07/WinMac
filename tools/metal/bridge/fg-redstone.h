@@ -94,9 +94,13 @@ static void rs_spent(id<MTLCommandBuffer> done)
 
 #include "fg-redstone-neural.h"
 
-// The title's HUD on top of the made picture, for one whose network only saw the scene. With its cover: what of the scene shines through a
-// pixel is taken from the made picture. Without: a little of the HUD (film grain, the soft edge of a letter) is added, much of it (the
-// map, an icon) is shown as it is.
+// The title's HUD on top of the made picture, for one whose network only saw the scene. All of the HUD is the one of the title's next picture,
+// and so is what is seen through it: a panel that lets the scene through also blurs it, and a piece of the made scene, sharp and at another
+// place, stands out there. So a pixel at which the title's picture differs from its scene at all is the title's own, as in the settle step
+// (fg-settle-source.h). How much it differs says nothing: a light panel over a white line is almost the line.
+//
+// Where a panel happens to have just the colour of the scene behind it, for a few pixels, those around it tell: the most of them are the HUD's.
+// With the HUD's cover (HDR10, fg-scene.h) nothing has to be guessed. Only its faint ends, a shadow under a letter, go with the made scene.
 // Its program is made in the background when it is first asked for. nil: not yet.
 static id<MTLComputePipelineState> rs_lay_program(void)
 {
@@ -107,17 +111,35 @@ static id<MTLComputePipelineState> rs_lay_program(void)
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:
             @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"static bool hud(texture2d<float, access::read> scene, texture2d<float, access::read> whole, int2 p, float least) {\n"
+            @"    uint2 q = uint2(clamp(p, int2(0), int2(scene.get_width(), scene.get_height()) - 1));\n"
+            @"    return any(abs(whole.read(q).rgb - scene.read(q).rgb) > least);\n"
+            @"}\n"
+            @"constant int2 around[8] = { int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4), int2(3, 3), int2(-3, 3), int2(3, -3), int2(-3, -3) };\n"
             @"kernel void rs_lay(texture2d<float, access::read> made [[texture(0)]], texture2d<float, access::read> scene [[texture(1)]],\n"
             @"    texture2d<float, access::read> whole [[texture(2)]], texture2d<float, access::read> cover [[texture(3)]],\n"
-            @"    texture2d<float, access::write> to [[texture(4)]], constant uint &covered [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
-            @"    float3 m = made.read(p).rgb, b = scene.read(p).rgb, w = whole.read(p).rgb, over = w - b;\n"
-            @"    float3 c;\n"
-            @"    if (covered) c = saturate(w + (m - b) * (1.0f - cover.read(p).r));\n"
-            @"    else {\n"
-            @"        float much = max(abs(over.r), max(abs(over.g), abs(over.b)));\n"
-            @"        c = mix(saturate(m + over), w, smoothstep(0.05f, 0.15f, much));\n"
+            @"    texture2d<float, access::write> to [[texture(4)]], constant uint &covered [[buffer(0)]], constant float &least [[buffer(1)]],\n"
+            @"    uint2 p [[thread_position_in_grid]], uint2 group [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],\n"
+            @"    threadgroup atomic_uint &some [[threadgroup(0)]]) {\n"
+            @"    float3 m = made.read(p).rgb, b = scene.read(p).rgb, w = whole.read(p).rgb;\n"
+            @"    if (covered) {\n"
+            @"        float c = cover.read(p).r;\n"
+            @"        to.write(float4(mix(saturate(w + (m - b) * (1.0f - c)), w, smoothstep(0.02f, 0.10f, c)), 1), p);\n"
+            @"        return;\n"
             @"    }\n"
-            @"    to.write(float4(c, 1), p);\n"
+            // Most of a picture is far from any HUD: that is told once for each 8 x 8 pixels.
+            @"    if (i == 0) atomic_store_explicit(&some, 0u, memory_order_relaxed);\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    bool own = any(abs(w - b) > least);\n"
+            @"    if (own) atomic_store_explicit(&some, 1u, memory_order_relaxed);\n"
+            @"    if (i < 8) { if (hud(scene, whole, int2(group * 8 + 4) + around[i] * 3, least)) atomic_store_explicit(&some, 1u, memory_order_relaxed); }\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    if (!own && atomic_load_explicit(&some, memory_order_relaxed)) {\n"
+            @"        uint near = 0, far = 0;\n"
+            @"        for (uint k = 0; k < 8; k++) { near += hud(scene, whole, int2(p) + around[k], least); far += hud(scene, whole, int2(p) + around[k] * 3, least); }\n"
+            @"        own = near > 5 || far > 5;\n"
+            @"    }\n"
+            @"    to.write(float4(own ? w : m, 1), p);\n"
             @"}\n" options:nil error:&e];
         id<MTLFunction> f = [lib newFunctionWithName:@"rs_lay"];
         pso = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
@@ -318,7 +340,11 @@ static void rs_lay(id<MTLCommandBuffer> cb, id<MTLFence> fence_, const struct rs
     [e setTexture:covered ? p->cover.t : p->color.t atIndex:3];
     [e setTexture:to atIndex:4];
     const uint32_t c = covered;
+    // Half a step of the title's own format: 8 bits, or the 10 of HDR10 kept in 16.
+    const float least = to.pixelFormat == MTLPixelFormatRGBA16Float ? 0.5f / 1023 : 0.5f / 255;
     [e setBytes:&c length:sizeof c atIndex:0];
+    [e setBytes:&least length:sizeof least atIndex:1];
+    [e setThreadgroupMemoryLength:16 atIndex:0];
     [e dispatchThreads:MTLSizeMake(to.width, to.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [e updateFence:fence_];
     [e endEncoding];

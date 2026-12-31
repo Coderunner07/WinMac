@@ -34,6 +34,10 @@ static id<MTLSharedEvent> ready;
 static id<MTLCommandQueue> reads;
 static os_unfair_lock seen_lock = OS_UNFAIR_LOCK_INIT;
 static const char told_key, time_key;
+// All of a picture and not two of its pixels, for the first few from `whole_from` on; -1: none.
+enum { WHOLE = 64 };
+static id<MTLBuffer> whole_pictures;
+static _Atomic int whole_from = -1;
 static void look(id<CAMetalDrawable> d, int kind, double when) API_AVAILABLE(macos(26.0))
 {
     os_unfair_lock_lock(&seen_lock);
@@ -56,6 +60,9 @@ static void look(id<CAMetalDrawable> d, int kind, double when) API_AVAILABLE(mac
     // The middle, and the corner where the HUD is.
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(W / 2, H / 2, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:(NSUInteger)n * 2 * AT destinationBytesPerRow:AT destinationBytesPerImage:AT];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(8, 8, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:((NSUInteger)n * 2 + 1) * AT destinationBytesPerRow:AT destinationBytesPerImage:AT];
+    const int all_from = atomic_load(&whole_from);
+    if (all_from >= 0 && n - all_from < WHOLE)
+        [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:whole_pictures destinationOffset:(NSUInteger)(n - all_from) * W * 4 * H destinationBytesPerRow:W * 4 destinationBytesPerImage:W * 4 * H];
     [b endEncoding];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { CHECK(done.status == MTLCommandBufferStatusCompleted); atomic_fetch_add(&copied_n, 1); }];
     [cb commit];
@@ -188,8 +195,9 @@ static int looks(const char *name, int with_hud, int mixed)
     }
     stands_n = 0;
     printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most, the title stood %.1f ms at most (%.1f of it one order of the network), %.1f beside such an order\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3, stood * 1e3, busy * 1e3, ours * 1e3);
-    // Beside a single order that the GPU is at it may stand for one picture of the screen. The window itself gives a pair its two pictures one after the other, so where the title asks it directly that is one more.
-    CHECK(ours < (rs_late ? 1 : 2) / 120.0 + 0.001, "%s: the title stood for %.1f ms beside an order of the network, at picture %d", name, ours * 1e3, worst);
+    // Beside a single order that the GPU is at it may stand for one picture of the screen. A title whose pair does not fit between two of its calls
+    // (6 ms, and the screen shows the two for 16.7) waits for the screen itself, whichever way the pictures go: that is a pair's two.
+    CHECK(ours < (title_us * 1e-6 < 2 / 120.0 ? 2 : 1) / 120.0 + 0.001, "%s: the title stood for %.1f ms beside an order of the network, at picture %d", name, ours * 1e3, worst);
     CHECK(gap < 0.3 || first_of_run < 12, "%s: a stall", name);     // (MetalFX's own programs are made in the first few)
     if (mixed) CHECK(metalfx <= made / 20, "%s: %d of the network's pictures are not between their two", name, metalfx);
     CHECK(!atomic_load(&stub.wrong), "%s: the network's rules were broken", name);
@@ -200,6 +208,85 @@ static int looks(const char *name, int with_hud, int mixed)
 // What the menu says of who makes the pictures (fg-maker.h).
 static u64 maker(void) { struct panel_args a = { .op = 3 }; panel(&a); CHECK(a.ok); return a.value; }
 static u64 f10(u64 value) { struct panel_args a = { .op = 2, .slot = 0, .value = value }; panel(&a); CHECK(a.ok); return a.value; }
+
+// ---- A panel that lets the scene through and blurs it, as over a map or a message, while a road with white lines runs under it.
+enum { LINE_ = 64, STEP_ = 10, SOFT = 40, PX0 = 120, PX1 = 240, PY0 = 40, PY1 = 120 };
+static int road(int x, int n) { return (((x + n * STEP_) % (2 * LINE_)) + 2 * LINE_) % (2 * LINE_) < LINE_ ? 235 : 90; }
+static int panel_(int x, int n)                     // almost the white line's own colour where it lies over one, and never quite
+{
+    int sum = 0;
+    for (int k = -SOFT; k <= SOFT; k++) sum += road(x + k, n);
+    return (int)lrint(0.45 * sum / (2 * SOFT + 1) + 0.55 * 222);
+}
+static BOOL in_panel(int x, int y) { return x >= PX0 && x < PX1 && y >= PY0 && y < PY1; }
+static void panel_picture(void)
+{
+    @autoreleasepool {
+        const int n = ++nr;
+        const u64 at = (u64)(n % 8) * 65536 * 4, whole = at + 65536 * 4 * 8, to = pictures[n % 3];
+        struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
+        call(8, &before);
+        uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at), *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
+        for (int x = 0; x < W; x++) {
+            const uint32_t r = (uint32_t)road(x, n), p = (uint32_t)panel_(x, n);
+            for (int y = 0; y < H; y++) { c[y * W + x] = 0xff000000u | r * 0x10101u; l[y * W + x] = 0xff000000u | (in_panel(x, y) ? p : r) * 0x10101u; }
+        }
+        words_n = 0;
+        PUT(K_TEMPORAL_UPSCALE, color, depth_, motion, 0, 0, scaled, (u64)IW | (u64)IH << 32, (u64)W | (u64)H << 32, (u64)IW | (u64)IH << 32, 0, bits(1, 1), bits(1, 0), 0x8ull, bits(0.1f, 1000), bits(60, 1.0f / 30));
+        PUT(K_UPLOAD, up.handle, whole, W * 4, W * 4 * H, to, 0, 0, 0, 0, 0, W, H, 1);
+        pthread_mutex_lock(&submit_lock);
+        id<MTLTexture> scene = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage, W, H, MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead | fg_ui_color_extra_usage, nil);
+        pthread_mutex_unlock(&submit_lock);
+        PUT(K_UPLOAD, up.handle, at, W * 4, W * 4 * H, (u64)(uintptr_t)(__bridge void *)scene, 0, 0, 0, 0, 0, W, H, 1);
+        struct submit_args s = { .stream = (u64)(uintptr_t)words, .words = words_n };
+        call(7, &s);
+        CHECK(s.ok, "stopped at word %llu", s.bad);
+        last_serials[n % 3] = s.serial;
+        fg_composite_target = OBJ(to);
+        struct present_args p = { .frame = (u64)n, .texture = to };
+        present(&p);
+        CHECK(p.ok, "picture %d was not presented", n);
+        usleep((useconds_t)title_us);
+    }
+}
+// In every made picture the panel is, pixel for pixel, the one of the title's own picture behind it, and beside it is the network's.
+static void panels_hold(void)
+{
+    for (int i = 0; i < 4; i++) panel_picture();
+    usleep(300000);
+    whole_pictures = whole_pictures ?: [device newBufferWithLength:WHOLE * W * 4 * H options:MTLResourceStorageModeShared];
+    panel_picture();
+    usleep(100000);
+    const int from = atomic_load(&seen_n), first = nr + 1;
+    atomic_store(&whole_from, from);
+    for (int i = 0; i < 24; i++) panel_picture();
+    for (int i = 0; i < 2000 && (atomic_load(&rl_under_way) || atomic_load(&present_line_has) || fl_open); i++) usleep(1000);
+    usleep(150000);
+    for (int i = 0; i < 2000 && atomic_load(&copied_n) < atomic_load(&seen_n); i++) usleep(1000);
+    atomic_store(&whole_from, -1);
+    const int all = atomic_load(&seen_n);
+    int next = first, made = 0, worst = 0;
+    for (int i = from; i < all; i++) {
+        const uint8_t *p = (const uint8_t *)whole_pictures.contents + (NSUInteger)(i - from) * W * 4 * H;
+        // The road beside the panel tells a real one from a made one.
+        BOOL real_ = YES;
+        for (int x = 0; x < W && real_; x++) real_ = abs(p[(H - 4) * W * 4 + x * 4] - road(x, next)) <= 2;
+        int off = 0, beside = 0;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const int is = p[(y * W + x) * 4];
+            if (in_panel(x, y)) off = MAX(off, abs(is - panel_(x, next)));
+            else beside = MAX(beside, abs(2 * is - (real_ ? 2 * road(x, next) : road(x, next) + road(x, next - 1))));
+        }
+        worst = MAX(worst, off);
+        CHECK(off <= 2, "the panel of picture %d (%s, number %d) is off by %d codes", i, real_ ? "the title's own" : "made", next, off);
+        CHECK(beside <= 4, "beside the panel picture %d (%s, number %d) is off by %d half codes", i, real_ ? "the title's own" : "made", next, beside);
+        if (real_) next++; else made++;
+    }
+    CHECK(next == nr + 1 && made >= 20, "%d made ones, the last real one is %d of %d", made, next - 1, nr);
+    printf("redstone-present: a panel that blurs a fast road: 24 pictures, %d made ones, the panel off by %d codes at most\n", made, worst);
+    seen_before = all;
+    stands_n = 0;
+}
 
 // ---- HDR10: the title's picture has 10 bits a channel, PQ codes. A picture of the window is told by its red code of 10 bits.
 static u64 ten[3], film[3];
@@ -235,7 +322,8 @@ static void picture10(int code, int with_hud, BOOL is_film)
                                                           MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, nil);
             pthread_mutex_unlock(&submit_lock);
             uint8_t *k = (uint8_t *)(uintptr_t)up.cpu + covers;
-            for (int i = 0; i < W * H; i++) k[i] = i % W < 32 && i / W < 32 ? 255 : 0;
+            // It lets the scene through, but the HUD itself does not change with it: neither may what is seen of it in a made picture.
+            for (int i = 0; i < W * H; i++) k[i] = i % W < 32 && i / W < 32 ? 150 : 0;
             PUT(K_UPLOAD, up.handle, at, W * 4, W * 4 * H, (u64)(uintptr_t)(__bridge void *)scene, 0, 0, 0, 0, 0, W, H, 1);
             PUT(K_UPLOAD, up.handle, covers, W, W * H, (u64)(uintptr_t)(__bridge void *)cover, 0, 0, 0, 0, 0, W, H, 1);
         }
@@ -424,6 +512,7 @@ int main(void)
             CHECK(fg_pictures() < 3 || stub.beside > 200, "%d beside the middle", stub.beside);
             begins(); for (int i = 0; i < 90; i++) picture_(IN_PICTURE);
             looks("late: a HUD in the picture", 1, 0);
+            if (fg_pictures() < 3) panels_hold();
             // The pictures beside the middle cannot be made: the middle ones alone, or none, and all of the title's own.
             stub.rounds = 400000;
             begins(); for (int i = 0; i < 30; i++) picture_(1);
@@ -476,6 +565,7 @@ int main(void)
         begins(); for (int i = 0; i < 100; i++) picture_(IN_PICTURE);
         made = looks("with a HUD in the picture", 1, 1);
         CHECK(made > 90, "%d made", made);
+        panels_hold();
         // A larger window, so that MetalFX scales both for it; and with that made ones that never go to the window.
         layer.drawableSize = CGSizeMake(2 * W, 2 * H);
         begins(); for (int i = 0; i < 60; i++) picture_(OWN_PLANE);
