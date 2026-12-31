@@ -2291,9 +2291,10 @@ fn into_destination_inner(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let opened = winmac_gpu::own_writes_opened();
+        // A page may still become read-only during the write: its fault opens it (not with `WINMAC_DSTORAGE_CHECK=0`).
+        let own = (check_mode() != 3).then(|| winmac_gpu::own_write(at, len));
         let done = fill(out).map(drop);
-        if winmac_gpu::own_writes_opened() != opened {
+        if own.is_some_and(|own| own.opened() != 0) {
             warn_once(&CLOSED_WARNED, at, len, "dstorage: a destination became read-only while it was written; its fault opened it");
         }
         return done;

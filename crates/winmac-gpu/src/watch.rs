@@ -694,30 +694,52 @@ thread_local! {
 }
 
 thread_local! {
-    /// Pages [`open_for_own_write`] opened for this thread's writes.
-    static OWN_WRITES_OPENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The bytes `[first, last)` this thread is writing ([`own_write`]), and how many pages its faults opened there.
+    static OWN_WRITE: std::cell::Cell<(usize, usize, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
-/// A write fault at `at` that nothing else here answers, on a read-only page of a range we are writing ourselves
-/// (`busy`, [`writing`]): the 4 KiB page gets write access, as the console's DMA writes past the CPU's protection. The
-/// trackers of the range were marked when the write began. No allocation (the handler asks).
-fn open_for_own_write(g: &Guards, at: usize) -> bool {
+/// While this lives, a write fault of this thread on a read-only page of those bytes opens the page ([`own_write`]).
+#[must_use = "the write must happen while this lives"]
+pub struct OwnWrite {
+    before: (usize, usize, u64),
+    /// It belongs to the thread that made it.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+/// Before this thread writes `[at, at + len)` itself, where [`writing`] is held too: a 4 KiB page of it that becomes
+/// read-only during the write, and that no tracker answers for, gets write access from the fault, as the console's DMA
+/// writes past the CPU's protection. Other threads' writes and the pages beside it are not covered.
+pub fn own_write(at: usize, len: usize) -> OwnWrite {
+    OwnWrite { before: OWN_WRITE.replace((at, at.saturating_add(len), 0)), _here: std::marker::PhantomData }
+}
+
+impl OwnWrite {
+    /// How many pages the faults of this write have opened so far.
+    pub fn opened(&self) -> u64 {
+        OWN_WRITE.get().2
+    }
+}
+
+impl Drop for OwnWrite {
+    fn drop(&mut self) {
+        OWN_WRITE.set(self.before);
+    }
+}
+
+/// A write fault at `at` that nothing else here answers: opens its 4 KiB page if this thread is writing there itself
+/// ([`own_write`]) and the page is read-only. No lock and no allocation (the handler asks).
+fn open_for_own_write(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    let page = at / PAGE;
-    if !g.busy.iter().any(|&(a, b)| (a..b).contains(&page)) || !read_only(at) {
+    let (first, last, opened) = OWN_WRITE.get();
+    if !(first / SUB..last.div_ceil(SUB)).contains(&(at / SUB)) || !read_only(at) {
         return false;
     }
     let mut old = 0;
     let sub = (at / SUB * SUB) as *const _;
-    // SAFETY: a committed page (just queried) that this process is writing.
+    // SAFETY: a committed page (just queried) that this thread is writing.
     let done = timed_protect(|| unsafe { VirtualProtect(sub, SUB, PAGE_READWRITE, &mut old) } != 0);
-    OWN_WRITES_OPENED.with(|n| n.set(n.get() + u64::from(done)));
+    OWN_WRITE.set((first, last, opened + u64::from(done)));
     done
-}
-
-/// How many pages the faults of this thread's own writes have opened, for the log of the one who wrote.
-pub fn own_writes_opened() -> u64 {
-    OWN_WRITES_OPENED.with(std::cell::Cell::get)
 }
 
 /// A protection call `f`, timed and counted ([`TIMES`]).
@@ -3620,7 +3642,7 @@ fn install() {
         if writable(at) {
             fault(1);
             EXCEPTION_CONTINUE_EXECUTION
-        } else if open_for_own_write(&g, at) {
+        } else if open_for_own_write(at) {
             fault(0);
             EXCEPTION_CONTINUE_EXECUTION
         } else {
@@ -5372,26 +5394,56 @@ pub(crate) mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// Makes the block at `at` of a test's pool read-only behind the guards' back.
+    fn close_block(at: usize) {
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+        let mut old = 0;
+        // SAFETY: committed pool memory of the test.
+        unsafe { assert_ne!(VirtualProtect(at as *const _, PAGE, PAGE_READONLY, &mut old), 0) };
+    }
+
     /// A look before a write of ours cannot see a page that becomes read-only during it, and no tracker holds such a
     /// page: the fault itself has to open it, or the writing thread ends the run.
     #[test]
     fn a_page_closed_during_our_own_write_is_opened_by_its_fault() {
-        use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
         let p = pool(3);
         let t = track(p, 3 * PAGE, true).expect("tracked");
         let _ = t.take(p, p + 3 * PAGE);
-        let (w, at, mut old) = (writing(p, 2 * PAGE), p + PAGE + 0x1234, 0);
-        // SAFETY: committed pool memory of this test, closed behind the guards' back.
+        let (w, own, at) = (writing(p, 2 * PAGE), own_write(p, 2 * PAGE), p + PAGE + 0x1234);
+        close_block(p + PAGE);
+        // SAFETY: as in `close_block`; the fault opens the page.
         unsafe {
-            assert_ne!(VirtualProtect((p + PAGE) as *const _, PAGE, PAGE_READONLY, &mut old), 0);
-            let before = own_writes_opened();
             (at as *mut u8).write_volatile(7);
             assert_eq!((at as *const u8).read_volatile(), 7);
-            assert_eq!(own_writes_opened(), before + 1);
         }
-        assert!(writable(at));
+        assert_eq!(own.opened(), 1);
+        assert!(writable(at) && read_only(at + SUB), "that 4 KiB page alone");
+        drop(own);
         drop(w);
         drop(t);
+        free(p);
+    }
+
+    /// Only the 4 KiB pages this thread writes, only while it does: not the rest of the 64 KiB block that [`writing`]
+    /// keeps open, not another thread's write.
+    #[test]
+    fn a_fault_beside_our_own_write_opens_nothing() {
+        let p = pool(2);
+        let own = own_write(p + SUB + 0x100, SUB);
+        close_block(p);
+        assert!(!open_for_own_write(p + 0xf00) && !open_for_own_write(p + 3 * SUB), "beside it");
+        assert!(!std::thread::spawn(move || open_for_own_write(p + SUB + 0x100)).join().unwrap(), "another thread");
+        {
+            let inner = own_write(p + 4 * SUB, 1);
+            assert!(!open_for_own_write(p + SUB + 0x100) && open_for_own_write(p + 4 * SUB));
+            assert_eq!(inner.opened(), 1);
+        }
+        assert_eq!(own.opened(), 0);
+        assert!(open_for_own_write(p + SUB + 0x100) && open_for_own_write(p + 2 * SUB), "its first and last page");
+        assert_eq!(own.opened(), 2);
+        drop(own);
+        close_block(p);
+        assert!(!open_for_own_write(p + SUB + 0x100), "the write is over");
         free(p);
     }
 
