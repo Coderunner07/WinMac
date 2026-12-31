@@ -50,6 +50,13 @@ static int rp_two(u64 now, int *bare)
     // The title's own limit is not named: F10 changes it while the title runs, and the plan measures what the title takes anyway.
     if (new) rp_plan = (FGPlan){ .least = least, .fine = fine, .nr = rp_plan.nr };
     rp_plan.own = rp_plan.any = 1;
+    // WINMAC_FG_SOONER=1: the way to the screen is found again soon when it gets shorter, as when a window fills the screen.
+    static int sooner = -1;
+    static CGSize was;                              // the presenting thread's, like whoever calls this
+    if (sooner < 0) { const char *e = getenv("WINMAC_FG_SOONER"); sooner = e && strcmp(e, "1") == 0; }
+    rp_plan.sooner = sooner;
+    const CGSize size = layer.drawableSize;
+    if (!CGSizeEqualToSize(size, was)) { was = size; plan_window(&rp_plan); }
     rp_plan.most = made;
     const int two = plan_many(&rp_plan, now * 1e-9);
     *bare = plan_bare(&rp_plan);
