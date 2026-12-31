@@ -404,10 +404,10 @@ static int ct_on(void)
 
 #include "fault-priority.h"
 #include "frame-pace.h"
+#include "gpu-gaps.h"
 // WINMAC_ANTI_LAG: the title looks at the controller later.
 #include "anti-lag.h"
 #include "anti-lag-glue.h"
-#include "gpu-gaps.h"
 #include "fg-spacing.h"
 
 static FGSpacing spacing;
@@ -2223,6 +2223,7 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         gg_back((asked + a->waited_ns) * 1e-9);
+        gg_ends("a present waits for something to draw to, all in all", asked * 1e-9);
         u64 real_ns = asked + a->waited_ns - before_real;
         al_got(a->frame, asked, asked + a->waited_ns);
         if (!late) rs_got_drawables(drawable_interp, a->waited_ns);
@@ -2276,7 +2277,9 @@ static NTSTATUS present(void *p)
         // waits and updates as they are encoded, so a command buffer must
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
+        const double asks = gg_begins();
         pthread_mutex_lock(&submit_lock);
+        gg_ends("a present waits for the lock", asks);
         if (set3 >= 0) {
             fg3_now = set3;
             fg3_sent = NO;
