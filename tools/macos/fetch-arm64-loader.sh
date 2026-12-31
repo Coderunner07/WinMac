@@ -12,7 +12,11 @@
 # builds allows for both (patches-wine12/wine-ntdll-macos-arm64-x18-legacy.patch).
 # Measured on Apple family 10 only (24 GB M5 Pro, macOS 27.2.1, 19 Dec 2026).
 set -eu
-URL="${WINMAC_ARM64_LOADER_URL:-https://github.com/metalsharp/MetalSharp-Wine/releases/download/v16.0/MetalSharp-Wine-16.0-arm64.zip}"
+FROM=https://github.com/metalsharp/MetalSharp-Wine/releases/download/v16.0/MetalSharp-Wine-16.0-arm64.zip
+URL="${WINMAC_ARM64_LOADER_URL:-$FROM}"
+# Where the loader's files lie in that archive, one after the other: with this, curl and tar are enough, and a Mac
+# without developer tools (which has no Python) can fetch it too. The checksums below decide as ever.
+BYTES=590345973-594293704
 INSIDE="MetalSharp-Wine.app/Contents/lib/wine/aarch64-unix/wine.app/"
 TEAM="TQK8H7V7RP"
 SUMS="c704ccf29a81dce8a3e4cc061868a4e35d3610969d69c1a283abf62b50eaef0c  Contents/_CodeSignature/CodeResources
@@ -41,6 +45,27 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/winmac-loader.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 echo "fetching the signed ARM64 Wine loader (about 4 MB of a larger archive)" >&2
+place() {
+    mkdir -p "$dest"
+    rm -rf "${app:?}"
+    ditto "$work/wine.app" "$app"
+    verify "$app" || { echo "fetch-arm64-loader: the installed loader failed its check" >&2; exit 1; }
+    echo "$app"
+    exit 0
+}
+if [ "$URL" = "$FROM" ] && curl -fsSL --retry 3 --connect-timeout 20 --max-filesize 5000000 -r "$BYTES" -o "$work/part" "$URL"; then
+    mkdir "$work/x"
+    # tar misses the end of the archive, which is not in the part, and says so. What it took out is checked instead.
+    tar -xf "$work/part" -C "$work/x" --exclude '._*' 2> /dev/null || true
+    if [ -d "$work/x/$INSIDE" ]; then mv "$work/x/$INSIDE" "$work/wine.app"; fi
+    if verify "$work/wine.app"; then place; fi
+    rm -rf "$work/wine.app"
+fi
+# /usr/bin/python3 without developer tools is only a stand-in that asks to install them.
+xcode-select -p > /dev/null 2>&1 || {
+    echo "fetch-arm64-loader: the loader could not be fetched. Check your connection and start again" >&2
+    exit 1
+}
 python3 -I - "$URL" "$INSIDE" "$work/wine.app" <<'PY'
 import http.client, io, os, sys, time, urllib.parse, urllib.request, zipfile
 
@@ -120,8 +145,4 @@ verify "$work/wine.app" || {
     echo "fetch-arm64-loader: the downloaded loader does not match its checksums or signature" >&2
     exit 1
 }
-mkdir -p "$dest"
-rm -rf "$app"
-ditto "$work/wine.app" "$app"
-verify "$app" || { echo "fetch-arm64-loader: the installed loader failed its check" >&2; exit 1; }
-echo "$app"
+place
