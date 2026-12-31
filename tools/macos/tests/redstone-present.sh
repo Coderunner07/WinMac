@@ -538,6 +538,7 @@ int main(void)
         }
 
         // The GPU lost an order of the network's (fg-redstone.h, rs_spent), three times: each time another queue comes, a history begins there, and Redstone goes on.
+        // (That the network itself takes another queue is for redstone-net.sh and redstone-several-gpu.sh to say: the stand-in here has that rule of its own.)
         if (getenv("TEST_LOST")) {
             stub.ready = 1;
             begins(); for (int i = 0; i < 100; i++) picture_(0);
