@@ -120,8 +120,32 @@ static void anew(void)
 static double done(double held) { return rt_done(&t, now_is - held, now_is, 0, 1) - now_is; }
 #define NEAR(x, y) (fabs((x) - (y)) < 1e-6)
 #define TOLD(room, should) do { const char *is = picture(room); IS(!strcmp(is, should), "\n  %s\n  and not\n  %s", is, should); } while (0)
+// What the plan adds to when it expects a picture to be done.
+static void adds(void)
+{
+    anew();
+    IS(NEAR(rt_adds(&t), RT_ADDS), "the least at first");
+    for (int i = 0; i < 1000; i++) rt_was(&t, rt_adds(&t), .010);
+    IS(NEAR(rt_adds(&t), RT_ADDS), "and with pictures that are far ahead");
+    // One is 1 ms too late, one a whole picture: at once more, but by a step at the most
+    rt_was(&t, rt_adds(&t), -.001);
+    IS(NEAR(rt_adds(&t), RT_ADDS + .0015), "1.5 ms more, and not %.2f", (rt_adds(&t) - RT_ADDS) * 1e3);
+    rt_was(&t, rt_adds(&t), -.040);
+    IS(NEAR(rt_adds(&t), RT_ADDS + .0015 + RT_ADDS_STEP), "one step more, and not %.2f", (rt_adds(&t) - RT_ADDS) * 1e3);
+    // Two in a thousand are no reason to keep it, but it goes back little by little
+    for (int i = 0; i < 100; i++) rt_was(&t, rt_adds(&t), .010);
+    IS(NEAR(rt_adds(&t), RT_ADDS + .0015 + RT_ADDS_STEP - 100 * RT_ADDS_BACK), "it goes back by %.3f ms a picture", RT_ADDS_BACK * 1e3);
+    for (int i = 0; i < 300; i++) rt_was(&t, rt_adds(&t), .010);
+    IS(NEAR(rt_adds(&t), RT_ADDS), "and is back");
+    // One in a hundred that wants 6 ms is a reason
+    for (int i = 0; i < 1200; i++) rt_was(&t, rt_adds(&t), rt_adds(&t) - (i % 100 ? .001 : .006));
+    IS(NEAR(rt_adds(&t), .0065), "what 995 of 1000 need: %.2f ms", rt_adds(&t) * 1e3);
+    for (int i = 0; i < 1000; i++) rt_was(&t, rt_adds(&t), -.040);
+    IS(NEAR(rt_adds(&t), RT_ADDS_MOST), "never more than the most: %.2f ms", rt_adds(&t) * 1e3);
+}
 static void one_by_one(void)
 {
+    adds();
     now_is = 1000;
     anew();
     TOLD(0.020, "net1 act1 net2 act2 MADE REAL");
@@ -499,7 +523,7 @@ static void a_minute(void)
         if (!first) {
             first = i;
             const char *should = "AMD Redstone over the Neural Engine (10 s): 310 pictures, 308 shown, 2 late, 0 not begun because the one before was not over; done 11.21 ms after the chip began (95 of 100 within 13.20), "
-                                 "7.79 ms ahead of time; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture, the networks 3.21 + 5.00";
+                                 "7.79 ms ahead of time, for which the plan adds 3.0; the graphics chip 0.23 + 0.22 + 0.43 = 0.88 ms a picture, the networks 3.21 + 5.00";
             IS(!strcmp(is, should), "\n  %s\n  and not\n  %s", is, should);
         } else second = i;
     }

@@ -217,6 +217,7 @@ static double rn_alone(double gap)
     return rn_shows += 0.85 * rn_pace;
 }
 // The plan of a pair that goes this way. What it knows is until when a picture is done; and one that is later than that is still in time until the title's own is due.
+static double rn_added;                         // what it added to when it expects the picture to be done (rt_adds). The presenting thread's
 static int rn_plan(FGPair *pair, u64 frame, u64 called, u64 held, int fresh)
 {
     os_unfair_lock_lock(&rp_lock);
@@ -224,7 +225,8 @@ static int rn_plan(FGPair *pair, u64 frame, u64 called, u64 held, int fresh)
     const double half = rn_pace / (row ? pair->many + 1 : 2), room = fmax(0, half - rp_plan.least) + (row ? 0.5 * PLAN_OWN : 0), first = row ? rn_front : 0;
     os_unfair_lock_unlock(&rp_lock);
     const double most = 0.9 * rn_pace;              // of the time behind the first act. The window holds nobody up, so it is only to be over before the next one
-    const struct rp_elsewhere by = { rt_behind(&rn_turn, room, most), rt_done(&rn_turn, called * 1e-9, rl_now(), room, most), rt_front(&rn_turn), rn_pace, first };
+    rn_added = rt_adds(&rn_turn);
+    const struct rp_elsewhere by = { rt_behind(&rn_turn, room, most) + rn_added, rt_done(&rn_turn, called * 1e-9, rl_now(), room, most) + rn_added, rt_front(&rn_turn), rn_pace, first };
     return rp_pair(pair, frame, called, held, 0, fresh, &by);
 }
 // From here on the pictures come to the window in another way: what is known of the times, and of late ones, is that of the one before.
@@ -272,6 +274,8 @@ static void rn_times(WinMacRedAhead *a, u64 called, const FGPair *pair, double *
     const double now = rl_now();
     a->job.asked = called * 1e-9;
     a->job.given = now;
+    a->job.added = rn_added;
+    a->job.planned = pair->planned;
     const double before = rn_ever && rn_shows > now - 0.1 ? rn_shows : 0;
     rn_ever = rn_went = 1;
     if (pair->planned && pair->row) {
