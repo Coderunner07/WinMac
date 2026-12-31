@@ -283,6 +283,34 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// Who really makes the pictures in between, and why it is not the one chosen. The menu has one line for it.
+fn frame_maker_text(maker: winmac_gpu::live::FrameMaker) -> &'static str {
+    use winmac_gpu::live::FrameMaker as M;
+    match maker {
+        M::Nobody => "Off.",
+        M::MetalFx => "MetalFX makes the pictures.",
+        M::Redstone => "AMD Redstone makes the pictures, on the graphics chip.",
+        M::RedstoneNeural => "AMD Redstone makes the pictures, on the Neural Engine.",
+        M::Prepares => "MetalFX makes the pictures: AMD Redstone is getting ready.",
+        M::LacksSize => "MetalFX makes the pictures: AMD Redstone does not have this size.",
+        M::Rests => "MetalFX makes the pictures: AMD Redstone was too slow, tries again soon.",
+        M::GivenUp => "MetalFX makes the pictures: AMD Redstone failed. Off and on tries again.",
+        M::Missing => "MetalFX makes the pictures: AMD Redstone is not set up on this Mac.",
+        M::Cannot => "MetalFX makes the pictures: AMD Redstone cannot here, the log says why.",
+        M::NotNow => "No extra pictures now: they are made while the world is drawn.",
+    }
+}
+
+#[test]
+fn the_makers_lines_fit_into_the_menu() {
+    use winmac_gpu::live::FrameMaker;
+    for maker in FrameMaker::ALL {
+        let text = frame_maker_text(maker);
+        assert!(text.len() <= menu::LINE, "{} characters: {text}", text.len());
+        assert_eq!(text.starts_with("MetalFX makes the pictures:"), (FrameMaker::Prepares as u32..=FrameMaker::Cannot as u32).contains(&(maker as u32)));
+    }
+}
+
 /// How an option stands, where it can say: a line for the menu, empty
 /// with nothing to say.
 fn ours_status(target: Target) -> String {
@@ -292,10 +320,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler => upscaler_status(),
         Target::FrameGeneration => match live::state(Live::FrameGeneration) {
             Some((_, false)) => "Not on this Mac: MetalFX frame interpolation needs macOS 26.".to_owned(),
-            Some((3, true)) => "On, by AMD Redstone; MetalFX where it cannot. Needs the temporal upscaler.".to_owned(),
-            Some((1, true)) => "On, by MetalFX: needs the temporal upscaler, and shows while the world is drawn.".to_owned(),
-            Some((_, true)) => "Off.".to_owned(),
-            None => String::new(),
+            _ => live::frame_maker().map_or("", frame_maker_text).to_owned(),
         },
         Target::FrameGenerationClean => match live::state(Live::FrameGenerationClean) {
             Some((1, _)) => "On.".to_owned(),

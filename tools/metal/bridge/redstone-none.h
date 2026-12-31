@@ -14,6 +14,7 @@ struct redstone_take redstone_take_args(uint32_t w, uint32_t h, float mv_sx, flo
     (void)near_plane; (void)far_plane; (void)reversed;
     return (struct redstone_take){ w, h, mv_sx, mv_sy, 0, 0 };
 }
+int redstone_has_size(uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h) { (void)w; (void)h; (void)in_w; (void)in_h; return 1; }
 int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h, char *why, size_t room)
 {
     (void)format; (void)w; (void)h; (void)in_w; (void)in_h; none(why, room);

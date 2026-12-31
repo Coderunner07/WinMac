@@ -192,6 +192,7 @@ static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, BOOL 
             if (never) snprintf(why, sizeof why, "HDR10 pictures cannot be kept (see the line before)");
         }
     }
+    if (ready < 0) atomic_store(&rs_lacks_size, !redstone_has_size(of.w, of.h, in_w, in_h));
     rs_next(&rs_choice, rl_now(), of, ready, why, line, sizeof line);
     rs_say(line);
     return ready > 0;
@@ -414,6 +415,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     WinMacRedAhead *a = rn_takes() ? [WinMacRedAhead new] : nil;
     int made = a ? redstone_ahead(cb, &r, &a->way, why, sizeof why) : redstone_make(cb, &r, why, sizeof why);
     if (made < 1) a = nil;
+    if (made > 0) atomic_store(&rs_by_neural, a != nil);
     id<MTLFence> last = own;                            // behind the network's last step
     if (a) {
         for (int i = 0; i < 2; i++) a->acts[i] = [rs_queue commandBuffer];

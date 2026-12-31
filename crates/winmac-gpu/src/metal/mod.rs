@@ -1304,6 +1304,13 @@ impl Metal {
         if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
         }
+        // What the menu says of frame generation goes with what happens, not only with what was chosen.
+        if crate::live::asks_maker(frame) {
+            let mut args = PanelArgs { op: 3, ..Default::default() };
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+            crate::live::maker_answered(args.value, args.ok != 0);
+        }
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();
         let mut args = PresentArgs {

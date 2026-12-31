@@ -197,6 +197,8 @@ static int looks(const char *name, int with_hud, int mixed)
     seen_before = all;
     return made;
 }
+// What the menu says of who makes the pictures (fg-maker.h).
+static u64 maker(void) { struct panel_args a = { .op = 3 }; panel(&a); CHECK(a.ok); return a.value; }
 static u64 f10(u64 value) { struct panel_args a = { .op = 2, .slot = 0, .value = value }; panel(&a); CHECK(a.ok); return a.value; }
 
 // ---- HDR10: the title's picture has 10 bits a channel, PQ codes. A picture of the window is told by its red code of 10 bits.
@@ -400,9 +402,11 @@ int main(void)
         stub.ready = 0;
         begins(); for (int i = 0; i < 40; i++) picture_(0);
         looks("while it is being made", 0, 0);
+        CHECK(maker() == FG_REDSTONE_PREPARES, "the menu says %llu", maker());
         stub.ready = 1;
         begins(); for (int i = 0; i < 150; i++) picture_(0);
         int made = looks("AMD Redstone", 0, 1);
+        CHECK(maker() == FG_BY_REDSTONE, "the menu says %llu", maker());
         CHECK(made > 120, "%d made", made);
         if (fl_asked()) {
             // The window is asked late (fg-late.h), a title of 30 a second; the plan (redstone-pacing.h) learns the screen in the first of them.
@@ -444,6 +448,7 @@ int main(void)
             title_us = 25000;
             begins(); for (int i = 0; i < 100; i++) picture_(1);
             made = looks("over the Neural Engine", 1, 1);
+            CHECK(maker() == FG_BY_REDSTONE_NEURAL, "the menu says %llu", maker());
             CHECK(made > 70 && rn_ever, "%d made", made);
             // Networks that take far longer than there is time for, without having said so: made ones are left out, the title's own never wait, and the
             // GPU has the next ones.
@@ -486,29 +491,34 @@ int main(void)
         stub.refuses = 25;
         begins(); for (int i = 0; i < 120; i++) picture_(1);
         looks("it refuses some", 1, 0);
+        CHECK(maker() == FG_REDSTONE_GIVEN_UP, "the menu says %llu", maker());
         CHECK(!rs_makes(&rs_choice));
         stub.refuses = 0;
         // F10: MetalFX, off, and Redstone again.
         CHECK(f10(1) == 1);
         begins(); for (int i = 0; i < 40; i++) picture_(1);
         looks("F10: MetalFX", 1, 0);
+        CHECK(maker() == FG_BY_METALFX, "the menu says %llu", maker());
         CHECK(f10(0) == 0);
         begins(); for (int i = 0; i < 40; i++) picture_(1);
-        CHECK(looks("F10: off", 1, 0) == 0);
+        CHECK(looks("F10: off", 1, 0) == 0 && maker() == FG_BY_NOBODY);
         CHECK(f10(3) == 3);
         begins(); for (int i = 0; i < 80; i++) picture_(1);
         CHECK(looks("F10: AMD Redstone", 1, 0) > 60);
         CHECK(f10(2) == 3);
         // It has no steps for this size any more: MetalFX at once.
         stub.ready = -1;
+        stub_no_size = 1;
         begins(); for (int i = 0; i < 40; i++) picture_(1);
         looks("refuses the size", 1, 0);
+        CHECK(maker() == FG_REDSTONE_LACKS_SIZE, "the menu says %llu", maker());
         CHECK(!rs_makes(&rs_choice));
         stub.ready = 1;
         // Far too slow for the title: pictures of its own are held up for a bounded time, then MetalFX has the made ones.
         stub.rounds = 400000;
         begins(); for (int i = 0; i < 60; i++) picture_(1);
         looks("far too slow", 1, 0);
+        CHECK(maker() == FG_REDSTONE_RESTS, "the menu says %llu", maker());
         CHECK(!rs_makes(&rs_choice));
         // That change again and again: whether a place is free for a picture then is a matter of a few ms.
         for (int again = 0; again < 8; again++) {
