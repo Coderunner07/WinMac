@@ -1139,7 +1139,9 @@ struct Settings: Codable {
     /// Whether all of it is there, also when the bridge was built from older sources than those of this version.
     static func arm64Here(root: URL, cache: URL = arm64Cache, msc: URL = arm64MscLib) -> Bool {
         let fm = FileManager.default
+        // The ready-built one brings the converter of the player's Game Porting Toolkit (install-arm64.sh).
         let hasMsc = fm.fileExists(atPath: msc.path)
+            || fm.fileExists(atPath: root.appendingPathComponent("target/wine-arm64/lib/external/libmetalirconverter.dylib").path)
             || (msc == arm64MscLib && crossOverPreviewMscPaths.contains { fm.fileExists(atPath: $0.path) })
         guard arm64WineDir(root: root, cache: cache) != nil, hasMsc else { return false }
         let dll = root.appendingPathComponent("target/metal-arm64/aarch64-windows/winmac_metal.dll")

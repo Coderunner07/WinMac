@@ -36,6 +36,12 @@ struct UpdateTests {
         """
         var full = try JSONDecoder().decode(Release.self, from: Data(engine.utf8))
         precondition(full.fits(readyBuilt: true))
+        // The same for the ready-built Native ARM64 Wine, which is a file of its own.
+        precondition(!full.fits(readyBuilt: true, arm64: true) && !update.fits(readyBuilt: false, arm64: true))
+        let both = engine.replacingOccurrences(of: #"{"name":"WinMac-engine-v1.2.3.tar.xz"},"#,
+            with: #"{"name":"WinMac-engine-v1.2.3.tar.xz"},{"name":"WinMac-arm64-v1.2.3.tar.xz"},{"name":"WinMac-arm64-v1.2.3.tar.xz.sha256"},"#)
+        let complete = try JSONDecoder().decode(Release.self, from: Data(both.utf8))
+        precondition(complete.fits(readyBuilt: true, arm64: true) && complete.fits(readyBuilt: false, arm64: true))
         full.mirror = "https://mirror.invalid/WinMac.git"
         precondition(!full.fits(readyBuilt: true) && full.fits(readyBuilt: false))
     }

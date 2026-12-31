@@ -14,7 +14,15 @@ struct EngineInfo: Decodable, Equatable {
     }
 }
 
-/// How far tools/macos/install-engine.sh is, from the STEP and PROGRESS lines of its log.
+/// The same note of the ready-built Native ARM64 Wine (target/wine-arm64/winmac-arm64.json).
+extension EngineInfo {
+    static func arm64(root: URL) -> EngineInfo? {
+        (try? Data(contentsOf: root.appendingPathComponent("target/wine-arm64/winmac-arm64.json")))
+            .flatMap { try? JSONDecoder().decode(EngineInfo.self, from: $0) }
+    }
+}
+
+/// How far tools/macos/install-engine.sh or install-arm64.sh is, from the STEP and PROGRESS lines of its log.
 struct EngineProgress: Equatable {
     var step = 0
     var of = 5
@@ -44,10 +52,19 @@ struct EngineProgress: Equatable {
 
 extension Settings {
     static func engineProcess(root: URL, dmg: URL?, replace: Bool) -> Process {
+        installProcess(root: root, script: "install-engine.sh", dmg: dmg, replace: replace)
+    }
+
+    /// The ready-built Native ARM64 Wine. `arm64SetupProcess` builds the same from source.
+    static func arm64PackageProcess(root: URL, dmg: URL?, replace: Bool) -> Process {
+        installProcess(root: root, script: "install-arm64.sh", dmg: dmg, replace: replace)
+    }
+
+    private static func installProcess(root: URL, script: String, dmg: URL?, replace: Bool) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [root.appendingPathComponent("tools/macos/install-engine.sh").path] + (replace ? ["--replace"] : [])
+        p.arguments = [root.appendingPathComponent("tools/macos/" + script).path] + (replace ? ["--replace"] : [])
         var env = baseEnvironment
         env.removeValue(forKey: "GPTK_DMG")
         if let dmg { env["GPTK_DMG"] = dmg.path }

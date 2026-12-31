@@ -202,6 +202,7 @@ struct SetupGuide: View {
     @State private var confirmFSR = false
     @State private var confirmARM64 = false
     @State private var loaderCheck: LoaderCheck?
+    @State private var arm64Build = false
     // The optional FSR 4 step was put off. It stays on this page as one line and can be installed any time.
     @AppStorage("fsrSkipped") private var fsrSkipped = false
     @AppStorage("arm64Skipped") private var arm64Skipped = false
@@ -250,7 +251,9 @@ struct SetupGuide: View {
                 Text(supported ? "Recommended" : "Needs macOS 27").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
-                    Button(outdated ? "Update" : "Reinstall") { confirmARM64 = true }.disabled(s.running)
+                    Button(outdated ? "Update" : "Reinstall") {
+                        if s.arm64FromSource { confirmARM64 = true } else { s.installArm64Package(dmg: activeGptk, replace: true) }
+                    }.disabled(s.running)
                 } else if arm64Skipped && supported {
                     Button("Install") { arm64Skipped = false }.disabled(s.running)
                 }
@@ -258,9 +261,18 @@ struct SetupGuide: View {
             if !supported {
                 Text("Native ARM64 Wine requires macOS 27 or newer (for Apple’s cross-architecture-support entitlement). Rosetta 2 runs on this Mac.")
                     .foregroundStyle(.secondary)
+            } else if s.installingArm64 {
+                let progress = EngineProgress(log: s.output)
+                Text(progress.text + (progress.percent.map { ", \($0)%" } ?? "")).fontWeight(.medium)
+                ProgressView(value: progress.fraction).frame(maxWidth: 460).accessibilityLabel("Native ARM64 Wine install")
+                HStack {
+                    Text("Step \(max(1, progress.step)) of \(progress.of). Keep WinMac open.").font(.callout).foregroundStyle(.secondary)
+                    Button("View the log") { showSession() }.buttonStyle(.link)
+                }
             } else if s.settingUp {
                 Button("View progress") { showSession() }.buttonStyle(.link)
             } else if installed {
+                if let failure = s.arm64Failure { row(failure, false) }
                 if outdated {
                     row("Out of date: its sound can start to stutter while you play. Update takes a few minutes, up to 20.", false)
                 }
@@ -286,6 +298,8 @@ struct SetupGuide: View {
                 }
             } else if arm64Skipped {
                 Text("Skipped. Rosetta 2 runs the game until you install Native ARM64 Wine.").foregroundStyle(.secondary)
+            } else if !arm64Build && !s.arm64FromSource {
+                arm64Ready(activeGptk)
             } else {
                 Text("Runs WinMac’s Wine host, GPU translation and Metal bridge natively on Apple Silicon without Rosetta 2, lowering CPU overhead and frame-time spikes. First setup takes about 20 minutes and 20 GB free. It is the default once it is installed. Rosetta 2 stays and can be chosen at any time, and both use the same saves.")
                     .fixedSize(horizontal: false, vertical: true)
@@ -361,6 +375,7 @@ struct SetupGuide: View {
                             .disabled(s.running || !info.tools || !info.brew || !space || !info.mscArm64 || !hasSigning)
                         Button("Check again") { revision += 1 }
                         Button("Skip for now") { arm64Skipped = true }
+                        if !s.arm64FromSource { Button("Use the ready-built one instead") { arm64Build = false }.buttonStyle(.link) }
                     }
                 } else {
                     ProgressView("Checking ARM64 prerequisites…")
@@ -381,6 +396,33 @@ struct SetupGuide: View {
             Button(installed ? "Run setup" : "Install and build") { arm64Skipped = false; s.installARM64(); showSession() }
         } message: {
             Text("This runs tools/macos/setup-arm64.sh from \(root.path). It installs Homebrew build tools, downloads llvm-mingw and the ARM64EC SDK, builds native ARM64 Wine 12 + FEX and the ARM64 Metal bridge, and leaves Rosetta 2 untouched. Allow about 20 minutes and 20 GB on the first run. If self-signing, allow the macOS Keychain prompt. Keep WinMac open.")
+        }
+    }
+
+    /// The way most players take: ready-built, like the engine.
+    @ViewBuilder private func arm64Ready(_ toolkit: URL?) -> some View {
+        let space = prerequisites?.freeGB.map { $0 >= 4 } ?? true
+        Text("Runs WinMac’s Wine, GPU translation and Metal bridge natively on Apple Silicon, without Rosetta 2. It is the default once it is installed. It comes ready-built and takes a few minutes. No Homebrew or Xcode tools are needed.")
+            .fixedSize(horizontal: false, vertical: true)
+        if !s.engineReady { row("Install the engine first", false) }
+        if !space { row("4 GB of free space are needed", false) }
+        if let toolkit {
+            row("Apple’s Game Porting Toolkit: \(toolkit.lastPathComponent). It has to be 4.0 beta 4 or newer", true)
+        } else {
+            row("Apple’s Game Porting Toolkit 4.0, beta 4 or newer. Leave the .dmg in your Downloads folder", false)
+        }
+        HStack {
+            Link("Open Apple’s page ↗", destination: URL(string: "https://developer.apple.com/games/game-porting-toolkit/")!)
+            Button("Choose the .dmg…") { s.choose("arm64dmg") }
+            if toolkit == nil { Button("Check again") { revision += 1 } }
+        }
+        if let failure = s.arm64Failure { row(failure, false) }
+        HStack {
+            Button(s.arm64Failure == nil ? "Install Native ARM64 Wine" : "Try again") { s.installArm64Package(dmg: toolkit, replace: s.arm64Package != nil) }
+                .buttonStyle(.borderedProminent)
+                .disabled(s.running || !s.engineReady || !space || toolkit == nil)
+            Button("Skip for now") { arm64Skipped = true }
+            Button("Build it from source instead") { arm64Build = true }.buttonStyle(.link)
         }
     }
 
