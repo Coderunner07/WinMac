@@ -301,6 +301,8 @@ struct CatalogueTests {
                             precondition(env[option.id] == "1" && env["WINMAC_REDSTONE_FG"] == "1")
                         case "WINMAC_KEYMAP" where value == "playstation":
                             precondition(env[option.id] == "pc" && env["WINMAC_PROMPTS"] == "playstation")
+                        case wineRuntime.id where value == "rosetta":
+                            precondition(env["WINMAC_WINE_ARM64"] == nil && env["WINMAC_ARM64_TRANSLATOR"] == nil)
                         case wineRuntime.id:
                             precondition(env["WINMAC_ARM64_TRANSLATOR"] == String(value.dropFirst(6)) && env["WINMAC_WINE_ARM64"] == "1")
                         case _ where Settings.onWhenSet.contains(option.id) && value == "0":

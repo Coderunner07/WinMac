@@ -18,7 +18,7 @@ struct Option: Identifiable {
         case "WINMAC_PREWARM": "Automatic (default)"
         case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
-        case "WINMAC_WINE_RUNTIME": "Rosetta 2 (default)"
+        case "WINMAC_WINE_RUNTIME": "Automatic (default)"
         case "WINMAC_REDSTONE_NEURAL": "Automatic (default)"
         case "WINMAC_FG_PICTURES": "2× (default)"
         default: "Default"
@@ -125,8 +125,9 @@ let inputOptions = [
     Option("PAD_RUMBLE", "Wine controller vibration", "1:On|0:Off", "Xbox and other Wine controllers. For native feedback, choose Configure next to DualSense.")
 ]
 let wineRuntime = Option("WINE_RUNTIME", "Wine runtime",
-    "arm64-crossarch:Native ARM64 (CrossArch)|arm64-fex:Native ARM64 (FEX)",
-    "Rosetta 2 is the default. Native ARM64 removes Rosetta overhead on macOS 27+ (install under Setup → Native ARM64 Wine).")
+    // "rosetta" is the launcher's own value: the game gets no switch for it. Unset is `Settings.runtimeDefault`.
+    "arm64-crossarch:Native ARM64 (CrossArch)|arm64-fex:Native ARM64 (FEX)|rosetta:Rosetta 2",
+    "Native ARM64 is the default on macOS 27+ once it is installed (Setup → Native ARM64 Wine): it leaves Rosetta out. Until then, and on older macOS, Rosetta 2 runs the game.")
 let memoryOptions = [
     wineRuntime,
     Option("SET", "Performance & memory preset", "16gb:16 GB Mac|m4max-seriesx:M4 Max Series X RT", "Use 16 GB Mac on 16 GB Macs, or M4 Max Series X RT for Series X hardware ray tracing on Apple family 9 (measured on M4 Max 36 GB)."),
@@ -485,13 +486,27 @@ struct Settings: Codable {
     static var arm64Supported = ProcessInfo.processInfo.isOperatingSystemAtLeast(
         .init(majorVersion: 27, minorVersion: 0, patchVersion: 0))
 
-    var wineArm64: Bool {
-        Self.arm64Supported && values[wineRuntime.id]?.hasPrefix("arm64-") == true
+    /// The Wine that runs the game when nobody chose: Native ARM64 where it is installed, nil for Rosetta 2. The session looks
+    /// for it (`defaultRuntime`) at the start and after every setup.
+    static var runtimeDefault: String?
+
+    /// What is installed in `root`, with Apple's translator before FEX. A bridge that a new version of WinMac made out of date
+    /// changes nothing here: Setup says so then, and nobody lands in the other Wine without a word.
+    static func defaultRuntime(root: URL, cache: URL = arm64Cache, msc: URL = arm64MscLib) -> String? {
+        guard arm64Here(root: root, cache: cache, msc: msc) else { return nil }
+        return arm64CrossArchInstalled(root: root, cache: cache) ? "arm64-crossarch" : "arm64-fex"
     }
 
+    /// The choice, or the default. A switch set by hand under All switches comes before the default, not before a choice.
+    var runtime: String {
+        guard Self.arm64Supported else { return "rosetta" }
+        return values[wineRuntime.id] ?? (extra["WINMAC_WINE_ARM64"] == nil ? Self.runtimeDefault : nil) ?? "rosetta"
+    }
+
+    var wineArm64: Bool { runtime.hasPrefix("arm64-") }
+
     var arm64Translator: String? {
-        guard Self.arm64Supported else { return nil }
-        switch values[wineRuntime.id] {
+        switch runtime {
         case "arm64-crossarch": return "crossarch"
         case "arm64-fex": return "fex"
         default: return nil
@@ -499,6 +514,8 @@ struct Settings: Codable {
     }
 
     func runtimeLabel(_ value: String, _ label: String, arm64Installed: Bool, crossArch: Bool) -> String {
+        // Short enough for its menu: which translator the default has is said beside it.
+        if value == Self.runtimeDefault ?? "rosetta" { return (value == "rosetta" ? label : "Native ARM64") + " (default)" }
         switch value {
         case "arm64-crossarch": return (arm64Installed && crossArch) ? label : label + " (not installed)"
         case "arm64-fex": return arm64Installed ? label : label + " (not installed)"
@@ -512,12 +529,12 @@ struct Settings: Codable {
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, outdated: Bool = false) -> String {
         if arm64Installed && outdated { return Self.arm64OutdatedHint }
         if arm64Installed && crossArch {
-            return "Rosetta 2 is the default. Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin."
+            return "Native ARM64 is installed with Apple CrossArchitecture.framework and FEX-darwin, and is the default. Rosetta 2 can be chosen here at any time: saves and settings are the same."
         }
         if arm64Installed {
-            return "Rosetta 2 is the default. Native ARM64 is installed with FEX-darwin. To enable CrossArchitecture, add GPTK 4.0 beta 4+ or CrossOver Preview on Setup → Native ARM64 Wine."
+            return "Native ARM64 is installed with FEX-darwin, and is the default. Rosetta 2 can be chosen here at any time: saves and settings are the same. To enable CrossArchitecture, add GPTK 4.0 beta 4+ or CrossOver Preview on Setup → Native ARM64 Wine."
         }
-        return "Rosetta 2 runs the game by default. To use Native ARM64 Wine on macOS 27+, install it on Setup → Native ARM64 Wine."
+        return "Rosetta 2 runs the game until Native ARM64 Wine is installed on Setup → Native ARM64 Wine (macOS 27+). From then on that is the default."
     }
 
     /// Whether the GPU runs FSR 4 on the port's tensor kernels (Apple GPU family 10, M5). M1 to M4 run its slower
@@ -640,7 +657,7 @@ struct Settings: Codable {
         if ignoredOverrides.contains(key) { return allOptions.first { $0.id == "RAYS" } }
         if fsrMode != nil && ["WINMAC_FSR4", "WINMAC_FSR4_MODE"].contains(key) { return upscaler }
         if key == "WINMAC_REDSTONE_FG" { return generatedFrames }
-        if arm64Translator != nil && ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"].contains(key) { return wineRuntime }
+        if (arm64Translator != nil || values[wineRuntime.id] != nil) && ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"].contains(key) { return wineRuntime }
         return nil
     }
 
@@ -657,6 +674,7 @@ struct Settings: Codable {
             if !PadOptions.keys.contains(key) { result[key] = value }
         }
         for key in Self.onWhenSet where result[key] == "0" { result.removeValue(forKey: key) }
+        if values[wineRuntime.id] == "rosetta" { for key in ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"] { result.removeValue(forKey: key) } }
         if let translator = arm64Translator {
             result["WINMAC_WINE_ARM64"] = "1"
             result["WINMAC_ARM64_TRANSLATOR"] = translator
@@ -1110,16 +1128,22 @@ struct Settings: Codable {
 
     /// Whether the optional Native ARM64 Wine runtime and its ARM64 Metal bridge are ready.
     static func arm64Installed(root: URL, cache: URL = arm64Cache, msc: URL = arm64MscLib) -> Bool {
+        guard arm64Here(root: root, cache: cache, msc: msc) else { return false }
+        func modified(_ path: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(path).path))?[.modificationDate] as? Date
+        }
+        if let built = modified("target/metal-arm64/aarch64-windows/winmac_metal.dll"), let changed = modified("tools/macos/metal-bridge.sh") { return changed <= built }
+        return true
+    }
+
+    /// Whether all of it is there, also when the bridge was built from older sources than those of this version.
+    static func arm64Here(root: URL, cache: URL = arm64Cache, msc: URL = arm64MscLib) -> Bool {
         let fm = FileManager.default
         let hasMsc = fm.fileExists(atPath: msc.path)
             || (msc == arm64MscLib && crossOverPreviewMscPaths.contains { fm.fileExists(atPath: $0.path) })
         guard arm64WineDir(root: root, cache: cache) != nil, hasMsc else { return false }
         let dll = root.appendingPathComponent("target/metal-arm64/aarch64-windows/winmac_metal.dll")
         let so = root.appendingPathComponent("target/metal-arm64/aarch64-unix/winmac_metal.so")
-        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        if let built = modified(dll),
-           let changed = modified(root.appendingPathComponent("tools/macos/metal-bridge.sh")),
-           changed > built { return false }
         return fm.fileExists(atPath: dll.path) && fm.fileExists(atPath: so.path)
     }
 

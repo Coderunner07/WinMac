@@ -40,6 +40,7 @@ final class Session: ObservableObject {
             FileHandle.standardError.write(Data("Cannot open launcher preset. Check its path and settings.\n".utf8))
             exit(EXIT_FAILURE)
         }
+        Settings.runtimeDefault = Settings.defaultRuntime(root: root)
         settings = profile.restore(defaults.data(forKey: profile.key))
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
@@ -342,6 +343,8 @@ final class Session: ObservableObject {
                     self.readF10()
                     self.task = nil
                     self.settingUp = false
+                    // A setup may have brought Native ARM64 Wine, which is the default then.
+                    if setup { Settings.runtimeDefault = Settings.defaultRuntime(root: root) }
                     if self.benchmarking {
                         self.benchmarking = false
                         // The Benchmarks page shows the result, or why there is none.

@@ -175,14 +175,14 @@ struct OptionPicker: View {
         let isUpscaler = option.id == upscaler.id
         let fsr = !isUpscaler || s.fsrInstalled
         let grid = !isUpscaler || s.fsrReducedGrid
-        let isFrames = option.id == generatedFrames.id
+        let isFrames = option.id == generatedFrames.id, isRuntime = option.id == wineRuntime.id
         return Picker(option.name, selection: Binding(
-            get: { s.settings.values[option.id] ?? (isFrames ? (s.settings.redstoneByDefault ? "3" : "1") : nil) }, set: { s.settings.choose(option.id, $0); changed() })) {
-            // Frame generation has its default among its three choices, and says so there.
-            if !isFrames { Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: fsr)
+            get: { s.settings.values[option.id] ?? (isFrames ? (s.settings.redstoneByDefault ? "3" : "1") : isRuntime ? s.settings.runtime : nil) }, set: { s.settings.choose(option.id, $0); changed() })) {
+            // Frame generation and the Wine have their default among their choices, and say so there.
+            if !isFrames && !isRuntime { Text(isUpscaler ? s.settings.upscalerDefault(fsrInstalled: fsr)
                  : PadOptions.byKey[option.id] != nil ? s.settings.padDefault(option) : defaultLabel).tag(nil as String?) }
             ForEach(isUpscaler ? s.settings.upscalerChoices : option.id == "WINMAC_CONSOLE" ? s.settings.consoleChoices : option.choices, id: \.0) { value, label in
-                Text(option.id == wineRuntime.id
+                Text(isRuntime
                      ? s.settings.runtimeLabel(value, label, arm64Installed: s.arm64Installed, crossArch: s.arm64CrossArch)
                      : isFrames ? s.settings.frameGenerationLabel(value, label, redstone: s.redstone)
                      : s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid))
@@ -190,7 +190,7 @@ struct OptionPicker: View {
                     .disabled((option.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
                               || (!fsr && value.hasPrefix("fsr4-"))
                               || (!grid && Settings.needsReducedGrid(value))
-                              || (option.id == wineRuntime.id && (!s.arm64Installed || (value == "arm64-crossarch" && !s.arm64CrossArch))))
+                              || (isRuntime && value != "rosetta" && (!s.arm64Installed || (value == "arm64-crossarch" && !s.arm64CrossArch))))
             }
         }.labelsHidden()
     }

@@ -221,9 +221,10 @@ struct SetupGuide: View {
                 // Also while the Wine of the settings is missing: FSR 4 belongs to the engine, which is there.
                 if (s.engineReady || !s.needsSetup) && !root.path.contains("/AppTranslocation/") {
                     fsr
+                    // AMD Redstone is recommended with this Wine, so it comes first.
+                    if hasSource { arm64 }
                     if fm.isReadableFile(atPath: root.appendingPathComponent("tools/macos/redstone/install.sh").path) { redstone }
-                }
-                if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
+                } else if hasSource && !root.path.contains("/AppTranslocation/") { arm64 }
             }
         }
         // For both parts: on the build from source alone, the optional parts waited for a check that never started.
@@ -246,7 +247,7 @@ struct SetupGuide: View {
         Panel {
             HStack {
                 Text("Native ARM64 Wine").font(.title3.bold())
-                Text("Optional · macOS 27+").font(.callout).foregroundStyle(.secondary)
+                Text(supported ? "Recommended" : "Needs macOS 27").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed {
                     Button(outdated ? "Update" : "Reinstall") { confirmARM64 = true }.disabled(s.running)
@@ -264,9 +265,11 @@ struct SetupGuide: View {
                     row("Out of date: its sound can start to stutter while you play. Update takes a few minutes, up to 20.", false)
                 }
                 if crossArch {
-                    row("Installed with Apple CrossArchitecture.framework. Choose Native ARM64 (CrossArch) under Settings → Speed and memory → Wine runtime.", true)
+                    row(s.settings.wineArm64 ? "Installed with Apple CrossArchitecture.framework. It runs the game. Rosetta 2 can be chosen under Settings → Speed and memory → Wine runtime."
+                        : "Installed with Apple CrossArchitecture.framework. You chose Rosetta 2: Native ARM64 (CrossArch) is under Settings → Speed and memory → Wine runtime.", true)
                 } else {
-                    row("Installed with FEX-darwin. Choose Native ARM64 (FEX) under Settings → Speed and memory → Wine runtime.", true)
+                    row(s.settings.wineArm64 ? "Installed with FEX-darwin. It runs the game. Rosetta 2 can be chosen under Settings → Speed and memory → Wine runtime."
+                        : "Installed with FEX-darwin. You chose Rosetta 2: Native ARM64 (FEX) is under Settings → Speed and memory → Wine runtime.", true)
                     Text("Optional: add Apple Game Porting Toolkit 4.0 beta 4+ .dmg to upgrade from FEX to Apple CrossArchitecture.framework.")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -284,7 +287,7 @@ struct SetupGuide: View {
             } else if arm64Skipped {
                 Text("Skipped. Rosetta 2 runs the game until you install Native ARM64 Wine.").foregroundStyle(.secondary)
             } else {
-                Text("Runs WinMac’s Wine host, GPU translation and Metal bridge natively on Apple Silicon without Rosetta 2, lowering CPU overhead and frame-time spikes. First setup takes about 20 minutes and 20 GB free. Rosetta 2 stays intact and remains the default.")
+                Text("Runs WinMac’s Wine host, GPU translation and Metal bridge natively on Apple Silicon without Rosetta 2, lowering CPU overhead and frame-time spikes. First setup takes about 20 minutes and 20 GB free. It is the default once it is installed. Rosetta 2 stays and can be chosen at any time, and both use the same saves.")
                     .fixedSize(horizontal: false, vertical: true)
                 if let info = prerequisites {
                     let space = (info.freeGB ?? 20) >= 20 || installed
