@@ -93,6 +93,9 @@ typedef struct {
     double firm, low;           // until then the way from the chip to the screen is not taken to be shorter: it was not, the last time. And the shortest it was of late while they showed after their time
     int sooner;                 // the way is tried as by plan_shorter (WINMAC_FG_SOONER)
     double bound, hold, tries;  // a way as short as this was too short, the last time (0: not known); for how long nothing shorter is tried then, and until when
+    int desk, sign; unsigned turned;            // the pictures go by way of the desktop just now (plan_side); how many in a row said that they do (below 0) or do not; and the last pair planned before that changed
+    struct { double way, bound, hold, tries, shift; } other;               // what is known of the other of the two (way 0: nothing)
+    double kept, kept_at;       // the way before it was last taken to be longer, 0: that is as it has to be; and when that was
     int placed;                 // the last real one that was seen showed when it was to, but for whole pictures of the screen
     int bare;                   // so many of the title's in a row have no made one ahead of them: there is no room for one on the screen
     int any, row;               // a made picture can be of any time between the two real ones: so there are rows of one as well, where two pictures fill the screen. And for how many the last pair had a row (0: it had none)
@@ -132,6 +135,7 @@ static void plan_coarse(FGPlan *s)
 #define PLAN_PART 0.02          // and from further away it goes there by so much of what is between with each picture
 #define PLAN_HOLD 3.0           // s until it is tried again, twice as long each time in vain, up to
 #define PLAN_HOLD_MOST 20.0
+#define PLAN_SIGNS 2            // so many pairs in a row have to say that the pictures go by way of the desktop, or that they do not any more
 #define PLAN_TRIED 2.0          // and what is late sooner than this behind a try was that try
 
 static double plan_middle(double a, double b, double c) { return fmax(fmin(a, b), fmin(fmax(a, b), c)); }
@@ -161,12 +165,58 @@ static void plan_longer(FGPlan *s, double now, double way)
 {
     if (!plan_tries(s)) { s->way = way; return; }
     s->hold = s->tries > 0 && now - s->tries < PLAN_TRIED ? fmin(PLAN_HOLD_MOST, 2 * s->hold) : PLAN_HOLD;
+    // Several in a row are one: what was enough ahead of the first. Not what was tried a little shorter than it may be.
+    if (now - s->kept_at > PLAN_TRIED) s->kept = way - s->way > 0.4 * s->least ? s->way : 0;
+    s->sign = 0;
+    s->kept_at = now;
     s->bound = s->way;
     s->tries = now + s->hold;
     s->way = way;
 }
+// macOS gives a picture straight to the screen where nothing else is on it, and then it can show at every step the screen has. As soon as anything lies above the title's window, a notification or its own picture of it,
+// all goes by way of the desktop: with whole pictures of the screen, one of them later than asked for, and some 13 ms longer on the way. Often that is over within a second. What the way is then says nothing of what it is
+// without, so there are two of them, and each is as it was left when its turn comes. Who has it is told by the steps: an uneven number of half ones between two pictures is never seen by way of the desktop.
+static int plan_uneven(const FGPlan *s, double between)
+{
+    const double steps = round(between / s->fine);
+    return fabs(between - steps * s->fine) < 0.25 * s->fine && fabs(fmod(steps, 2)) > 0.5;
+}
+static void plan_turns(FGPlan *s, int desk, double now)
+{
+    const double way = s->way, bound = s->bound, hold = s->hold, tries = s->tries, shift = s->shift;
+    const int kept = s->kept > 0 && now - s->kept_at < PLAN_TRIED;          // until that was clear the pictures seemed late by themselves
+    s->shift = s->other.way > 0 ? s->other.shift : desk ? s->shift : 0;
+    s->way = s->other.way > 0 ? s->other.way : desk ? s->way : 0.5 * s->least;
+    s->bound = s->other.bound; s->hold = s->other.hold; s->tries = s->other.tries;
+    s->other.way = kept ? s->kept : way;
+    s->other.bound = kept ? 0 : bound; s->other.hold = kept ? 0 : hold; s->other.tries = kept ? 0 : tries;
+    s->other.shift = desk ? 0 : shift;
+    s->desk = desk;
+    s->turned = s->nr;
+    s->late = s->sign = s->moved = s->odd = 0;
+    s->kept = 0;
+    s->coarse = desk ? (int)fmax(s->coarse, PLAN_COARSE) : (int)fmin(s->coarse, 0);
+}
+// `before`: when the real one ahead of the pair showed. 0: the pair was planned for the other of the two, so nothing is to be learned of it.
+static int plan_side(FGPlan *s, const FGPair *p, double before)
+{
+    if (!plan_tries(s) || !(s->fine > 0) || s->fine > 0.9 * s->least || !before) return 1;
+    const double later = p->shown_real - p->real;
+    const int seen = plan_uneven(s, p->shown_real - p->shown_made) || plan_uneven(s, p->shown_made - before), asked = p->step < 0.9 * s->least && plan_uneven(s, p->real - p->made),
+              straight = seen || (p->shift > 0.001 && later < -0.75 * s->least), desk = !straight && (asked || later > 0.75 * s->least);
+    if (straight) s->sign = s->sign > 0 ? s->sign + 1 : 1;
+    else if (desk) s->sign = s->sign < 0 ? s->sign - 1 : -1;
+    if (s->desk ? s->sign >= PLAN_SIGNS : s->sign <= -PLAN_SIGNS) plan_turns(s, !s->desk, p->called);
+    // It did not last until that was clear, or was something else: what was enough before is so again.
+    else if (!s->desk && s->kept > 0 && s->sign >= PLAN_SIGNS && p->nr > s->turned) {
+        s->way = fmin(s->way, s->kept);
+        s->bound = s->hold = s->tries = s->kept = 0;
+        s->turned = s->nr;
+    }
+    return p->nr > s->turned;
+}
 // The window is shown in another way, over the whole screen or not any more: nothing is known of its way.
-static void plan_window(FGPlan *s) { if (plan_tries(s)) s->bound = s->hold = s->tries = s->firm = 0; }
+static void plan_window(FGPlan *s) { if (plan_tries(s)) s->bound = s->hold = s->tries = s->firm = s->other.way = s->kept = 0; }
 
 // Ahead of asking the window for its pictures. 1: for a made one too. 0: for the real one alone.
 static int plan_two(FGPlan *s, double now)
@@ -584,7 +634,7 @@ static void plan_shown(FGPlan *s, const FGPair *p)
     // Given back only when the real one ahead of it showed, and then shown long after it was done and asked for: no room for two
     if (p->held > 0.002 && had > before - 0.002 && p->shown_made - fmax(p->ready, p->planned ? plan_ask(p, p->made) : 0) > 2.2 * s->least) s->slow_pairs++;
     else s->slow_pairs = 0;
-    if (!p->planned) return;
+    if (!p->planned || !plan_side(s, p, before)) return;
     const double gap = p->shown_made - fmax(p->ready, p->got[0]);
     if (gap < PLAN_DONE) {
         // As much more as was missing, at once: every one of them is seen. It wears off so slowly that it takes most of a minute until the next.
