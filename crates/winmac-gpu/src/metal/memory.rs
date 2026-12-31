@@ -2676,6 +2676,61 @@ static UNWIRED_WRAPS_LEN: AtomicUsize = AtomicUsize::new(0);
 /// lock-free whenever no covered range has a pending restoration failure.
 static UNWIRED_COVERED_RETRY_LEN: AtomicUsize = AtomicUsize::new(0);
 
+/// Leaf lock strictly below `WRAPS` and `UNWIRED_WRAPS`: tracks deferred or
+/// unwired ranges whose `newBufferWithBytesNoCopy` re-wrap was recently
+/// refused, preventing hot `translate` / `name_holding` lookups from spinning
+/// on `WRAPS.write()` and failed Metal wrap calls.
+static UNWIRED_REFUSED: Mutex<Option<std::collections::HashMap<(usize, usize), std::time::Instant>>> =
+    Mutex::new(None);
+static UNWIRED_REFUSED_LEN: AtomicUsize = AtomicUsize::new(0);
+const UNWIRED_REFUSED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn is_rewrap_cooled_down_at(start: usize, len: usize, now: std::time::Instant) -> bool {
+    if UNWIRED_REFUSED_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut guard = UNWIRED_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return false;
+    };
+    if let Some(&until) = map.get(&(start, len)) {
+        if now < until {
+            return true;
+        }
+        map.remove(&(start, len));
+        UNWIRED_REFUSED_LEN.store(map.len(), Ordering::Release);
+    }
+    false
+}
+
+fn is_rewrap_cooled_down(start: usize, len: usize) -> bool {
+    is_rewrap_cooled_down_at(start, len, std::time::Instant::now())
+}
+
+fn note_rewrap_refused_at(start: usize, len: usize, now: std::time::Instant) {
+    let mut guard = UNWIRED_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    map.retain(|_, &mut until| until > now);
+    map.insert((start, len), now + UNWIRED_REFUSED_COOLDOWN);
+    UNWIRED_REFUSED_LEN.store(map.len(), Ordering::Release);
+}
+
+fn note_rewrap_refused(start: usize, len: usize) {
+    note_rewrap_refused_at(start, len, std::time::Instant::now());
+}
+
+fn clear_rewrap_refused_overlap(start: usize, len: usize) {
+    if len == 0 || UNWIRED_REFUSED_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let mut guard = UNWIRED_REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.retain(|&(s, l), _| s.saturating_add(l) <= start || s >= end);
+        UNWIRED_REFUSED_LEN.store(map.len(), Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 fn prune_unwired_overlap_in(unwired: &mut BTreeMap<usize, usize>, start: usize, len: usize) {
     if len == 0 || unwired.is_empty() {
@@ -2694,7 +2749,11 @@ fn prune_unwired_overlap_in(unwired: &mut BTreeMap<usize, usize>, start: usize, 
 }
 
 fn prune_unwired_state_overlap(state: &mut UnwiredState, start: usize, len: usize) {
-    if len == 0 || state.ranges.is_empty() {
+    if len == 0 {
+        return;
+    }
+    clear_rewrap_refused_overlap(start, len);
+    if state.ranges.is_empty() {
         return;
     }
     let end = start.saturating_add(len);
@@ -2736,11 +2795,15 @@ fn unwired_overlapping_in(unwired: &BTreeMap<usize, usize>, start: usize, len: u
 }
 
 fn prune_unwired_overlap(start: usize, len: usize) {
-    if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+    if len == 0 {
         return;
     }
-    let mut state = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    prune_unwired_state_overlap(&mut state, start, len);
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) != 0 {
+        let mut state = UNWIRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        prune_unwired_state_overlap(&mut state, start, len);
+    } else {
+        clear_rewrap_refused_overlap(start, len);
+    }
 }
 
 fn find_unwired_covering(va: usize) -> Option<(usize, usize)> {
@@ -3177,6 +3240,7 @@ fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
                 true
             }
             None => {
+                note_rewrap_refused(at, len);
                 if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
                 }
@@ -3191,6 +3255,9 @@ fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize) -> bool {
 }
 
 fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize) -> bool {
+    if is_rewrap_cooled_down(orig_s, orig_l) {
+        return false;
+    }
     let Some(m) = super::metal() else {
         return false;
     };
@@ -4703,5 +4770,29 @@ mod tests {
         let pinned_handles = std::collections::HashSet::from([104u64]);
         let picked = select_cold_owned_spans(&entries, 600, 300, &pinned_wids, &pinned_handles, 2);
         assert_eq!(picked, vec![(0x7000, 32 << 20, 7), (0x6000, 16 << 20, 6)]);
+    }
+
+    #[test]
+    fn rewrap_refused_cooldown_blocks_retry_expires_and_clears_on_prune() {
+        let base = 0x99_0000_0000usize;
+        let len = 8 << 20;
+        let other = base + (32 << 20);
+        let t0 = std::time::Instant::now();
+        clear_rewrap_refused_overlap(base, 64 << 20);
+
+        assert!(!is_rewrap_cooled_down_at(base, len, t0));
+        note_rewrap_refused_at(base, len, t0);
+        note_rewrap_refused_at(other, len, t0);
+        assert!(is_rewrap_cooled_down_at(base, len, t0 + std::time::Duration::from_secs(5)));
+        assert!(is_rewrap_cooled_down_at(other, len, t0 + std::time::Duration::from_secs(5)));
+
+        // Overlapping prune clears only the overlapping refused entry.
+        prune_unwired_overlap(base + (4 << 20), 4 << 20);
+        assert!(!is_rewrap_cooled_down_at(base, len, t0 + std::time::Duration::from_secs(5)));
+        assert!(is_rewrap_cooled_down_at(other, len, t0 + std::time::Duration::from_secs(5)));
+
+        // Entry expires cleanly once the cooldown elapses.
+        assert!(!is_rewrap_cooled_down_at(other, len, t0 + UNWIRED_REFUSED_COOLDOWN));
+        clear_rewrap_refused_overlap(base, 64 << 20);
     }
 }
