@@ -13,9 +13,9 @@
 //   the HUD in the title's picture (fg-ui-split.h, fg-scene.h)          the network only sees the scene. rs_lay puts the HUD on top of the
 //                                              made picture as it is, so that it is neither smeared nor moved; in HDR10 by the HUD's own cover
 //   HDR10                                      the title's picture is kept as it is, in 10 bits, and the network reads its PQ codes from there:
-//                                              steps of PQ are as even to the eye as those of sRGB, which light is not. The made one is in codes
-//                                              as well, in 16 bits (rs_made_in), and both go to the window by the same programs: a difference in
-//                                              brightness would flicker with every picture
+//                                              steps of PQ are as even to the eye as those of sRGB, which light is not. The made one is written
+//                                              the same way, and both go to the window by the same programs and the same scaler, which has one
+//                                              format: a difference in brightness would flicker with every picture
 //   the HUD in a plane of its own (a->overlay)                          never in what the network sees, and drawn over both pictures
 //   the HUD's own motion (fg-overlay.h)                                 off: it lives in the settle step's order. Both pictures show the same HUD
 //   spacing, on-step                           only with WINMAC_FG_LATE=0 and on the GPU's own way. Else every picture has times of its own
@@ -176,15 +176,15 @@ static void rs_forget(void)
 }
 
 static BOOL rs_ten(MTLPixelFormat format) { return format == MTLPixelFormatRGB10A2Unorm || format == MTLPixelFormatBGR10A2Unorm; }
-// What a picture is made in: the title's own format, 16 bits for one of 10.
-static MTLPixelFormat rs_made_in(MTLPixelFormat format) { return rs_ten(format) ? MTLPixelFormatRGBA16Float : format; }
+// What the network is asked for: its programs for PQ codes go by the name of 16 bits, and take and make pictures of 10 (picture_fits, redstone-net.h).
+static MTLPixelFormat rs_asked_as(MTLPixelFormat format) { return rs_ten(format) ? MTLPixelFormatRGBA16Float : format; }
 
 // With every picture that has depth and motion, whoever's: who makes the next one. 1: Redstone is ready for this size.
 static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, BOOL pq)
 {
     char why[400] = "", line[600];
     if (!src || !in_w || !in_h) return 0;
-    const struct rs_size of = { rs_made_in(src.pixelFormat), src.width, src.height, in_w, in_h };
+    const struct rs_size of = { rs_asked_as(src.pixelFormat), src.width, src.height, in_w, in_h };
     int ready = redstone_ready((MTLPixelFormat)of.format, of.w, of.h, in_w, in_h, why, sizeof why);
     if (rs_ten(src.pixelFormat) && !pq) { ready = -1; snprintf(why, sizeof why, "a picture of 10 bits that is not HDR10"); }      // the network takes these for PQ codes
     if (ready < 0) atomic_store(&rs_lacks_size, !redstone_has_size(of.w, of.h, in_w, in_h));
@@ -297,7 +297,7 @@ static void rs_lay(id<MTLCommandBuffer> cb, id<MTLFence> fence_, const struct rs
     [e setTexture:to atIndex:4];
     const uint32_t c = covered;
     // Half a step of the title's own format: 8 bits, or the 10 of HDR10.
-    const float least = to.pixelFormat == MTLPixelFormatRGBA16Float ? 0.5f / 1023 : 0.5f / 255;
+    const float least = rs_ten(to.pixelFormat) ? 0.5f / 1023 : 0.5f / 255;
     [e setBytes:&c length:sizeof c atIndex:0];
     [e setBytes:&least length:sizeof least atIndex:1];
     [e setThreadgroupMemoryLength:16 atIndex:0];
@@ -375,11 +375,11 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     // One with its HUD and one without are no pair, and neither are two of different sizes, or one in codes of PQ and one in those of sRGB.
     if (before < 0 || !onto.count || was_apart != t->apart || was_pq != t->pq || !rs_alike(p, &rs_places[before]) || t->out < 0 || !rs_queue || !rs_event) { rs_anew = 1; return; }
     const NSUInteger w = p->color.t.width, h = p->color.t.height;
-    const MTLPixelFormat format = rs_made_in(p->color.t.pixelFormat);
+    const MTLPixelFormat format = p->color.t.pixelFormat;
     NSMutableArray *keep = [NSMutableArray new];
     const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     // More than one ahead of it, or one at another time than the middle, only where such pictures can be made (redstone_times_ready).
-    if (rs_late && fg_pictures() > 2 && rp_between >= 0) rp_between = redstone_times_ready(format, w, h);
+    if (rs_late && fg_pictures() > 2 && rp_between >= 0) rp_between = redstone_times_ready(rs_asked_as(format), w, h);
     const int most = !rs_late || rs_two < 1 ? 0 : (int)onto.count < 2 ? 1 : rp_between > 0 ? (int)onto.count : 0;
     id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), beside[2] = { nil, nil };
     BOOL there = out != nil && (!t->apart || rs_lay_program());

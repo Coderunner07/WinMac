@@ -685,11 +685,11 @@ inline bool texture_fits(id<MTLTexture> t, id<MTLDevice> device, MTLPixelFormat 
            t.storageMode != MTLStorageModeMemoryless && (t.usage == MTLTextureUsageUnknown || (t.usage & use) == use);
 }
 
-// One that is only read. For pictures made in 16 bits, the PQ codes of HDR10, that may be the title's own of 10 bits: a step reads the same codes from it.
-inline bool picture_fits(id<MTLTexture> t, id<MTLDevice> device, MTLPixelFormat format, unsigned w, unsigned h)
+// One of the pictures. Where they are of 16 bits, the PQ codes of HDR10, it may be one of 10 as well, as the title and the window have them: a step reads and writes the same codes there.
+inline bool picture_fits(id<MTLTexture> t, id<MTLDevice> device, MTLPixelFormat format, unsigned w, unsigned h, MTLTextureUsage use)
 {
     const bool ten = t && format == MTLPixelFormatRGBA16Float && (t.pixelFormat == MTLPixelFormatRGB10A2Unorm || t.pixelFormat == MTLPixelFormatBGR10A2Unorm);
-    return texture_fits(t, device, ten ? t.pixelFormat : format, w, h, MTLTextureUsageShaderRead);
+    return texture_fits(t, device, ten ? t.pixelFormat : format, w, h, use);
 }
 
 } // namespace rsnet
@@ -752,10 +752,10 @@ inline bool begin(RSNet *net, id<MTLCommandBuffer> commands, const RSInput *in, 
     const Plan &plan = net->plan;
     id<MTLDevice> device = net->device;
     const MTLTextureUsage read = MTLTextureUsageShaderRead;
-    if (in->color == in->output || !picture_fits(in->color, device, net->format, plan.w, plan.h) ||
-        !texture_fits(in->output, device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite) ||
+    if (in->color == in->output || !picture_fits(in->color, device, net->format, plan.w, plan.h, read) ||
+        !picture_fits(in->output, device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite) ||
         !texture_fits(in->depth, device, MTLPixelFormatR32Float, plan.rw, plan.rh, read) || !texture_fits(in->motion, device, MTLPixelFormatRG16Float, plan.rw, plan.rh, read) ||
-        (in->color_before && (in->color_before == in->output || !picture_fits(in->color_before, device, net->format, plan.w, plan.h))))
+        (in->color_before && (in->color_before == in->output || !picture_fits(in->color_before, device, net->format, plan.w, plan.h, read))))
         return refuse("a picture of another size, format or use");
     if (keeps && !in->color_before && in->color.pixelFormat != net->format) return refuse("the last picture has to come along with one of 10 bits");       // the copy kept here is of the other format
     if (in->camera && (in->camera.device != device || in->camera.length < sizeof(Cameras))) return refuse("the camera has too few bytes");

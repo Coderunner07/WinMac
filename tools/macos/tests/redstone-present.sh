@@ -380,6 +380,9 @@ static void hdr10(void)
 {
     int all_made = 0;
     layer.pixelFormat = hdr_present_format();
+    // A larger window, as a title mostly has: MetalFX scales the made picture and the real one, both with one scaler, or it would be made anew with every picture.
+    const BOOL larger = getenv("TEST_LARGER") != NULL;
+    if (larger) layer.drawableSize = CGSizeMake(2 * W, 2 * H);
     for (int i = 0; i < 3; i++) { ten[i] = texture_((MTLPixelFormat)ten_format, W, H); film[i] = texture_(MTLPixelFormatBGRA8Unorm, W, H); }
     title_us = fl_asked() ? 28000 : 9000;
     if (fl_asked()) { atomic_store(&rp_least_ns, 8333333); atomic_store(&rp_step_ns, 8333333); }
@@ -397,6 +400,8 @@ static void hdr10(void)
     still(codes_[0], IN_PICTURE, NO, &in_hud);
     CHECK(own_hud && in_hud);
     printf("redstone-present: HDR10, format %d: made and real ones within one code on %d levels\n", ten_format, 2 * LEVELS + 1);
+    id const scaler = fx4_scaler;
+    CHECK(!larger || scaler, "nothing scales for the larger window");
     for (int with_hud = NO_HUD; with_hud <= IN_PICTURE; with_hud++) {
         picture10(ten_level(nr + 1), with_hud, NO);
         const int from = through();
@@ -412,6 +417,7 @@ static void hdr10(void)
         }
         CHECK(next == nr + 1 && made >= 54, "HUD %d: %d made ones, the last real one is %d of %d", with_hud, made, next - 1, nr);
         all_made += made;
+        CHECK(fx4_scaler == scaler, "HUD %d: the scaler was made anew", with_hud);
         printf("redstone-present: HDR10, HUD %d: 60 pictures, %d made ones, each half way between its two in codes\n", with_hud, made);
     }
     // A film without HDR and back, without a pause: nothing is made of one of each.
@@ -435,7 +441,7 @@ static void hdr10(void)
         CHECK(turn & 1 ? abs(v - shown[5]) <= 1 : v < shown[5] - 20, "HDR %s in F10: %d, with HDR it was %d", turn & 1 ? "on" : "off", v, shown[5]);
     }
     CHECK(!atomic_load(&stub.wrong) && !atomic_load(error_word) && rs_makes(&rs_choice));
-    printf("HDR10: ran, %d made pictures\n", all_made);
+    printf("HDR10: ran, %d made pictures%s\n", all_made, larger ? ", in a larger window" : "");
     printf("redstone-present: PASS, HDR10 in format %d, films and F10 between%s\n", ten_format, fl_asked() ? ", the window asked late" : "");
     fflush(NULL);
     _exit(0);
@@ -646,7 +652,7 @@ run() {
     [ -z "${SHOW_LOG:-}" ] || grep -E 'Redstone|MetalFX makes|Validation' "$TMP/log" || true
 }
 # The title's HDR10 pictures first: RGB10A2 and BGR10A2. Where no screen shows HDR now the test says SKIPPED.
-for ten in 90 94; do for late in 0 1; do run TEST_TEN=$ten WINMAC_HDR=1 WINMAC_FG_LATE=$late; done; done
+for ten in 90 94; do for late in 0 1; do run TEST_TEN=$ten WINMAC_HDR=1 WINMAC_FG_LATE=$late; run TEST_TEN=$ten TEST_LARGER=1 WINMAC_HDR=1 WINMAC_FG_LATE=$late; done; done
 run WINMAC_FG_LATE=0
 for pictures in 2 3 4; do for neural in 0 1; do run WINMAC_FG_PICTURES=$pictures WINMAC_REDSTONE_NEURAL=$neural; done; done
 run WINMAC_FG_LATE=0 WINMAC_REDSTONE_NEURAL=1
