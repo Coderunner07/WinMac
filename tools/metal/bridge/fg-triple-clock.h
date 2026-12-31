@@ -90,7 +90,7 @@ typedef struct {
     double when[FGA_MOST]; // when each is due, seconds after the picture before
     double dt, step;      // how long the frame is shown, and the time between two
 } FGAPlan;
-typedef struct { double left, owed, mean; } FGAGrid; // left: from the last rendered picture to the next one due; 0: afresh
+typedef struct { double left, owed, mean, title; } FGAGrid; // mean, title: of the time between presents, and of what the title said; left: from the last rendered picture to the next one due; 0: afresh
 
 // `title`: the frame's length as the title says (0: not known), `wall`: from the last present to this one.
 static void fga_grid(FGAGrid *g, double title, double wall, double step, FGAPlan *p)
@@ -99,8 +99,13 @@ static void fga_grid(FGAGrid *g, double title, double wall, double step, FGAPlan
     if (wall > 0.25) wall = 0.25;
     const double usual = g->mean;
     g->mean = g->mean > 0 ? 0.85 * g->mean + 0.15 * wall : wall;
-    // The title's own length is what its motion covers. Taken where it can be one; the two clocks are held together slowly.
-    double dt = title > 0.004 && title < 0.25 && title > 0.5 * g->mean && title < 2 * g->mean ? title : wall;
+    // The title's own length is what its motion covers. Taken where it can be one, as a share of its mean: a title that counts
+    // less or more time than goes by is shown in real time. The two clocks are held together slowly.
+    double dt = wall;
+    if (title > 0.004 && title < 0.25 && title > 0.5 * g->mean && title < 2 * g->mean) {
+        g->title = g->title > 0 ? 0.85 * g->title + 0.15 * title : title * g->mean / wall;
+        dt = title * g->mean / g->title;
+    } else if (usual > 0) g->title *= g->mean / usual; // (not a length: their ratio stays)
     double more = 0.05 * g->owed, most = 0.05 * dt;
     dt += more > most ? most : more < -most ? -most : more;
     g->owed += wall - dt;

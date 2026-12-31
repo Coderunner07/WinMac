@@ -130,6 +130,20 @@ int main(void) {
         for (int n = 0; n < 90; n++) { t += dt; fga_grid(&g, dt, dt, step, &p); fga_due(&k, 1000 + t, &p, d); assert(d[0] > shown); shown = d[p.count - 1]; }
         assert(k.spare[(k.n - 1) % FGA_SEEN] < FGA_HOLD + 0.002);
     }
+    { // A title that counts 0.6 of the time that goes by (it caps its step, or runs slowed down): shown in real time all the same,
+      // and a longer frame of its still counts for more.
+        FGAGrid g = {0}; FGAClock k = {0}; FGAPlan p; double d[FGA_MOST], t = 0, shown = 0, taken = 0; int many = 0, odd = 0;
+        for (int n = 0; n < 3000; n++) {
+            const double len = 0.0335 + 0.008 * sin(n / 40.0);
+            t += len;
+            fga_grid(&g, 0.6 * len, len, 1 / 60.0, &p);
+            fga_due(&k, 1000 + t, &p, d);
+            taken += p.dt;
+            for (int i = 0; i < p.count; i++) { if (n > 60) { many++; odd += fabs(d[i] - shown - 1 / 60.0) > 0.001; } shown = d[i]; }
+        }
+        printf("title at 0.6: %d of %d steps off by over 1 ms, %.3f of the time\n", odd, many, taken / t);
+        assert(odd < many / 50 && fabs(taken / t - 1) < 0.01);
+    }
     { // On the screen: asked for close to the edge of a refresh and moving about it, each still gets a step of two. Seen at odd
       // times (no fixed refresh), or at a target that does not fit, nothing is moved.
         FGAScreen s = {0}; const double r = 1 / 120.0; double last = 0, was = 0;
@@ -296,4 +310,16 @@ for shape in ADAPTIVE BALANCED; do for third in 1 2; do
 done; done
 for pid in $pids; do wait "$pid"; done
 grep -h 'case=[16] rev=1 method=motion' "$tmp"/*.log
+python3 - <<'PY'
+import sys
+sys.path.insert(0, "tools/macos")
+cadence = __import__("fg-cadence")
+lines, ns = [], 1000
+for frame, made in enumerate(((), (1,), (1, 2), (1, 2, 3), (1, 2, 3, 4), (1, 2, 3, 4)), 1):
+    for i in (*made, 0):
+        lines.append(f"pace32 display frame={frame} fg={i} shown_ns={ns}")
+        ns += 8333333
+out = cadence.analyse(lines)
+assert [out[f"real_{k}"] for k in ("alone", "with_one_made", "with_two_made", "with_three_made", "with_four_made")] == [1, 1, 1, 1, 2], out
+PY
 echo 'FG factor 3 checks passed'

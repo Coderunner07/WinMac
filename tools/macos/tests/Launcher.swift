@@ -418,6 +418,15 @@ struct LauncherTests {
         factor.migrateFrameFactor()
         precondition(factor.extra.isEmpty && factor.values["WINMAC_METALFX_FG_FACTOR"] == "3")
         if Settings.frameGeneration { precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == "3") }
+        // A preset may carry the old form too: what is chosen after a reset to it has to win.
+        let preset = temp.appendingPathComponent("factor-preset.json")
+        var old = Settings()
+        old.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        try JSONEncoder().encode(old).write(to: preset)
+        var again = try LaunchProfile(path: preset.path).reset(Settings())
+        precondition(again.extra.isEmpty && again.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        again.values["WINMAC_METALFX_FG_FACTOR"] = "4"
+        if Settings.frameGeneration { precondition(again.environment["WINMAC_METALFX_FG_FACTOR"] == "4") }
         factor.values["WINMAC_METALFX_FG"] = "0"
         factor.values["WINMAC_METALFX_FG_TARGET"] = "120"
         precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == nil && factor.environment["WINMAC_METALFX_FG_TARGET"] == nil)

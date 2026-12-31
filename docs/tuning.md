@@ -428,7 +428,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames), and with the port's v4.7 release `lite-rg` and `full-rg` (Lite and the 4.1.1 model on the port's reduced grid, which is lossy and not yet played here). The full models cost more GPU time |
 | `WINMAC_FSR4_KERNELS` | (empty) | On M3 and M4 (Apple family 9) FSR 4 runs WinMac's version of the port's simdgroup kernels: the same output byte for byte in less GPU time (`full` 5.89 to 5.05 ms, measured on an M4 Pro with 16 GPU cores only). `port` runs the port's own; `winmac` runs these on M1 and M2 (families 7 and 8) too, where they are not measured. M5 uses neither |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
-| `WINMAC_METALFX_FG_FACTOR` | `2` | `3` makes two frames between every two rendered ones: 90 shown from 30 rendered; `4` makes three: 120 from 30. With `WINMAC_METALFX_FG_SETTLE=1` on the Metal 4 presenter; without them, and for a frame after a cut, one frame is made as with `2`. Measured on Apple family 10 (M5 Pro) only. `3` shows the rendered frame about 10 ms later than `2`, and `4` about 20 ms later than `3`. See [Two or three generated frames](#two-or-three-generated-frames-3x-and-4x). |
+| `WINMAC_METALFX_FG_FACTOR` | `2` | `3` makes two frames between every two rendered ones: 90 shown from 30 rendered; `4` makes three: 120 from 30. With `WINMAC_METALFX_FG_SETTLE=1` on the Metal 4 presenter; without them, and for a frame after a cut, one frame is made as with `2`. Measured on Apple family 10 (M5 Pro) only. `3` shows the rendered frame about 10 ms later than `2`, and `4` later still. See [Two or three generated frames](#two-or-three-generated-frames-3x-and-4x). |
 | `WINMAC_METALFX_FG_TARGET` | off | `40` to `240`: that many pictures a second are shown, evenly, while the title's own rate goes up and down. Decides in place of `WINMAC_METALFX_FG_FACTOR`. Also in F10 (**FG target**). Same needs as `3` and `4`. Measured on Apple family 10 (M5 Pro) only. See [A target instead of a multiplier](#a-target-instead-of-a-multiplier). |
 | `WINMAC_METALFX_FG_CATCH_UP` | `1` | With 3x or 4x: when the rendered frame has reached the screen late for 15 frames in a row, one made picture is left out, so what has queued up at the display goes down by one refresh. `0` keeps the queue. Measured on Apple family 10 (M5 Pro) only, outside the game. See [Two or three generated frames](#two-or-three-generated-frames-3x-and-4x). |
 | `WINMAC_METALFX_FG_SPACING` | `1` on Apple family 10 (M5), `0` on other GPUs | Targets half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. When the GPU needs less than 85% of the interval, spacing is left out for 30 frames, about once a minute, and stays off if the frames then come faster: before, its own delay could hold 35 ms frames at 50 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. `0` goes back to the fixed delay. On an M4 Max (#250) it held pacing at 50 ms / 20 fps, so other GPUs keep it off unless it is set to `1`. |
@@ -727,8 +727,8 @@ A layer has three drawables at most, one of them on the screen, so the three pic
 
 - **The steps are not even.** The built-in display moves in steps of 1/240 s and cannot show 90 a second evenly: frames stand 8.3 and 16.7 ms, or 8.3 and 12.5 ms.
 - **Use a limit the Mac holds.** On battery the same scene fell to 27 to 29 rendered frames in two runs.
-- **`4` is even and later.** 120 a second fills every refresh of a 120 Hz display: in one 60 s run of the same scene (29.9 rendered, 119.7 shown a second, 29.9 ms of GPU time a rendered frame, 6.1 ms of it making frames) 99.8 % of the steps were 8.3 ms. No refresh is left over, so a queue that has built up stays: from ready to the screen took 66 ms, against 44 ms with `3`. It leaves about 3 ms of GPU time a frame.
-- **The queue is taken down again.** With `4` one made picture is now left out when pictures have queued up (`WINMAC_METALFX_FG_CATCH_UP`), one at a time, and it stays gone. Measured on an M5 Pro with the real presenter in a test window, 20 ms frames and one long hitch, not in the game: the median from drawn to shown was 77 ms after the hitch without it, and 54 ms with it once six pictures had been left out (about 9 s later). 120 pictures a second were shown in both. `3` stayed at 42 to 45 ms and left none out.
+- **`4` leaves no refresh over.** 120 a second fills every refresh of a 120 Hz display, so pictures that have queued up there stay queued.
+- **The queue is taken down again.** One made picture is left out when pictures have queued up (`WINMAC_METALFX_FG_CATCH_UP`), one at a time. Not compared in the game with and without.
 - **For the least delay use `2`, or a higher limit with fewer made pictures.** The rendered frame waits for the made ones before it: 3/4 of a frame with `4` and 2/3 with `3`. By that sum `4` from 30 waits 25 ms, and `3` from 40, which also fills a 120 Hz display, waits 17 ms, if the Mac holds 40.
 - HDR10 ran without GPU errors with `3`; its pictures were not compared. `RAYS=compute` and `RAYS=1`, external displays and other chips were not tried.
 
@@ -740,20 +740,27 @@ A layer has three drawables at most, one of them on the screen, so the three pic
 **F10 → FG target** (`WINMAC_METALFX_FG_TARGET`) shows a fixed number of pictures a second. Each is made for its own time between two rendered frames, not at thirds or quarters, so the motion stays even while the title draws 25 or 40 a second. Applies to: Apple family 10, measured on an M5 Pro only. Off unless set.
 
 - **How it waits.** The presenter keeps the wait that the latest frame of the last 150 needed, and gives it back slowly when none needs it. Uneven frame times are then not seen, and an even game does not pay for them.
-- **It follows the screen.** At a target that divides the refresh rate each picture is asked for in the middle between two refreshes. Asked for close to the edge, one lands on either by chance. With the GPU full in the test window, steps of another length went from 300 to 417 a minute to 41 to 67 at 60, for about 10 to 15 ms more delay. A game that fills a screen of variable refresh is shown when it is asked for, and there this steps aside: a session on the built-in display held 60 a second from 21 to 30 rendered, and its frame times replayed through the clock give 28 uneven steps a minute with this rule and 247 without.
+- **It follows the screen.** At a target that divides the refresh rate each picture is asked for in the middle between two refreshes. Asked for close to the edge, one lands on either by chance. A game that fills a screen of variable refresh is shown when it is asked for, and there this steps aside.
 - **Its limits.** At most five pictures a rendered frame: 120 holds down to 24 rendered, 60 down to 12. A single long hitch is still seen: the next frame does not exist yet. What was missed is then gone through in the time of an ordinary frame, so the hitch leaves no lasting delay. The controls answer at the title's own rate.
-- **Take a target that divides the display's rate.** On a 120 Hz display 60 and 120 are even. 80 holds its mean, but its pictures stood 8.3 and 16.7 ms by turns.
+- **Take a target that divides the display's rate.** On a 120 Hz display 60 and 120 are even. 80 is not: its pictures stand 8.3 and 16.7 ms.
 - Up to three frames are under way instead of two, with up to six textures each of the window's size.
 
-Measured with the real presenter in a test window, not in the game: a made-up title of 22 to 45 ms a frame. Error: how far the motion shown between two pictures is from the time between them.
+Not compared in the game yet. Measured with the real presenter in a test window: M5 Pro (24 GB, macOS 27.3), mains power, 1920x1080 output on the built-in 120 Hz display, 8 bits, display sync on, a made-up title of 22 to 45 ms a frame with GPU time to spare. The runs of 9 s took turns with `WINMAC_METALFX_FG_FACTOR=3`, two rounds, each read from 2.5 s on. No picture is made there: this is when pictures are shown, not what making them costs. Error: how far the motion shown between two pictures is from the time between them.
 
-| | shown a second | mean error | median from drawn to shown |
+| Round, in the order run | shown a second | mean error | median from drawn to shown |
 |---|---|---|---|
-| `FACTOR=3` | 95 | 2.3 ms | 56 ms |
-| `FACTOR=4` | 112 | 1.2 ms | 81 ms |
-| `TARGET=60` | 60 | 0.3 ms | 66 ms |
-| `TARGET=80` | 80 | 4.2 ms | 66 ms |
-| `TARGET=120` | 118 | 0.3 ms | 76 ms |
+| 1, `FACTOR=3` | 95.1 | 2.4 ms | 55 ms |
+| 1, `FACTOR=4` | 111.4 | 1.3 ms | 82 ms |
+| 1, `FACTOR=3` | 94.8 | 2.3 ms | 56 ms |
+| 1, `TARGET=60` | 60.0 | 0.4 ms | 68 ms |
+| 1, `FACTOR=3` | 95.1 | 2.4 ms | 54 ms |
+| 1, `TARGET=120` | 118.3 | 0.3 ms | 68 ms |
+| 2, `FACTOR=3` | 95.1 | 2.3 ms | 54 ms |
+| 2, `FACTOR=4` | 111.4 | 1.3 ms | 81 ms |
+| 2, `FACTOR=3` | 95.1 | 2.3 ms | 54 ms |
+| 2, `TARGET=60` | 60.0 | 0.4 ms | 72 ms |
+| 2, `FACTOR=3` | 95.1 | 2.3 ms | 55 ms |
+| 2, `TARGET=120` | 118.3 | 0.3 ms | 65 ms |
 
 ### Switching frame generation during play
 

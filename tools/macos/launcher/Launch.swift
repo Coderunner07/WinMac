@@ -972,6 +972,7 @@ struct LaunchProfile {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         key = "settings:" + url.path
         var saved = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: url))
+        saved.migrateFrameFactor() // reset() gives the seed back as it is
         saved.migratePad()
         guard saved.padProblem == nil else { throw CocoaError(.fileReadCorruptFile) }
         seed = saved
