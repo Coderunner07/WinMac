@@ -1439,6 +1439,11 @@ pub(crate) fn shader_clean() -> u32 {
         if std::env::var("WINMAC_SHADER_BITS").is_ok_and(|v| v.trim() == "1") {
             passes |= winmac_shader::emit::clean::BITS;
         }
+        // `WINMAC_SRV_LOAD_CSE=1` (off unless set): reuses dominated read-only buffer SRV loads across blocks where
+        // no device write can intervene. Exact.
+        if std::env::var("WINMAC_SRV_LOAD_CSE").is_ok_and(|v| v.trim() == "1") {
+            passes |= winmac_shader::emit::clean::SRV_LOADS;
+        }
         // `WINMAC_CUBE_DIRECT=1` (off unless set): a cube lookup is given the direction the program worked its face and
         // coordinates out of, not one worked back out of those.
         if std::env::var("WINMAC_CUBE_DIRECT").is_ok_and(|v| v.trim() == "1") {
