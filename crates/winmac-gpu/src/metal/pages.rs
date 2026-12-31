@@ -735,6 +735,11 @@ pub(crate) fn name_buffer(start: u64, len: u64) {
     // any subsequent `translate` restore patches the page table; record a
     // covered-page retry whenever restoration was incomplete.
     let pre_ok = super::memory::ensure_unwired_for_pages(start, len);
+    // Record any failed pre-cover restore BEFORE exposing coverage so a
+    // concurrent lookup cannot see `covered == true` without seeing the retry.
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed(start, len);
+    }
     let newly_covered = {
         let mut o = owners();
         if o.named.insert((start, len)) {
@@ -744,9 +749,7 @@ pub(crate) fn name_buffer(start: u64, len: u64) {
             false
         }
     };
-    if !pre_ok {
-        super::memory::note_covered_unwired_retry_needed(start, len);
-    } else if newly_covered {
+    if pre_ok && newly_covered {
         std::sync::atomic::fence(Ordering::SeqCst);
         if !super::memory::ensure_unwired_for_pages(start, len) {
             super::memory::note_covered_unwired_retry_needed(start, len);
@@ -797,6 +800,9 @@ fn name_holding_with_defer(address: u64, len: u64, multi_window: bool) {
         (first.saturating_add(WINDOW).min(TOP), WINDOW)
     };
     let pre_ok = super::memory::ensure_unwired_for_pages(first, span);
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed(first, span);
+    }
     let newly_covered = {
         let mut o = owners();
         let mut any = false;
@@ -810,9 +816,7 @@ fn name_holding_with_defer(address: u64, len: u64, multi_window: bool) {
         }
         any
     };
-    if !pre_ok {
-        super::memory::note_covered_unwired_retry_needed(first, span);
-    } else if newly_covered {
+    if pre_ok && newly_covered {
         std::sync::atomic::fence(Ordering::SeqCst);
         if !super::memory::ensure_unwired_for_pages(first, span) {
             super::memory::note_covered_unwired_retry_needed(first, span);

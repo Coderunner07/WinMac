@@ -1900,7 +1900,13 @@ pub(crate) fn defer_step(at: usize, len: usize) {
     if len == 0 || super::metal().is_none() {
         return;
     }
-    let overlaps = has_overlap(&WRAPS.read().unwrap_or_else(|e| e.into_inner()), at, len);
+    let (exact, overlaps) = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        (map.get(&at).is_some_and(|w| w.len == len), has_overlap(&map, at, len))
+    };
+    if exact {
+        return;
+    }
     if overlaps {
         unwrap(at, len);
     }
@@ -3209,15 +3215,15 @@ fn align_committed_subruns(runs: &[(usize, usize)], orig_s: usize, orig_e: usize
     out
 }
 
-/// Splits `[at, at + len)` into two 16 KiB-aligned halves when
-/// `len >= 2 * REWRAP_MIN_SPLIT`, isolating unwrappable sub-pages instead of
-/// failing an entire deferred step.
+/// Splits `[at, at + len)` into two halves on an absolute 64 KiB
+/// (`REWRAP_MIN_SPLIT`) GPU page boundary when `len >= 2 * REWRAP_MIN_SPLIT`,
+/// isolating unwrappable sub-pages without straddling a 64 KiB page-table slot.
 fn split_unwired_halves(at: usize, len: usize) -> Option<((usize, usize), (usize, usize))> {
     if len < 2 * REWRAP_MIN_SPLIT {
         return None;
     }
     let end = at.checked_add(len)?;
-    let mid = at.checked_add(len / 2)? & !(REWRAP_PAGE - 1);
+    let mid = at.checked_add(len / 2)? & !(REWRAP_MIN_SPLIT - 1);
     if mid <= at || mid >= end {
         return None;
     }
@@ -3355,8 +3361,7 @@ fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize, need_s: usize, need_e:
         return false;
     }
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-        PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     let mut cur = orig_s;
     let mut raw_valid: Vec<(usize, usize)> = Vec::new();
@@ -3370,9 +3375,11 @@ fn try_rewrap_unwired_entry(orig_s: usize, orig_l: usize, need_s: usize, need_e:
         if region_end <= cur {
             break;
         }
-        let prot_ok = (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
-            && (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && prot_ok {
+        // Preserve committed private pages regardless of CPU protection (e.g.
+        // GPU-only `XMemVirtualAlloc` commits mapped `PAGE_NOACCESS`): `wrap_writable`
+        // lifts non-writable committed protections via `watch::writable_while`, and
+        // any genuinely unwrappable sub-range is isolated by bisection.
+        if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
             if let Some((_, prev_e)) = raw_valid.last_mut()
                 && *prev_e == cur
             {
@@ -4949,10 +4956,22 @@ mod tests {
             align_committed_subruns(&[(base, base + (4 << 20)), (base + (4 << 20), base + step)], base, base + step),
             vec![(base, step)]
         );
-        // Bisection stops at REWRAP_MIN_SPLIT (64 KiB) and keeps halves 16 KiB aligned.
+        // Bisection stops at REWRAP_MIN_SPLIT (64 KiB) and keeps internal split
+        // points on absolute 64 KiB GPU page boundaries.
         assert_eq!(
             split_unwired_halves(base, step),
             Some(((base, 4 << 20), (base + (4 << 20), 4 << 20)))
+        );
+        assert_eq!(
+            split_unwired_halves(base, 3 * REWRAP_MIN_SPLIT),
+            Some(((base, REWRAP_MIN_SPLIT), (base + REWRAP_MIN_SPLIT, 2 * REWRAP_MIN_SPLIT)))
+        );
+        assert_eq!(
+            split_unwired_halves(base + REWRAP_PAGE, 2 * REWRAP_MIN_SPLIT),
+            Some((
+                (base + REWRAP_PAGE, REWRAP_MIN_SPLIT - REWRAP_PAGE),
+                (base + REWRAP_MIN_SPLIT, REWRAP_MIN_SPLIT + REWRAP_PAGE),
+            ))
         );
         assert_eq!(
             split_unwired_halves(base, 2 * REWRAP_MIN_SPLIT),
