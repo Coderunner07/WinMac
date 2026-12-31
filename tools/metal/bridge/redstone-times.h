@@ -319,8 +319,8 @@ inline bool times_put(const RSNet *net, const Times &times, id<MTLCommandBuffer>
     if (!(t > 0.01f && t < 0.99f)) return refuse("not a time between two pictures");
     if (net->history < 2) return refuse("there is no picture between");
     if (!commands || commands.device != net->device || commands.status >= MTLCommandBufferStatusCommitted) return refuse("no open command buffer of this chip");
-    if (to == before || to == now || !texture_fits(before, net->device, net->format, plan.w, plan.h, read) || !texture_fits(now, net->device, net->format, plan.w, plan.h, read) ||
-        (middle && (to == middle || !texture_fits(middle, net->device, net->format, plan.w, plan.h, read))) || !texture_fits(to, net->device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite))
+    if (to == before || to == now || !picture_fits(before, net->device, net->format, plan.w, plan.h, read) || !picture_fits(now, net->device, net->format, plan.w, plan.h, read) ||
+        (middle && (to == middle || !picture_fits(middle, net->device, net->format, plan.w, plan.h, read))) || !picture_fits(to, net->device, net->format, plan.w, plan.h, MTLTextureUsageShaderWrite))
         return refuse("a picture of another size, format or use");
     id<MTLComputeCommandEncoder> e = [commands computeCommandEncoder];
     if (!e) return refuse("the command buffer takes no more work");

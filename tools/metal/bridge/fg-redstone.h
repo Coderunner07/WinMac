@@ -12,10 +12,10 @@
 //                                              of moving edges. The network does both itself, from the same depth and motion
 //   the HUD in the title's picture (fg-ui-split.h, fg-scene.h)          the network only sees the scene. rs_lay puts the HUD on top of the
 //                                              made picture as it is, so that it is neither smeared nor moved; in HDR10 by the HUD's own cover
-//   HDR10                                      the network takes no pictures of 10 bits. Such a one is kept in 16 (rs_kept), its PQ codes as
-//                                              they are: steps of PQ are as even to the eye as those of sRGB, which light is not. The made one
-//                                              is in codes as well, the title's own is shown from its copy, and both go to the window by the
-//                                              same programs: a difference in brightness would flicker with every picture
+//   HDR10                                      the title's picture is kept as it is, in 10 bits, and the network reads its PQ codes from there:
+//                                              steps of PQ are as even to the eye as those of sRGB, which light is not. The made one is written
+//                                              the same way, and both go to the window by the same programs and the same scaler, which has one
+//                                              format: a difference in brightness would flicker with every picture
 //   the HUD in a plane of its own (a->overlay)                          never in what the network sees, and drawn over both pictures
 //   the HUD's own motion (fg-overlay.h)                                 off: it lives in the settle step's order. Both pictures show the same HUD
 //   spacing, on-step                           only with WINMAC_FG_LATE=0 and on the GPU's own way. Else every picture has times of its own
@@ -176,45 +176,17 @@ static void rs_forget(void)
 }
 
 static BOOL rs_ten(MTLPixelFormat format) { return format == MTLPixelFormatRGB10A2Unorm || format == MTLPixelFormatBGR10A2Unorm; }
-// What a picture is kept in and made in: its own format, 16 bits for one of 10. A code of 10 bits comes back from there as it was.
-static MTLPixelFormat rs_kept(MTLPixelFormat format) { return rs_ten(format) ? MTLPixelFormatRGBA16Float : format; }
-// The program for that copy, made in the background when the first such picture comes. nil: not yet, or it cannot be made (then `*never`).
-static id<MTLComputePipelineState> rs_codes_program(BOOL *never)
-{
-    static id<MTLComputePipelineState> pso;
-    static _Atomic int there;                       // 1 it is, -1 it never will be
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSError *e = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:
-            @"#include <metal_stdlib>\nusing namespace metal;\n"
-            @"kernel void rs_codes(texture2d<float, access::read> from [[texture(0)]], texture2d<float, access::write> to [[texture(1)]],\n"
-            @"    uint2 p [[thread_position_in_grid]]) { to.write(float4(from.read(p).rgb, 1), p); }\n" options:nil error:&e];
-        id<MTLFunction> f = [lib newFunctionWithName:@"rs_codes"];
-        pso = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!pso) fprintf(stderr, "winmac_metal: AMD Redstone: the program that keeps HDR10 pictures was not made: %s\n", e.localizedDescription.UTF8String ?: "?");
-        atomic_store(&there, pso ? 1 : -1);
-    }); });
-    const int is = atomic_load(&there);
-    if (never) *never = is < 0;
-    return is > 0 ? pso : nil;
-}
+// What the network is asked for: its programs for PQ codes go by the name of 16 bits, and take and make pictures of 10 (picture_fits, redstone-net.h).
+static MTLPixelFormat rs_asked_as(MTLPixelFormat format) { return rs_ten(format) ? MTLPixelFormatRGBA16Float : format; }
 
 // With every picture that has depth and motion, whoever's: who makes the next one. 1: Redstone is ready for this size.
 static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, BOOL pq)
 {
     char why[400] = "", line[600];
     if (!src || !in_w || !in_h) return 0;
-    const struct rs_size of = { rs_kept(src.pixelFormat), src.width, src.height, in_w, in_h };
+    const struct rs_size of = { rs_asked_as(src.pixelFormat), src.width, src.height, in_w, in_h };
     int ready = redstone_ready((MTLPixelFormat)of.format, of.w, of.h, in_w, in_h, why, sizeof why);
-    if (rs_ten(src.pixelFormat)) {
-        BOOL never = NO;
-        if (!pq) { ready = -1; snprintf(why, sizeof why, "a picture of 10 bits that is not HDR10"); }      // the network takes 16 bits for PQ codes
-        else if (!rs_codes_program(&never) && ready >= 0) {
-            ready = never ? -1 : 0;
-            if (never) snprintf(why, sizeof why, "HDR10 pictures cannot be kept (see the line before)");
-        }
-    }
+    if (rs_ten(src.pixelFormat) && !pq) { ready = -1; snprintf(why, sizeof why, "a picture of 10 bits that is not HDR10"); }      // the network takes these for PQ codes
     if (ready < 0) atomic_store(&rs_lacks_size, !redstone_has_size(of.w, of.h, in_w, in_h));
     rs_next(&rs_choice, rl_now(), of, ready, why, line, sizeof line);
     rs_say(line);
@@ -242,20 +214,13 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     NSMutableArray *keep = [NSMutableArray new];
     const NSUInteger w = src.width, h = src.height;
     if (split && (fg_curr_color.width != w || fg_curr_color.height != h || fg_curr_color.pixelFormat != src.pixelFormat)) split = NO;
-    // Ten bits into sixteen: that is drawn and not copied, the scene without its HUD as well.
-    const MTLPixelFormat format = rs_kept(src.pixelFormat);
-    id<MTLComputePipelineState> const codes = format != src.pixelFormat ? rs_codes_program(NULL) : nil;
-    if (format != src.pixelFormat && (!codes || !(src.usage & MTLTextureUsageShaderRead))) return NO;
     if (split) {
         // Written ahead of the HUD on the title's queue. The place gets it, and the next one goes where the last user of this place is through.
-        if (!codes) rs_swap(&p->color, &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage);
+        rs_swap(&p->color, &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage);
         t->covered = layered && fg_scene_cover.width == w && fg_scene_cover.height == h;
         if (t->covered) rs_swap(&p->cover, &fg_scene_cover, &fg_scene_cw, &fg_scene_ch, &fg_scene_cfmt, &fg_scene_cusage);
     }
-    const MTLTextureUsage usage = MTLTextureUsageShaderRead | (codes ? MTLTextureUsageShaderWrite : 0);
-    id<MTLTexture> to = rs_ensure(split ? &p->whole : &p->color, w, h, format, usage, keep);
-    id<MTLTexture> scene = codes && split ? rs_ensure(&p->color, w, h, format, usage, keep) : nil;
-    if (codes && split && !scene) return NO;
+    id<MTLTexture> to = rs_ensure(split ? &p->whole : &p->color, w, h, src.pixelFormat, MTLTextureUsageShaderRead, keep);
     id<MTLTexture> over = overlay ? rs_ensure(&p->overlay, overlay.width, overlay.height, overlay.pixelFormat, MTLTextureUsageShaderRead, keep) : nil;
     if (!to || (overlay && !over)) return NO;
     const int slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -270,25 +235,15 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     [alloc reset];
     [cb beginCommandBufferWithAllocator:alloc];
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    const MTLStages stages = MTLStageBlit | (codes ? MTLStageDispatch : 0);
+    const MTLStages stages = MTLStageBlit;
     [ce waitForFence:mtl4_fence beforeEncoderStages:stages];
     if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:stages];
     if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:stages visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
         mtl4_need_queue_bar = 0;
     }
-    if (codes) {
-        id<MTL4ArgumentTable> const at_c = (id<MTL4ArgumentTable>)mtl4_at_pres_c;
-        [ce setComputePipelineState:codes];
-        [ce setArgumentTable:at_c];
-        for (int i = 0; i < (scene ? 2 : 1); i++) {
-            [at_c setTexture:(i ? fg_curr_color : src).gpuResourceID atIndex:0];
-            [at_c setTexture:(i ? scene : to).gpuResourceID atIndex:1];
-            [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-        }
-        if (scene) [keep addObject:fg_curr_color];
-    } else [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-              toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                  toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     if (over) [ce copyFromTexture:overlay sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(over.width, over.height, 1)
                         toTexture:over destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     [ce updateFence:mtl4_fence afterEncoderStages:stages];
@@ -341,8 +296,8 @@ static void rs_lay(id<MTLCommandBuffer> cb, id<MTLFence> fence_, const struct rs
     [e setTexture:covered ? p->cover.t : p->color.t atIndex:3];
     [e setTexture:to atIndex:4];
     const uint32_t c = covered;
-    // Half a step of the title's own format: 8 bits, or the 10 of HDR10 kept in 16.
-    const float least = to.pixelFormat == MTLPixelFormatRGBA16Float ? 0.5f / 1023 : 0.5f / 255;
+    // Half a step of the title's own format: 8 bits, or the 10 of HDR10.
+    const float least = rs_ten(to.pixelFormat) ? 0.5f / 1023 : 0.5f / 255;
     [e setBytes:&c length:sizeof c atIndex:0];
     [e setBytes:&least length:sizeof least atIndex:1];
     [e setThreadgroupMemoryLength:16 atIndex:0];
@@ -424,7 +379,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     NSMutableArray *keep = [NSMutableArray new];
     const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     // More than one ahead of it, or one at another time than the middle, only where such pictures can be made (redstone_times_ready).
-    if (rs_late && fg_pictures() > 2 && rp_between >= 0) rp_between = redstone_times_ready(format, w, h);
+    if (rs_late && fg_pictures() > 2 && rp_between >= 0) rp_between = redstone_times_ready(rs_asked_as(format), w, h);
     const int most = !rs_late || rs_two < 1 ? 0 : (int)onto.count < 2 ? 1 : rp_between > 0 ? (int)onto.count : 0;
     id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), beside[2] = { nil, nil };
     BOOL there = out != nil && (!t->apart || rs_lay_program());

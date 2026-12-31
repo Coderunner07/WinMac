@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Every function of tools/metal/bridge/redstone.h as the bridge calls them, on this Mac's graphics chip with the converted files: depth and motion taken over, pictures by the graphics chip,
-# pictures at another time than the middle, and, where Setup made and tested the networks for this size (install.sh --neural SIZE), the same pictures over the Neural Engine and the way back.
+# pictures at another time than the middle, HDR10 in 10 bits against 16, and, where Setup made and tested the networks for this size (install.sh --neural SIZE), the same pictures over the Neural Engine and the way back.
 #   redstone-glue-gpu.sh [SHOWN RENDERED]        2304x1440 1536x960 unless told otherwise
 # WINMAC_REDSTONE_ROOT names the converted files (tools/macos/redstone/install.sh makes them). Without them it is skipped.
 set -eu
@@ -137,6 +137,54 @@ int main(int argc, char **argv)
             }
             is(off < 3 && from < 3, "over the Neural Engine: " + std::to_string(off) + " and " + std::to_string(from) + " of 255 off");
             printf("  over the Neural Engine: %.2f of 255 off, %.2f from the graphics chip's; both networks took %.2f ms in Setup's test\n", off, from, redstone_neural_takes() * 1e3);
+        }
+        // HDR10: the title's own pictures of 10 bits, in both orders of their colours, give the made one that the same codes give in 16 bits, and it is written in 10 as well. By the graphics chip, and over the Neural Engine where that is there.
+        if (until(^{ return redstone_ready(MTLPixelFormatRGBA16Float, W, H, RW, RH, why, sizeof why); }, 90) != 1) no(why);
+        const bool engine = until(^{ return redstone_neural(); }, 20);
+        const MTLPixelFormat kinds[3] = { MTLPixelFormatRGBA16Float, MTLPixelFormatRGB10A2Unorm, MTLPixelFormatBGR10A2Unorm };
+        for (int over = 0; over < (engine ? 2 : 1); over++) {
+            std::vector<__fp16> first;
+            for (int kind = 0; kind < 3; kind++) {
+                id<MTLTexture> hdr = texture(device, kinds[kind], W, H), in[2] = { texture(device, kinds[kind], W, H), texture(device, kinds[kind], W, H) };
+                for (int n = 0; n < 4; n++) {
+                    const Bytes c = painted(12 * n);
+                    std::vector<__fp16> wide(kind ? 0 : size_t(W) * H * 4);
+                    Bytes ten(kind ? size_t(W) * H : 0);
+                    for (size_t i = 0; i < c.size(); i++) {
+                        const uint32_t code[3] = { (c[i] >> 16 & 255) * 4 + uint32_t(i % 3), (c[i] >> 8 & 255) * 4 + uint32_t(i % 4), (c[i] & 255) * 4 };
+                        if (kind) ten[i] = code[kind == 1 ? 0 : 2] | code[1] << 10 | code[kind == 1 ? 2 : 0] << 20 | 3u << 30;
+                        else for (int k = 0; k < 4; k++) wide[i * 4 + size_t(k)] = k < 3 ? __fp16(float(code[k]) / 1023) : __fp16(1);
+                    }
+                    [in[n % 2] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:kind ? (const void *)ten.data() : wide.data() bytesPerRow:W * (kind ? 4 : 8)];
+                    struct redstone_picture p = picture(n);
+                    p.now = in[n % 2]; p.before = in[(n + 1) % 2]; p.out = hdr;
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    taken(cb, p);
+                    struct redstone_ahead *way = nullptr;
+                    const int got = over ? redstone_ahead(cb, &p, &way, why, sizeof why) : redstone_make(cb, &p, why, sizeof why);
+                    if (got != (n ? 1 : 0)) no(why);
+                    done(cb);
+                    for (int act = 1; way && act < 3; act++) {
+                        if (!redstone_network(way, act - 1, why, sizeof why)) no(why);
+                        id<MTLCommandBuffer> next = [other commandBuffer];
+                        if (!redstone_act(way, act, next, nil, why, sizeof why)) no(why);
+                        done(next);
+                    }
+                    if (way) redstone_let_go(way);
+                }
+                std::vector<__fp16> got(size_t(W) * H * 4);
+                if (!kind) [hdr getBytes:got.data() bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                else {
+                    const Bytes b = bytes(hdr);
+                    for (size_t i = 0; i < b.size(); i++) for (int k = 0; k < 3; k++) got[i * 4 + size_t(k)] = __fp16(float(b[i] >> 10 * (kind == 1 ? k : 2 - k) & 1023) / 1023);
+                }
+                if (!kind) { first = got; continue; }
+                double most = 0, all = 0, light = 0;
+                size_t beyond = 0;
+                for (size_t i = 0; i < got.size(); i++) if (i % 4 < 3) { const double x = std::abs(double(got[i]) - double(first[i])) * 1023; most = std::max(most, x); all += x; beyond += x > 1; light = std::max(light, double(got[i])); }
+                printf("  HDR10, %s, 10 bits %s: %.4f codes from the picture made of 16 bits, %.2f at most, %zu of %zu beyond one\n", over ? "over the Neural Engine" : "by the graphics chip", kind == 1 ? "RGB" : "BGR", all / (double(W) * H * 3), most, beyond, size_t(W) * H * 3);
+                is(light > 0.2 && all / (double(W) * H * 3) < 0.35 && beyond < size_t(W) * H / 1000, "a picture of 10 bits gives what its codes give in 16, but for the step to 10");
+            }
         }
         printf("redstone-glue-gpu: %ux%u out of %ux%u, %d wrong\n", W, H, RW, RH, bad);
         fflush(stdout);
