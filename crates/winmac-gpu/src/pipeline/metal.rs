@@ -107,6 +107,8 @@ pub(crate) struct MetalPipeline {
     pub(crate) heap_ray_queries: bool,
     /// `heap_ray_queries` with no table-bound structure slots (`t248..t251`).
     pub(crate) heap_only_rtas: bool,
+    /// Opt-in RT throttling role bits (`crate::rt_throttle`; 0 while off).
+    pub(crate) rt_role: u8,
 }
 
 /// A wire pipeline's first program (a container with its root signature), made again with the bridge's
@@ -749,6 +751,7 @@ impl MetalPipeline {
                         ..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
                     let heap_only_rtas =
                         heap_ray_queries && !host[0].0.root_srvs.iter().any(|s| structure_slots.contains(s));
+                    let rt_role = crate::rt_throttle::pipeline_role(shaders.iter().map(|s| s.hash.as_str()));
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -773,6 +776,7 @@ impl MetalPipeline {
                     drops: Default::default(),
                     heap_ray_queries,
                     heap_only_rtas,
+                    rt_role,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -970,6 +974,7 @@ impl MetalPipeline {
             drops: Default::default(),
             heap_ray_queries: false,
             heap_only_rtas: false,
+            rt_role: 0,
         });
         // `WINMAC_RAIN_LAYER`: the drops' pipeline into the layer with the title's own, not at the first rain.
         #[cfg(windows)]

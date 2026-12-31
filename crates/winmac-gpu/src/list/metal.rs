@@ -1222,7 +1222,7 @@ impl Recording {
                     };
                     let empty = !instances
                         && (crate::metal::rt::empty_program(&shader.hash)
-                            || crate::rt_throttle::empty_for(&shader.hash));
+                            || crate::rt_throttle::empty_for_role(p.rt_role, &shader.hash));
                     let Some((header, array, kept)) = crate::metal::rt::traced(title, index, empty) else { return false };
                     if !instances && crate::mac_switches::ray_queries() {
                         crate::metal::rt::query_bound(&shader.hash, table, dword, title.is_some());

@@ -235,22 +235,21 @@ pub(crate) fn gi_skip_frame() -> bool {
     is_gi_skip_frame(crate::frame::current(), cadence)
 }
 
-/// Whether compute shader `hash` should bind the empty top-level acceleration
-/// structure on the current dispatch (`WINMAC_RT_SKIP_ALPHA=1` or skipped
-/// `WINMAC_RT_GI_CADENCE` frame).
-pub(crate) fn empty_for(hash: &str) -> bool {
-    let cadence = gi_cadence();
-    let alpha = skip_alpha();
-    if cadence <= 1 && !alpha {
+/// Whether a compute pipeline with cached `role` bits (`MetalPipeline::rt_role`)
+/// should bind the empty top-level acceleration structure on the current dispatch
+/// (`WINMAC_RT_SKIP_ALPHA=1` or skipped `WINMAC_RT_GI_CADENCE` frame). Zero-lock
+/// on the dispatch path.
+pub(crate) fn empty_for_role(role: u8, hash: &str) -> bool {
+    if role == 0 {
         return false;
     }
-    let role = roles_map().read().unwrap_or_else(|e| e.into_inner()).get(hash).copied().unwrap_or(0);
-    if alpha && (role & ROLE_ALPHA_TRACE) != 0 {
+    if (role & ROLE_ALPHA_TRACE) != 0 && skip_alpha() {
         if SKIPPED_ALPHA.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(hash, "WINMAC_RT_SKIP_ALPHA=1: first CS_GatherAlphaVBuffer* bound to empty TLAS");
         }
         return true;
     }
+    let cadence = gi_cadence();
     if (role & ROLE_IC_TRACE) != 0 && is_gi_skip_frame(crate::frame::current(), cadence) {
         if SKIPPED_GI.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::info!(hash, cadence, "WINMAC_RT_GI_CADENCE: first IrradianceCache trace bound to empty TLAS on skipped frame");
@@ -317,12 +316,15 @@ mod tests {
         let g_100 = options_for_rule(base, gather, MaxDist::Indirect(100.0));
         assert_eq!(g_ind.ray_max_dist, Some(80.0f32.to_bits()));
         assert_eq!(g_100.ray_max_dist, Some(100.0f32.to_bits()));
-        let k_base = crate::shader_cache::translation_build(base);
-        let k_80 = crate::shader_cache::translation_build(g_ind);
-        let k_100 = crate::shader_cache::translation_build(g_100);
-        assert_ne!(k_80, k_base);
-        assert_ne!(k_100, k_base);
-        assert_ne!(k_80, k_100);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let k_base = crate::shader_cache::translation_build(base);
+            let k_80 = crate::shader_cache::translation_build(g_ind);
+            let k_100 = crate::shader_cache::translation_build(g_100);
+            assert_ne!(k_80, k_base);
+            assert_ne!(k_100, k_base);
+            assert_ne!(k_80, k_100);
+        }
 
         // Shadow trace stays uncapped under Indirect, capped under All.
         assert_eq!(options_for_rule(base, shadow, MaxDist::Indirect(80.0)).ray_max_dist, None);
