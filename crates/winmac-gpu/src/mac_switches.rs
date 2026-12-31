@@ -1439,11 +1439,9 @@ pub(crate) fn shader_clean() -> u32 {
         if std::env::var("WINMAC_SHADER_BITS").is_ok_and(|v| v.trim() == "1") {
             passes |= winmac_shader::emit::clean::BITS;
         }
-        // `WINMAC_SRV_LOAD_CSE=1` (off unless set): reuses dominated read-only buffer SRV loads across blocks where
-        // no device write can intervene. Exact.
-        if std::env::var("WINMAC_SRV_LOAD_CSE").is_ok_and(|v| v.trim() == "1") {
-            passes |= winmac_shader::emit::clean::SRV_LOADS;
-        }
+        // `WINMAC_SRV_LOAD_CSE=1` (off unless set; needs `WINMAC_SHADER_CLEAN=1`): reuses dominated read-only buffer
+        // SRV loads across blocks where no device write can intervene. Exact.
+        passes |= srv_load_cse_bit(on.as_deref(), std::env::var("WINMAC_SRV_LOAD_CSE").ok().as_deref());
         // `WINMAC_CUBE_DIRECT=1` (off unless set): a cube lookup is given the direction the program worked its face and
         // coordinates out of, not one worked back out of those.
         if std::env::var("WINMAC_CUBE_DIRECT").is_ok_and(|v| v.trim() == "1") {
@@ -1485,13 +1483,31 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
     mask.map_or(all, |m: u32| m & (all | TABLE_READS))
 }
 
+fn srv_load_cse_bit(shader_clean_on: Option<&str>, srv_cse_on: Option<&str>) -> u32 {
+    if shader_clean_on.map(str::trim) == Some("1") && srv_cse_on.map(str::trim) == Some("1") {
+        winmac_shader::emit::clean::SRV_LOADS
+    } else {
+        0
+    }
+}
+
 /// The clean-up pass that is not among [`winmac_shader::emit::clean::ALL`] and runs only when named: one read for one
 /// place of the host's own tables wherever an earlier one reaches (`winmac-shader`'s `emit/bitcode/opt.rs`, `TABLES`).
 const TABLE_READS: u32 = 32;
 
 #[cfg(test)]
 mod shader_clean_tests {
-    use super::shader_clean_passes;
+    use super::{shader_clean_passes, srv_load_cse_bit};
+
+    #[test]
+    fn srv_load_cse_requires_shader_clean_enabled() {
+        let bit = winmac_shader::emit::clean::SRV_LOADS;
+        assert_eq!(srv_load_cse_bit(None, Some("1")), 0);
+        assert_eq!(srv_load_cse_bit(Some("0"), Some("1")), 0);
+        assert_eq!(srv_load_cse_bit(Some("1"), None), 0);
+        assert_eq!(srv_load_cse_bit(Some("1"), Some("0")), 0);
+        assert_eq!(srv_load_cse_bit(Some(" 1 "), Some(" 1 ")), bit);
+    }
 
     #[test]
     fn the_clean_up_switch_is_off_or_names_its_passes() {
