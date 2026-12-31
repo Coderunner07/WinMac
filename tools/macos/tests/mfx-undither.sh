@@ -3,8 +3,8 @@
 # - what fades in a pattern of 3x3 rendered pixels becomes even and keeps its brightness (WINMAC_METALFX_UNDITHER);
 # - a sign before it stays readable, and what is away from it stays bit for bit;
 # - a railing, a fine check, bricks and an outline are not such a pattern and stay bit for bit; single-pixel noise loses little;
-# - leaves that are loose dots are softened in motion to the brightness the scaler gives them (WINMAC_METALFX_FAST), and stay bit for bit when still;
-#   without WINMAC_METALFX_CALM or WINMAC_METALFX_RIM the switch does nothing.
+# - leaves that are loose dots are softened in motion to the brightness the scaler gives them (WINMAC_METALFX_FAST), and stay bit for bit when still,
+#   also a few pixels beside what moves; without WINMAC_METALFX_CALM or WINMAC_METALFX_RIM the switch does nothing.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/mfx-undither.XXXXXX")
@@ -50,12 +50,12 @@ static void run(void)
         id<MTLCommandBuffer> cb = [q commandBuffer];
         put(cb, cur, pic, 8); put(cb, dep, z, 4); put(cb, mot, mv, 4);
         float a[6] = { W, H, undither * mfx_undither_amount(), fast * mfx_fast_amount(), 1.48f, 1.48f }; // the output is 1.48 times as large
-        id<MTLTexture> use[2][4] = { { cur, dots, dep, mot }, { cur, out, dots, dep } };
+        id<MTLTexture> use[2][5] = { { cur, dots, dep, mot }, { cur, out, dots, dep, mot } };
         for (int k = 0; k < 2; k++) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             assert(mfx_undither_pipeline(k));
             [e setComputePipelineState:mfx_undither_pipeline(k)];
-            for (int i = 0; i < 4; i++) if (use[k][i]) [e setTexture:use[k][i] atIndex:(NSUInteger)i];
+            for (int i = 0; i < 5; i++) if (use[k][i]) [e setTexture:use[k][i] atIndex:(NSUInteger)i];
             [e setBytes:a length:sizeof a atIndex:0];
             [e dispatchThreadgroups:MTLSizeMake(((k ? W : (W + 3) / 4) + 7) / 8, ((k ? H : (H + 3) / 4) + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [e endEncoding];
@@ -128,6 +128,18 @@ int main(int argc, char **argv)
         }
         printf("%s at %.0f output pixels a frame: %d pixels changed, rough by %.2f of what it was, brightness %.2f of it\n", tree ? "a far tree" : "an outline and an upright wire", speed, n, rough[1] / rough[0], mean[1] / mean[0]);
         assert(tree && speed > 5 ? rough[1] < 0.4f * rough[0] && fabsf(mean[1] / mean[0] - 0.82f) < 0.04f : n == 0); // 0.82: where the scaler itself settles for such a tree that stands
+    }
+    // Dots that stand beside dots that cross the picture, the border at each place in the 4x4 pixels of a mark.
+    for (int k = 0; k < 4; k++) {
+        const int edge = 96 + k;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int on = noise(x, y, 3) < 0.45f;
+            set(x, y, on ? 0.1f : 0.8f, on ? 0.02f : 0.002f); mv[y][x][0] = x < edge ? 0 : 20 / 1.48f; mv[y][x][1] = 0;
+        }
+        run();
+        int still = changed(0, edge - 1, 0, H), moves = changed(edge, W, 0, H);
+        printf("dots that stand up to column %d, beside dots that move: %d changed that stand, %d that move\n", edge, still, moves);
+        assert(still == 0 && moves > 0.9f * (W - edge) * H);
     }
     puts("mfx-undither: PASS");
     return 0;

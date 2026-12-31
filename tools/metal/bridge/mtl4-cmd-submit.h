@@ -3119,6 +3119,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                                 [at_c setTexture:(k ? whole : dots).gpuResourceID atIndex:1];
                                                 [at_c setTexture:(k ? dots : depth_tex).gpuResourceID atIndex:2];
                                                 [at_c setTexture:(k ? depth_tex : motion_tex).gpuResourceID atIndex:3];
+                                                if (k) [at_c setTexture:motion_tex.gpuResourceID atIndex:4];
                                                 [at_c setAddress:M4_TLAB(ua, sizeof(ua)) atIndex:0];
                                                 NSUInteger w = k ? in_w : dots.width, h = k ? in_h : dots.height;
                                                 [ce4 dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
