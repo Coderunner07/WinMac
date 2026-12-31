@@ -128,6 +128,10 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
         else
             CC_WIN="arm64ec-w64-mingw32-clang"
         fi
+        if [ -f "$REPO/target/wine-arm64/winmac-arm64.json" ] && ! command -v "$CC_WIN" > /dev/null 2>&1; then
+            echo "The ready-built ARM64 Wine is of another version than WinMac. Install it again: WinMac.app, Setup, Native ARM64 Wine (or tools/macos/install-arm64.sh)." >&2
+            exit 1
+        fi
         WINMAC_BRIDGE_ARCH=arm64 sh "$REPO/tools/macos/metal-bridge.sh" "$bridge_root" "$CC_WIN" || exit 1
     fi
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
@@ -136,6 +140,9 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     if [ -z "${WINMAC_MSC_LIB:-}" ]; then
         if [ -f /usr/local/lib/libmetalirconverter.dylib ] && file -bL /usr/local/lib/libmetalirconverter.dylib 2>/dev/null | head -n 1 | grep -q 'arm64'; then
             export WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
+        elif [ -f "$REPO/target/wine-arm64/lib/external/libmetalirconverter.dylib" ]; then
+            # The one of the Game Porting Toolkit, which tools/macos/install-arm64.sh takes from the player's .dmg.
+            export WINMAC_MSC_LIB="$REPO/target/wine-arm64/lib/external/libmetalirconverter.dylib"
         else
             for _cx_app in "/Applications/CrossOver Preview.app" "${HOME:+$HOME/Applications/CrossOver Preview.app}"; do
                 [ -n "$_cx_app" ] || continue

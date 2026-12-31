@@ -14,9 +14,28 @@ If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command t
 
 ---
 
-## Quick start (guided setup)
+## Ready-built (recommended)
 
-If you use `WinMac.app`, open **Setup → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Settings → Speed and memory → Wine runtime** once installed.
+In `WinMac.app`, open **Setup → Native ARM64 Wine** and choose **Install**. It takes a few minutes and 4 GB, and needs no Homebrew, no Xcode tools and no compiler. What you need first:
+
+- macOS 27 or newer, and the engine (**Setup → Install the engine**), whose `winmac.exe` it uses.
+- Apple's [Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) 4.0, beta 4 or newer, as the unopened `.dmg` in `~/Downloads`. Its `CrossArchitecture.framework` translates the game, and its Metal Shader Converter is universal, so Apple's separate converter package is not needed. If that package is installed, it is used.
+
+From the command line:
+
+```sh
+tools/macos/install-arm64.sh
+```
+
+It downloads the package of this version from the release, checks it, adds Apple's files from your `.dmg` and the signed loader (`tools/macos/fetch-arm64-loader.sh`), and starts it once before the old one is given up. A Wine that you built yourself is only replaced with `--replace`, and is kept as `target/arm64-built-from-source`. The maintainer packs it with `tools/macos/package-arm64.sh`.
+
+The package comes without `winmac.exe` for ARM64EC, which is linked with Microsoft's SDK: the engine's x86-64 one runs, translated by CrossArchitecture. A build from source, below, has the ARM64EC one.
+
+---
+
+## Build it from source (guided setup)
+
+If you use `WinMac.app`, open **Setup → Native ARM64 Wine → Build it from source instead** for the guided checklist.
 
 From the command line, run the guided setup script from the top of the repository:
 
