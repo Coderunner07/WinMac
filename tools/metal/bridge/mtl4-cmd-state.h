@@ -334,6 +334,15 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     uint32_t cur_gen = is_disp
         ? m4q_epoch(M4Q_SCREEN)
         : m4q_epoch(M4Q_MAIN);
+    fm_failed(residency, &residency_lock);
+    // Neither counts for what follows, but the log says that they were: a fault may have victims alone, and then nobody of ours made it.
+    const long told_as = mtl4_iogpu_err_code(err, 0);
+    if ((qgen != 0 && qgen < cur_gen) || told_as == 5) {
+        static _Atomic int quiet;
+        const int so_far = atomic_fetch_add(&quiet, 1) + 1;
+        if (so_far <= 64) fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed %s (iogpu=%ld, %d of these so far)\n", where ?: "?", serial,
+                                  told_as == 5 ? "as the victim of another order's fault" : "on a queue that was given up already", told_as, so_far);
+    }
     if (qgen != 0 && qgen < cur_gen) return 0;
     uint32_t arm_gen = qgen ? qgen : cur_gen;
     long code = (long)err.code;

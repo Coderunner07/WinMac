@@ -572,6 +572,7 @@ static void commit_took(u64 began, const char *where)
     drained_adds = drained_removes = 0; drained_bytes = 0;
 }
 #include "residency-defer.h"
+#include "fault-map.h"
 // Called with residency_lock held: applies the pending changes to the set.
 static void drain_pending_residency(void)
 {
@@ -592,6 +593,7 @@ static void drain_pending_residency(void)
 // Takes `allocation` out of the residency set (or out of the pending adds).
 static void unresident(id<MTLAllocation> allocation)
 {
+    fm_leaves(allocation);
     if (res_queue_on()) {
         os_unfair_lock_lock(&pend_lock);
         if ([pend_add containsObject:allocation]) {
