@@ -27,9 +27,13 @@ typedef unsigned long long u64;
 - (void)addPresentedHandler:(void (^)(id))h { told = [h copy]; }
 - (double)presentedTime { return at; }
 @end
+@interface Row : NSObject { @public NSMutableArray *gives; } @end
+@implementation Row
+- (id)nextDrawable { id d = gives.firstObject; if (d) [gives removeObjectAtIndex:0]; return d; }
+@end
 static void shows(Fake *f, double at) { f->at = at; f->told(f); }
 static Fake *fake(Piece *p) { Fake *f = [Fake new]; f.texture = p; return f; }
-static void anew(void) { wr_seen = wr_odd = 0; wr_straight = wr_wholes = 0; memset(wr_ring, 0, sizeof wr_ring); wr_nr = 0; memset(&wr_all, 0, sizeof wr_all); }
+static void anew(void) { wr_deaf = 0; wr_seen = wr_odd = 0; wr_straight = wr_wholes = 0; memset(wr_ring, 0, sizeof wr_ring); wr_nr = 0; memset(&wr_all, 0, sizeof wr_all); }
 static void numbers(void)
 {
     Piece *p[3] = { [Piece new], [Piece new], [Piece new] };
@@ -56,6 +60,18 @@ static void numbers(void)
     shows(f[0], 1.000); shows(f[1], 0); wr_begins(nr[3], 1.015); wr_begins(nr[4], 1.001);
     IS(!wr_all.n); shows(f[2], 1.020);
     IS(wr_all.n == 1 && wr_all.stood == 1 && NEAR(wr_all.most, .005));
+    // macOS drops all behind the first, and the window gives the first one's piece: the screen has that still. Another one is asked for, and that is free.
+    anew();
+    for (int i = 0; i < 3; i++) { f[i] = fake(p[i]); wr_goes((id)f[i]); }
+    shows(f[0], 1.0);
+    Row *window = [Row new];
+    window->gives = [@[ fake(p[0]), fake(p[1]) ] mutableCopy];
+    IS([(id)wr_next((id)window) texture] == p[0], "those behind it may show yet");
+    shows(f[1], 0); shows(f[2], 0);
+    window->gives = [@[ fake(p[0]), fake(p[1]) ] mutableCopy];
+    IS([(id)wr_next((id)window) texture] == p[1] && !window->gives.count && wr_all.others == 1);
+    window->gives = [@[ fake(p[2]) ] mutableCopy];
+    IS([(id)wr_next((id)window) texture] == p[2] && wr_all.others == 1);
     // The way: whole steps, then half ones, then whole ones for long enough. Two changes; the picture drawn to too soon beside the first of them is told as such, the one in the middle of the long whole ones is not.
     anew();
     double t = 5;
@@ -78,6 +94,10 @@ static void numbers(void)
     IS(wr_waits((id)fake([Piece new]), .01) == 0 && wr_waits((id)fake(p[0]), 0) == 0 && wr_all.held == 1);
     const double lost = wr_waits((id)fake(p[1]), 0);
     IS(lost >= WR_LOST && lost < WR_LOST + .006, "%.4f", lost);
+    // Three in a row where macOS tells nothing, as for a window that is covered: then nobody waits any more, until it does
+    IS(wr_waits((id)fake(p[1]), 0) >= WR_LOST && wr_waits((id)fake(p[1]), 0) >= WR_LOST && wr_waits((id)fake(p[1]), 0) == 0);
+    Fake *const any = fake([Piece new]);
+    wr_goes((id)any); shows(any, 0);
     // Told in the middle of the wait
     Fake *const third = f[2];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5000000), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ shows(third, wr_now()); });
@@ -239,6 +259,7 @@ static void screen(double seconds, int only)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
+        setenv("WINMAC_WINDOW_HOLD", "1", 1);
         numbers();
         if (argc > 1) screen(argc > 2 ? atof(argv[2]) : 3, getenv("TEST_WAY") ? atoi(getenv("TEST_WAY")) : -1);
         return 0;

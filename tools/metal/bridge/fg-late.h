@@ -253,7 +253,7 @@ static void fl_copies(WinMacLate *l)
 {
     if (fl_passes(l)) return;
     const double asked = fl_clock();
-    id<CAMetalDrawable> const d = fl_kept ?: [layer nextDrawable];
+    id<CAMetalDrawable> const d = fl_kept ?: wr_next(layer);
     fl_kept = nil;
     // The window gives one back as soon as it is its turn, and that may be before the screen is done with it.
     if (d && wr_hold() >= 0) wr_waits(d, wr_hold());
@@ -336,7 +336,7 @@ static void *fl_thread(void *none)
         pthread_mutex_lock(&fl_lock);
         const int ahead = fl_ahead && !fl_due.count;
         pthread_mutex_unlock(&fl_lock);
-        if (ahead && !fl_kept) fl_kept = [layer nextDrawable];
+        if (ahead && !fl_kept) fl_kept = wr_next(layer);
         [l isOver];
     }
     return NULL;

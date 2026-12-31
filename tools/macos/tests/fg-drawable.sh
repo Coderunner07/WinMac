@@ -26,6 +26,7 @@ OBJC
     cat <<'OBJC'
 static void rs_got_drawables(id made, uint64_t held) { (void)made; assert(held == 32); }
 static void gg_back(double at) { (void)at; } // gpu-gaps.h
+static id<CAMetalDrawable> wr_next(id of) { return [of nextDrawable]; } // window-reuse.h
 static void gg_ends(const char *what, double from) { (void)what; (void)from; }
 static void al_got(uint64_t frame, uint64_t called, uint64_t got) { assert(got == called + 32); } // anti-lag-glue.h
 int main(int argc, char **argv) {

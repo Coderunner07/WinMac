@@ -595,7 +595,7 @@ static int rs_presenting(int mine, int want)
     rs_onto = nil;                          // what the last one did not need is nobody's any more
     rs_two = -1;
     const BOOL makes = rs_makes(&rs_choice), late = mine && makes && fl_asked() && fl_ready();
-    if (late && !rs_late) { rs_late = YES; rn_anew(); }
+    if (late && !rs_late) { wr_drains(); rs_late = YES; rn_anew(); }
     if (!mine && rs_late) { fl_drain(); rs_late = NO; rn_anew(); }      // a picture that is recorded: Metal 3 draws it, and only to the window's own
     if (rs_lined || rs_late) {
         if (makes && late == rs_late) rs_leaving = 0;

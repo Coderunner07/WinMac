@@ -252,7 +252,7 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
             for (int i = 0; i < count; i++) @autoreleasepool {
                 BOOL real = i == count - 1;
                 if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) continue;
-                id<CAMetalDrawable> d = [layer nextDrawable];
+                id<CAMetalDrawable> d = wr_next(layer);
                 if (!d) break; // hidden or minimised: a second has gone by
                 os_unfair_lock_lock(&fg3_hand);
                 if (atomic_load(&fg3_turn) != turn) { os_unfair_lock_unlock(&fg3_hand); break; } // the ordinary way has taken over

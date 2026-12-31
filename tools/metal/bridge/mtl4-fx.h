@@ -1539,7 +1539,8 @@ static BOOL present_mtl4_body_impl(
     qg_tell(QG_MAIN, q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
     // So is a picture of Redstone's, and one that comes behind it while the line still has something to show.
-    const int in_turn = present_when_done() || rs.ours || rs_busy();
+    // With WINMAC_WINDOW_HOLD both wait for the screen as well, on a line of their own (window-reuse.h).
+    const int by_line = present_when_done() || rs.ours || rs_busy(), holds = !by_line && set3 < 0 && wr_hold() >= 0, in_turn = by_line || holds;
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^leave_made)(void) = nil; // or this, when it is not shown after all
     void (^show_soon)(id<MTL4CommandQueue>) = nil, (^leave_soon)(void) = nil; // the same of one that waits for no network
@@ -1751,7 +1752,7 @@ static BOOL present_mtl4_body_impl(
             if (of_window) { idrawn = fp_watches(); iput = wr_goes(made); }
             [to commit:&cb_i4 count:1 options:iopts];
             if (of_window) [to signalDrawable:made];
-            const double when = made_when > 0 ? made_when : made && in_turn && !timed ? on_step_show(made, frame_id) : 0;
+            const double when = made_when > 0 ? made_when : made && by_line && !timed ? on_step_show(made, frame_id) : 0;
             void (^const names)(void) = ^{
                 if (when > 0) [made presentAtTime:when];
                 else [made present];
@@ -2001,6 +2002,19 @@ static BOOL present_mtl4_body_impl(
             rs.job->real = real;
             rl_send(present_line(), rs.job);
         }
+    } else if (holds) {
+        void (^const hands)(void (^)(id<MTL4CommandQueue>)) = ^(void (^what)(id<MTL4CommandQueue>)) {
+            pthread_mutex_lock(&m4q_screen_commit);
+            id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue; // as it is now: a fault may have replaced it since
+            [to waitForEvent:mtl4_xev value:handoff_val];
+            what(to);
+            pthread_mutex_unlock(&m4q_screen_commit);
+        };
+        wr_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), drawable_interp, show_made ? ^{ hands(show_made); } : nil, drawable, ^{
+            rdisp_gen = m4q_epoch(M4Q_SCREEN);
+            real_commit_ns = now_ns();
+            hands(show);
+        });
     } else if (in_turn) {
         present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
             // The queue as it is now: a fault may have replaced it since.
