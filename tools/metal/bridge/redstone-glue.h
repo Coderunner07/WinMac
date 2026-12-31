@@ -349,7 +349,7 @@ Tested tested(const std::string &files)
         id said = [all isKindOfClass:NSDictionary.class] ? all[@"tested"] : nil;
         if (![said isKindOfClass:NSDictionary.class]) return { 0, false };
         id ms = said[@"paced"];
-        return { [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 ? [ms doubleValue] * 1e-3 : 0, [said[@"share"] isEqual:@YES] };
+        return { [ms isKindOfClass:NSNumber.class] && [ms doubleValue] > 0 ? [ms doubleValue] * 1e-3 : 0, [said[@"share"] isEqual:@YES] != NO };
     }
 }
 void open_engine(Pictures &with)
