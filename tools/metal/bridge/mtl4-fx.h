@@ -612,7 +612,7 @@ static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
     id<MTLTexture> depth, id<MTLTexture> mv, float sx, float sy, float fov, BOOL reverse,
-    BOOL reset, NSMutableArray *fg_retain, BOOL settle, BOOL layered) API_AVAILABLE(macos(26.0))
+    BOOL reset, NSMutableArray *fg_retain, BOOL settle, BOOL layered, u64 frame_id) API_AVAILABLE(macos(26.0))
 {
     id<MTLTexture> dst2 = fg_project_second;
     fg_project_second = nil;
@@ -620,7 +620,7 @@ static BOOL fg_project_encode_mtl4(
     fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
     MTLPixelFormat fmt = dst ? dst.pixelFormat : MTLPixelFormatInvalid;
-    if (!fg_project_color_format(fmt)) return NO;
+    if (!fg_project_color_format(fmt)) { fg_flow_invalidate(); return NO; }
     MTLTextureUsage read = MTLTextureUsageShaderRead;
     if (!cb_fg4 || !at_c || !ubuf || !isfinite(fov) || fov < 5.0f || fov > 150.0f
         || !fg_project_size(w, h, outW, outH)
@@ -635,9 +635,9 @@ static BOOL fg_project_encode_mtl4(
         || !fg_project_match(mv, mv.pixelFormat, w, h, read)
         || (dst2 && (!settle || !fg_project_thirds() || dst2 == dst || dst2 == current || dst2 == previous || dst2 == ui
                      || !fg_project_match(dst2, fmt, outW, outH, read | MTLTextureUsageShaderWrite))))
-        return NO;
-    if (!fg_project_init(device, depth, mv) || (settle && !fg_flow_init(outW, outH, w * h))) return NO;
-    if (dst2 && !fg_settle_third_pso[layered]) return NO;
+        { fg_flow_invalidate(); return NO; }
+    if (!fg_project_init(device, depth, mv) || (settle && !fg_flow_init(outW, outH, w * h))) { fg_flow_invalidate(); return NO; }
+    if (dst2 && !fg_settle_third_pso[layered]) { fg_flow_invalidate(); return NO; }
     mtl4_fg_project_sync_residency();
 
     valid = valid && fg_project_previous.w == w && fg_project_previous.h == h
@@ -654,10 +654,11 @@ static BOOL fg_project_encode_mtl4(
     };
 
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
-    if (!ce) return NO;
+    if (!ce) { fg_flow_invalidate(); return NO; }
     [ce waitForFence:mtl4_fence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
     if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
-    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+    BOOL post_fault = atomic_exchange(&mtl4_post_fault_bar, 0) != 0;
+    if (mtl4_need_queue_bar || post_fault) {
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageBlit | MTLStageDispatch)
                   visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
         mtl4_need_queue_bar = 0;
@@ -698,10 +699,12 @@ static BOOL fg_project_encode_mtl4(
         const float to[2] = { sx, sy };
         const float back = 0.5f + args.shift;
         fg_flow_encode(ce, at_c, current, previous, mv, mtl4_pres_push(ubuf, uused, to, sizeof(to), fg_retain, NULL),
-                       mtl4_pres_push(ubuf, uused, &back, sizeof(back), fg_retain, NULL), layered, beside);
+                       mtl4_pres_push(ubuf, uused, &back, sizeof(back), fg_retain, NULL), layered, frame_id,
+                       valid && !post_fault, beside);
         bind();
         [at_c setAddress:fg_flow_around.gpuAddress atIndex:0];
     } else {
+        fg_flow_invalidate();
         camera();
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                     visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1074,6 +1077,7 @@ static BOOL present_mtl4_body_impl(
                 fg_prev_split = split;
                 if (!prev_matches || !itex) {
                     fg_project_ready = fg_was_projected = NO;
+                    fg_flow_invalidate();
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                         out_w, out_h, src.pixelFormat, col_u, nil);
@@ -1105,6 +1109,7 @@ static BOOL present_mtl4_body_impl(
                     int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
                     int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                     if (skip_interp) {
+                        fg_flow_invalidate();
                         fg_seed_dst = fg_prev_color;
                         fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
@@ -1217,8 +1222,9 @@ static BOOL present_mtl4_body_impl(
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
-                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, layered);
+                                mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, layered, frame_id);
                             fg_project_second = nil;
+                            if (!projected || !settle) fg_flow_invalidate();
                             BOOL repeated = !projected && split && !mfx_split;
                             fg_split_refused((split && !mfx_split) && !reset_fg && !risky, projected);
                             fg_made_note(projected ? FG_MADE_HERE : repeated ? FG_MADE_REPEATED : FG_MADE_METALFX);
@@ -1328,6 +1334,7 @@ static BOOL present_mtl4_body_impl(
                                 (void)fg_retain;
                                 mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
+                                    fg_flow_note_fault();
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     mtl4_note_fault_gen("present_fg", frame_id, fg_qgen, fb.error);
                                 } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
@@ -1409,6 +1416,7 @@ static BOOL present_mtl4_body_impl(
     // Not after WINMAC_METALFX_FG_HITCH_SKIP's shorter hold: that frame was made and the history is the picture shown.
     if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
         fg_drop_projection();
+        fg_flow_invalidate();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;
     }
