@@ -2926,8 +2926,16 @@ fn rewrap_contiguous_unwired<'a>(
 /// if no unwired range still overlaps `[start, start + len)`.
 /// Must be called outside `WRAPS` and `pages::OWNERS`.
 pub(crate) fn ensure_unwired_for_pages(start: u64, len: u64) -> bool {
-    if len == 0 || UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
-        UNWIRED_RETRY_COVERED.store(false, Ordering::Release);
+    if len == 0 {
+        return true;
+    }
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) == 0 {
+        if UNWIRED_RETRY_COVERED.load(Ordering::Acquire) {
+            let unwired = UNWIRED_WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            if unwired.is_empty() {
+                UNWIRED_RETRY_COVERED.store(false, Ordering::Release);
+            }
+        }
         return true;
     }
     let ranges = {

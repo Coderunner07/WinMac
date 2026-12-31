@@ -730,12 +730,11 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
     // Materialize any deferred/unwired wraps intersecting this buffer before
-    // locking `OWNERS` (lock order: `WRAPS` -> `OWNERS`), keeping coverage
-    // retryable if restoration fails, then recheck after publishing `COVERED`
-    // to close races with concurrent `defer_step`.
-    if !super::memory::ensure_unwired_for_pages(start, len) {
-        return;
-    }
+    // locking `OWNERS` (lock order: `WRAPS` -> `OWNERS`). Publish coverage even
+    // if a trailing step fails restoration so successfully wrapped steps stay
+    // usable and any subsequent `translate` restore patches the page table;
+    // record a covered-page retry whenever restoration was incomplete.
+    let pre_ok = super::memory::ensure_unwired_for_pages(start, len);
     let newly_covered = {
         let mut o = owners();
         if o.named.insert((start, len)) {
@@ -745,7 +744,9 @@ pub(crate) fn name_buffer(start: u64, len: u64) {
             false
         }
     };
-    if newly_covered {
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed();
+    } else if newly_covered {
         std::sync::atomic::fence(Ordering::SeqCst);
         if !super::memory::ensure_unwired_for_pages(start, len) {
             super::memory::note_covered_unwired_retry_needed();
@@ -782,9 +783,7 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     let first = address & !(WINDOW - 1);
     let end = address.saturating_add(len.max(1)).min(TOP);
     let span = end.saturating_sub(first).next_multiple_of(WINDOW);
-    if !super::memory::ensure_unwired_for_pages(first, span) {
-        return;
-    }
+    let pre_ok = super::memory::ensure_unwired_for_pages(first, span);
     let newly_covered = {
         let mut o = owners();
         let mut any = false;
@@ -798,7 +797,9 @@ pub(crate) fn name_holding(address: u64, len: u64) {
         }
         any
     };
-    if newly_covered {
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed();
+    } else if newly_covered {
         std::sync::atomic::fence(Ordering::SeqCst);
         if !super::memory::ensure_unwired_for_pages(first, span) {
             super::memory::note_covered_unwired_retry_needed();
