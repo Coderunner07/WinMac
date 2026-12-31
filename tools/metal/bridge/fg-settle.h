@@ -16,10 +16,12 @@ static _Atomic u64 fg_flow_fault_seq;
 static u64 fg_flow_prev_fault_seq;
 static u64 fg_flow_prev_logged_faults;
 static uint32_t fg_flow_prev_qgen;
+#define FG_FLOW_HAS_LUMA_REUSE 1
 static u64 fg_flow_cur_frame;
 static u64 fg_flow_cur_logged_faults;
 static uint32_t fg_flow_cur_qgen;
 static BOOL fg_flow_cur_armed;
+__attribute__((unused)) static u64 fg_flow_luma_reuse_hits;
 
 static void fg_flow_note_fault(void)
 {
@@ -139,7 +141,11 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
     }
     NSUInteger w = outW / fg_flow_div(), h = outH / fg_flow_div();
     if (fg_flow_w == w && fg_flow_h == h && fg_flow_ow == outW && fg_flow_oh == outH && fg_flow_cells == cells) return YES;
+    // Preserve the current frame's armed state across texture (re)allocation while
+    // dropping any cached previous-frame pyramid from the old size.
+    BOOL was_armed = fg_flow_cur_armed;
     fg_flow_release();
+    fg_flow_cur_armed = was_armed;
     BOOL ok = YES;
     for (int i = 0; i < 2; i++) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:YES];
@@ -212,6 +218,7 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
         && logged_faults == fg_flow_prev_logged_faults
         && qgen == fg_flow_prev_qgen;
     if (reuse) {
+        fg_flow_luma_reuse_hits++;
         id<MTLTexture> tmp = fg_flow_pic[0];
         fg_flow_pic[0] = fg_flow_pic[1];
         fg_flow_pic[1] = tmp;
