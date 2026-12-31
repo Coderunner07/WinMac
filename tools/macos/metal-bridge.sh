@@ -407,6 +407,7 @@ static int ct_on(void)
 // WINMAC_ANTI_LAG: the title looks at the controller later.
 #include "anti-lag.h"
 #include "anti-lag-glue.h"
+#include "gpu-gaps.h"
 #include "fg-spacing.h"
 
 static FGSpacing spacing;
@@ -1252,6 +1253,7 @@ static int mfx_fg_env;
 #include "redstone-choice.h"
 static struct rs_choice rs_choice = RS_CHOICE_INIT;
 static int rs_there;                 // its files are there and this Mac can run them
+static _Atomic int rs_missing;       // it was asked for, and they are not
 static _Atomic int rs_gap;           // a picture of the title's was not shown: the next one does not follow on the last
 static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
@@ -1385,6 +1387,7 @@ static void mfx_fg_init_once(void)
     if (!redstone_asked()) return;
     // Of the two asked for at once, this one. Without its files, or without the Metal 4 presenter, MetalFX makes the pictures all the same.
     mfx_fg_env = rs_there ? 3 : 1;
+    atomic_store(&rs_missing, !rs_there);
     mfx_fg_enabled = mfx_fg_ok;
     if (rs_there && mfx_fg_ok) {
         rs_choose(&rs_choice, 1);
@@ -1715,10 +1718,12 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         middle, 1 the top left corner, 2 the middle of the top), `inset` pixels in from the edges there.
 //   op 1: place `slot` shows nothing.
 //   op 2: option `slot` becomes `value`; `value` returns what it is now and `ok` whether this Mac has it.
-//         0: MetalFX frame interpolation (0 off, 1 on, 2 as WINMAC_METALFX_FG says);
+//         0: the pictures in between (0 none, 1 MetalFX's, 3 AMD Redstone's, 2 as WINMAC_METALFX_FG and WINMAC_REDSTONE_FG say);
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//   op 3: changes nothing; `value` returns who really makes the pictures in between, and why (fg-maker.h).
+#include "fg-maker.h"
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -1766,6 +1771,7 @@ static NTSTATUS panel(void *p)
             mfx_fg_init();
             // 0 off, 1 MetalFX, 2 what the environment says, 3 AMD Redstone. The answer is what it is then.
             int want = a->value == 2 ? mfx_fg_env : a->value == 3 && !rs_there ? 1 : (int)a->value;
+            atomic_store(&rs_missing, !rs_there && (a->value == 3 || (a->value == 2 && redstone_asked())));
             pthread_mutex_lock(&submit_lock);
             int was = mfx_fg_enabled, was_redstone = rs_choice.wanted;
             mfx_fg_enabled = want && mfx_fg_ok;
@@ -1801,6 +1807,10 @@ static NTSTATUS panel(void *p)
         } else if (a->op == 2 && a->slot == 4) {
             a->value = al_turn(a->value >= 2 ? -1 : (int)a->value) != 0;
             a->ok = 1;
+        } else if (a->op == 3) {
+            mfx_fg_init();
+            a->value = fg_maker();
+            a->ok = mfx_fg_ok;
         }
     }
     return 0;
@@ -2212,6 +2222,7 @@ static NTSTATUS present(void *p)
         u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
         id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
+        gg_back((asked + a->waited_ns) * 1e-9);
         u64 real_ns = asked + a->waited_ns - before_real;
         al_got(a->frame, asked, asked + a->waited_ns);
         if (!late) rs_got_drawables(drawable_interp, a->waited_ns);

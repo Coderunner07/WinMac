@@ -25,6 +25,9 @@ struct redstone_take redstone_take_args(uint32_t w, uint32_t h, float mv_sx, flo
 // 1 ready for pictures of this format and size, 0 being made in the background, -1 refused (`why`).
 int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h, char *why, size_t room);
 
+// Whether its files have steps for this size at all. 0: they have not, and that is what redstone_ready refused. 1 as well while nobody knows yet.
+int redstone_has_size(uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h);
+
 // The list of whole wires below: this many at most.
 enum { REDSTONE_WIRES = 131072, REDSTONE_WIRES_BYTES = 16 + REDSTONE_WIRES * 8 };
 struct redstone_picture {

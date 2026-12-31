@@ -15,6 +15,7 @@
 struct rs_size { uint64_t format, w, h, in_w, in_h; };      // a picture: what it is kept in, shown and rendered at
 enum { RS_METALFX = 1, RS_REDSTONE = 2 };
 enum { RS_WELL, RS_TOO_LATE, RS_WAS_LOST };                 // how a picture went
+enum { RS_IS_PREPARED, RS_IS_AT_IT, RS_IS_REFUSED, RS_IS_RESTING, RS_IS_GIVEN_UP };      // how things stand with Redstone, for the menu (fg-maker.h)
 enum { RS_BACK = 8, RS_ROW = 5, RS_LOOKS = 60, RS_MANY = 20, RS_LOSSES = 3 };
 #define RS_REST 5.0
 #define RS_LONGEST 300.0
@@ -22,7 +23,8 @@ struct rs_choice {
     os_unfair_lock lock;
     int wanted;                         // the player chose it
     int makes;                          // who makes the next one
-    int waits, refused, back;           // it is being made; it refused `no_of`; how often it got the pictures back from MetalFX
+    int stands;                         // and why
+    int waits, refused, back, made;     // it is being made; it refused `no_of`; how often it got the pictures back behind that; it had them already
     struct rs_size no_of;
     uint64_t looks; int row, losses;    // which of the last ones were late, how many in a row; how many were refused, or lost by the GPU
     double again, rests, since;         // when to try once more (0: it is not resting), how long that break was, since when it goes
@@ -45,24 +47,31 @@ static int rs_next(struct rs_choice *c, double now, struct rs_size of, int ready
     os_unfair_lock_lock(&c->lock);
     const int before = c->makes;
     int makes = RS_METALFX;
-    if (!c->wanted || c->losses >= RS_LOSSES || now < c->again) { }
+    if (!c->wanted) { }
+    else if (c->losses >= RS_LOSSES) c->stands = RS_IS_GIVEN_UP;
+    else if (now < c->again) c->stands = RS_IS_RESTING;
     else if (ready < 0) {
         if (!c->refused || memcmp(&c->no_of, &of, sizeof of))
             snprintf(line, room, "MetalFX makes the pictures in between in place of AMD Redstone: %s", why);
         c->refused = 1;
         c->no_of = of;
+        c->stands = RS_IS_REFUSED;
     } else if (!ready) {
+        c->stands = RS_IS_PREPARED;
         if (!c->waits++) snprintf(line, room, "MetalFX makes the pictures in between until AMD Redstone is ready");
     } else if (before == RS_REDSTONE) makes = RS_REDSTONE;
     else if (c->back < RS_BACK) {
         makes = RS_REDSTONE;
-        snprintf(line, room, "AMD Redstone makes the pictures in between%s", c->back || c->again > 0 ? " again" : "");
-        c->back += !(c->again > 0);
+        snprintf(line, room, "AMD Redstone makes the pictures in between%s", c->made || c->again > 0 ? " again" : "");
+        c->made = 1;
+        c->back += c->refused;                      // being made anew, as behind a film without HDR, is no reason to leave it be
+        c->refused = 0;
         c->again = 0;
         c->since = now;
         c->looks = 0;
         c->row = 0;
-    }
+    } else c->stands = RS_IS_GIVEN_UP;
+    if (makes == RS_REDSTONE) c->stands = RS_IS_AT_IT;
     c->makes = makes;
     os_unfair_lock_unlock(&c->lock);
     return makes;
@@ -74,6 +83,7 @@ static void rs_went(struct rs_choice *c, double now, int how, char *line, size_t
     os_unfair_lock_lock(&c->lock);
     if (how == RS_WAS_LOST && ++c->losses >= RS_LOSSES) {
         c->makes = RS_METALFX;
+        c->stands = RS_IS_GIVEN_UP;
         snprintf(line, room, "MetalFX makes the pictures in between from here on: %d of AMD Redstone were refused or lost", c->losses);
     } else if (how != RS_WAS_LOST && c->makes == RS_REDSTONE) {
         c->looks = (c->looks << 1 | (how == RS_TOO_LATE)) & ((1ull << RS_LOOKS) - 1);
@@ -84,6 +94,7 @@ static void rs_went(struct rs_choice *c, double now, int how, char *line, size_t
             c->rests = c->rests > 0 ? (2 * c->rests < RS_LONGEST ? 2 * c->rests : RS_LONGEST) : RS_REST;
             c->again = now + c->rests;
             c->makes = RS_METALFX;
+            c->stands = RS_IS_RESTING;
             snprintf(line, room, "MetalFX makes the pictures in between for %.0f s: %d of the last %d of AMD Redstone came too late", c->rests, many, RS_LOOKS);
         }
     }
@@ -95,4 +106,11 @@ static int rs_makes(struct rs_choice *c)
     const int makes = c->wanted && c->makes == RS_REDSTONE;
     os_unfair_lock_unlock(&c->lock);
     return makes;
+}
+static int rs_stands(struct rs_choice *c)
+{
+    os_unfair_lock_lock(&c->lock);
+    const int stands = c->stands;
+    os_unfair_lock_unlock(&c->lock);
+    return stands;
 }

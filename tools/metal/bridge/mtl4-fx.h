@@ -1015,10 +1015,10 @@ static BOOL present_mtl4_body_impl(
     struct rs_turn rs = {0};
     const int snap_kind = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
     if (rs_choice.wanted && mfx_fg_enabled && snap_kind) {
-        const int ready = rs_decide(src, fg_snap_w, fg_snap_h);
+        const int ready = rs_decide(src, fg_snap_w, fg_snap_h, a->pq != 0);
         if (snap_kind == 2) {
             atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
-            if (ready && pipeline && !rs_leaving && rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, split, layered, frame_id, q4)) {
+            if (ready && pipeline && !rs_leaving && rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, split, layered, a->pq != 0, frame_id, q4)) {
                 fg_snap_w = fg_snap_h = 0;
                 rs.asks = YES;
             }
@@ -1029,7 +1029,7 @@ static BOOL present_mtl4_body_impl(
         // to its own texture again before that. And MetalFX has no turn yet: its way has waits between the queues, which must not meet the line.
         atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
         rs_taken = src && pipeline ? rs_place_soon() : -1;
-        if (rs_taken >= 0) rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, NO, NO, frame_id, q4);
+        if (rs_taken >= 0) rs_keep(&rs, src, a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, NO, NO, a->pq != 0, frame_id, q4);
     }
     if (rs.ours) {
         present_src = rs.real;

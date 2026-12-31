@@ -416,6 +416,11 @@ extern "C" struct redstone_take redstone_take_args(uint32_t w, uint32_t h, float
     return a;
 }
 
+extern "C" int redstone_has_size(uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h)
+{
+    return !shown_read.load(std::memory_order_acquire) || !shown_not.empty() || shown.makes(w, h, in_w, in_h);
+}
+
 extern "C" int redstone_ready(MTLPixelFormat format, uint64_t w, uint64_t h, uint64_t in_w, uint64_t in_h, char *why, size_t room)
 {
     make_programs();

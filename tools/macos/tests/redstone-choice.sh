@@ -18,26 +18,30 @@ int main(void)
     // Not chosen: MetalFX, and not a word.
     assert(NEXT(1, hd, 1) == RS_METALFX && !line[0] && !rs_makes(&c));
     rs_choose(&c, 1);
+    assert(rs_stands(&c) == RS_IS_PREPARED);        // before the first picture as well
     // MetalFX until it is ready, said once.
     assert(NEXT(2, hd, 0) == RS_METALFX && strstr(line, "until AMD Redstone is ready"));
     assert(NEXT(3, hd, 0) == RS_METALFX && !line[0]);
-    assert(NEXT(4, hd, 1) == RS_REDSTONE && strstr(line, "AMD Redstone makes") && !strstr(line, "again") && rs_makes(&c));
+    assert(NEXT(4, hd, 1) == RS_REDSTONE && strstr(line, "AMD Redstone makes") && !strstr(line, "again") && rs_makes(&c) && rs_stands(&c) == RS_IS_AT_IT);
     assert(NEXT(5, hd, 1) == RS_REDSTONE && !line[0]);
     // Another size it has no steps for: MetalFX at once, said once a size; and it gets the pictures back.
-    assert(NEXT(6, odd, -1) == RS_METALFX && strstr(line, "no steps for it"));
+    assert(NEXT(6, odd, -1) == RS_METALFX && strstr(line, "no steps for it") && rs_stands(&c) == RS_IS_REFUSED);
     assert(NEXT(7, odd, -1) == RS_METALFX && !line[0]);
     assert(NEXT(8, hd, 1) == RS_REDSTONE && strstr(line, "again"));
     // To and fro: MetalFX keeps them in the end.
     int got = 0;
     for (int i = 0; i < 30; i++) { NEXT(10 + i, odd, -1); got += NEXT(10.5 + i, hd, 1) == RS_REDSTONE; }
-    assert(got == RS_BACK - 2 && !rs_makes(&c));
+    assert(got == RS_BACK - 1 && !rs_makes(&c) && rs_stands(&c) == RS_IS_GIVEN_UP);
+    // Made anew again and again, as with films without HDR between: that never costs it the pictures.
+    rs_choose(&c, 0); rs_choose(&c, 1);
+    for (int i = 0; i < 40; i++) { assert(NEXT(60 + i, hd, 0) == RS_METALFX); assert(NEXT(60.5 + i, hd, 1) == RS_REDSTONE); }
     // Chosen anew, late ones: single ones do nothing, five in a row give it a rest, twice as long when it comes again soon.
     rs_choose(&c, 0); rs_choose(&c, 1);
     assert(NEXT(100, hd, 1) == RS_REDSTONE);
     for (int i = 0; i < 200; i++) { WENT(100 + i * 0.03, i % 10 ? RS_WELL : RS_TOO_LATE); assert(!line[0]); }
     for (int i = 0; i < 4; i++) { WENT(107, RS_TOO_LATE); assert(!line[0]); }
     WENT(107, RS_TOO_LATE);
-    assert(strstr(line, "for 5 s") && !rs_makes(&c) && NEXT(111, hd, 1) == RS_METALFX && !line[0]);
+    assert(strstr(line, "for 5 s") && !rs_makes(&c) && rs_stands(&c) == RS_IS_RESTING && NEXT(111, hd, 1) == RS_METALFX && !line[0]);
     assert(NEXT(112.1, hd, 1) == RS_REDSTONE && strstr(line, "again"));
     for (int i = 0; i < 5; i++) WENT(113, RS_TOO_LATE);
     assert(strstr(line, "for 10 s") && NEXT(122, hd, 1) == RS_METALFX && NEXT(123.1, hd, 1) == RS_REDSTONE);
@@ -55,7 +59,7 @@ int main(void)
     WENT(501, RS_WAS_LOST); WENT(502, RS_WAS_LOST);
     assert(!line[0] && rs_makes(&c));
     WENT(503, RS_WAS_LOST);
-    assert(strstr(line, "from here on") && !rs_makes(&c) && NEXT(900, hd, 1) == RS_METALFX);
+    assert(strstr(line, "from here on") && !rs_makes(&c) && rs_stands(&c) == RS_IS_GIVEN_UP && NEXT(900, hd, 1) == RS_METALFX);
     rs_choose(&c, 1);                   // the same choice once more changes nothing
     assert(NEXT(901, hd, 1) == RS_METALFX);
     puts("redstone-choice: PASS");

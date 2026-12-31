@@ -25,6 +25,59 @@ pub enum Live {
     AntiLag = 4,
 }
 
+/// Who really makes the pictures in between, as the bridge says (tools/metal/bridge/fg-maker.h has the same
+/// numbers). From `Prepares` to `Cannot` AMD Redstone was chosen and MetalFX makes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FrameMaker {
+    Nobody,
+    MetalFx,
+    Redstone,
+    RedstoneNeural,
+    Prepares,
+    LacksSize,
+    Rests,
+    GivenUp,
+    Missing,
+    Cannot,
+    /// Frame generation is on, and nobody made a picture for a while.
+    NotNow,
+}
+
+impl FrameMaker {
+    pub const ALL: [FrameMaker; 11] = {
+        use FrameMaker::*;
+        [Nobody, MetalFx, Redstone, RedstoneNeural, Prepares, LacksSize, Rests, GivenUp, Missing, Cannot, NotNow]
+    };
+}
+
+/// The bridge's last word on that, [`NONE`] before the first.
+static MAKER: AtomicU32 = AtomicU32::new(NONE);
+/// The settings menu is open: it shows the answer, so the bridge is asked again and again.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+/// Presents between two such questions.
+const LOOK: u64 = 10;
+
+/// Who makes the pictures in between, while the menu is open ([`watch`]); `None` while nobody knows.
+pub fn frame_maker() -> Option<FrameMaker> {
+    FrameMaker::ALL.get(MAKER.load(Ordering::Acquire) as usize).copied()
+}
+
+/// The settings menu opens or closes.
+pub fn watch(open: bool) {
+    WATCHED.store(open, Ordering::Release);
+}
+
+/// Whether the bridge is to be asked at the present of `frame`.
+pub(crate) fn asks_maker(frame: u64) -> bool {
+    WATCHED.load(Ordering::Acquire) && frame % LOOK == 0
+}
+
+/// The bridge's answer; one that does not know the question says no to it.
+pub(crate) fn maker_answered(value: u64, ok: bool) {
+    MAKER.store(if ok { value as u32 } else { NONE }, Ordering::Release);
+}
+
 const OPTIONS: usize = 5;
 /// Nothing asked, or nothing answered yet.
 const NONE: u32 = u32::MAX;
@@ -131,5 +184,23 @@ mod tests {
         assert_eq!(state(Live::FrameGeneration), Some((1, true)));
         assert_eq!(state(Live::PresentFilter), Some((1, false)));
         assert_eq!(state(Live::FrameCounter), None);
+    }
+
+    #[test]
+    fn the_maker_is_asked_for_only_while_the_menu_is_open() {
+        assert!(!asks_maker(0) && frame_maker().is_none());
+        watch(true);
+        assert!(asks_maker(0) && !asks_maker(1) && asks_maker(LOOK));
+        for (number, maker) in FrameMaker::ALL.into_iter().enumerate() {
+            assert_eq!(maker as usize, number);
+            maker_answered(number as u64, true);
+            assert_eq!(frame_maker(), Some(maker));
+        }
+        maker_answered(FrameMaker::ALL.len() as u64, true);
+        assert_eq!(frame_maker(), None);
+        maker_answered(2, false);
+        assert_eq!(frame_maker(), None);
+        watch(false);
+        assert!(!asks_maker(0));
     }
 }

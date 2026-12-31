@@ -90,9 +90,13 @@ static int stub_takes(const struct redstone_picture *p, char *why, size_t room)
 }
 int redstone_asked(void) { const char *e = getenv("WINMAC_REDSTONE_FG"); return e && !strcmp(e, "1"); }
 int redstone_there(id<MTLDevice> d, char *why, size_t room) { (void)d; (void)why; (void)room; return 1; }
+static int stub_no_size;            // it has no steps for any size
+int redstone_has_size(uint64_t w, uint64_t h, uint64_t iw, uint64_t ih) { (void)w; (void)h; (void)iw; (void)ih; return !stub_no_size; }
 int redstone_ready(MTLPixelFormat f, uint64_t w, uint64_t h, uint64_t iw, uint64_t ih, char *why, size_t room)
 {
-    (void)f; (void)w; (void)h; (void)iw; (void)ih;
+    (void)w; (void)h; (void)iw; (void)ih;
+    // As the real one (redstone-net.h).
+    if (f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatRGBA16Float) { snprintf(why, room, "pictures of this format are not made"); return -1; }
     if (stub.ready < 0) snprintf(why, room, "the test wants it");
     return stub.ready;
 }

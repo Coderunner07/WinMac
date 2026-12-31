@@ -86,7 +86,7 @@ static void rn_gives(void *who, int act)
         const BOOL well = done.status == MTLCommandBufferStatusCompleted;
         a->from[act] = done.GPUStartTime;
         a->to[act] = done.GPUEndTime;
-        rs_spent(done);
+        rs_spent(done, act == 1 ? "Redstone, act 2" : "Redstone, act 3");
         atomic_store(&a->back[act], well ? 1 : -1);
         dispatch_semaphore_signal(a->came);
         rn_part(a);

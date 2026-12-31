@@ -12,6 +12,10 @@
 //                                              of moving edges. The network does both itself, from the same depth and motion
 //   the HUD in the title's picture (fg-ui-split.h, fg-scene.h)          the network only sees the scene. rs_lay puts the HUD on top of the
 //                                              made picture as it is, so that it is neither smeared nor moved; in HDR10 by the HUD's own cover
+//   HDR10                                      the network takes no pictures of 10 bits. Such a one is kept in 16 (rs_kept), its PQ codes as
+//                                              they are: steps of PQ are as even to the eye as those of sRGB, which light is not. The made one
+//                                              is in codes as well, the title's own is shown from its copy, and both go to the window by the
+//                                              same programs: a difference in brightness would flicker with every picture
 //   the HUD in a plane of its own (a->overlay)                          never in what the network sees, and drawn over both pictures
 //   the HUD's own motion (fg-overlay.h)                                 off: it lives in the settle step's order. Both pictures show the same HUD
 //   spacing, on-step                           only with WINMAC_FG_LATE=0 and on the GPU's own way. Else every picture has times of its own
@@ -40,7 +44,7 @@ static int rs_two = -1;                     // so many the plan wants (rp_two)
 static u64 rs_held;                         // how long the title waited for all that, ns
 static int rs_taken = -1;                   // the place with this picture's depth and motion, from the upscale to the present
 static int rs_before = -1;                  // the place of the picture before
-static BOOL rs_before_apart;                // that one has no HUD
+static BOOL rs_before_apart, rs_before_pq;  // that one has no HUD; and holds the PQ codes of HDR10
 static int rs_anew = 1;                     // the network's history starts afresh
 static unsigned rs_chain;                   // counts those starts (redstone-line.h)
 static id<MTLCommandQueue> rs_queue;
@@ -60,6 +64,7 @@ struct rs_turn {
     struct { __unsafe_unretained id<MTLTexture> t; __unsafe_unretained id<CAMetalDrawable> to; u64 number; double at; } made[PLAN_MOST];    // `number`: rs_event has it when that one is done; `at`: when it is to show, 0: at once
     BOOL quick;                             // the first of them is done with the network's first act
     double real_at, gap;                    // when the title's own is to show; 0: `gap` behind the made one, or at once without one
+    BOOL pq;                                // PQ codes and not those of sRGB
     BOOL apart, covered;                    // the network sees no HUD; and its cover is known
     WinMacRedHold *hold;                    // whoever draws from these textures keeps it
     WinMacRedJob *job;                      // nil: no order goes to the network, and the title's own is shown alone
@@ -74,10 +79,11 @@ static id<MTLTexture> rs_ensure(struct rs_texture *x, NSUInteger w, NSUInteger h
 static void rs_say(const char *line) { if (line[0]) fprintf(stderr, "winmac_metal: %s\n", line); }
 
 // An order of the network's is over: what it cost, or what is told of an error. On a thread of Metal's.
-static void rs_spent(id<MTLCommandBuffer> done)
+static void rs_spent(id<MTLCommandBuffer> done, const char *what)
 {
     const BOOL well = done.status == MTLCommandBufferStatusCompleted;
     const double from = done.GPUStartTime, to = done.GPUEndTime;
+    gg_note(what, done.kernelStartTime, from, to);      // when macOS took it up, which is right behind the hand-over
     if (well) { if (gpu_word && to > from && to - from < 60) atomic_fetch_add(gpu_word, (u64)((to - from) * 1e9)); return; }
     if (error_word) atomic_fetch_add(error_word, 1);
     note_present_error(done.error);
@@ -89,9 +95,13 @@ static void rs_spent(id<MTLCommandBuffer> done)
 
 #include "fg-redstone-neural.h"
 
-// The title's HUD on top of the made picture, for one whose network only saw the scene. With its cover: what of the scene shines through a
-// pixel is taken from the made picture. Without: a little of the HUD (film grain, the soft edge of a letter) is added, much of it (the
-// map, an icon) is shown as it is.
+// The title's HUD on top of the made picture, for one whose network only saw the scene. All of the HUD is the one of the title's next picture,
+// and so is what is seen through it: a panel that lets the scene through also blurs it, and a piece of the made scene, sharp and at another
+// place, stands out there. So a pixel at which the title's picture differs from its scene at all is the title's own, as in the settle step
+// (fg-settle-source.h). How much it differs says nothing: a light panel over a white line is almost the line.
+//
+// Where a panel happens to have just the colour of the scene behind it, for a few pixels, those around it tell: the most of them are the HUD's.
+// With the HUD's cover (HDR10, fg-scene.h) nothing has to be guessed. Only its faint ends, a shadow under a letter, go with the made scene.
 // Its program is made in the background when it is first asked for. nil: not yet.
 static id<MTLComputePipelineState> rs_lay_program(void)
 {
@@ -102,17 +112,35 @@ static id<MTLComputePipelineState> rs_lay_program(void)
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:
             @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"static bool hud(texture2d<float, access::read> scene, texture2d<float, access::read> whole, int2 p, float least) {\n"
+            @"    uint2 q = uint2(clamp(p, int2(0), int2(scene.get_width(), scene.get_height()) - 1));\n"
+            @"    return any(abs(whole.read(q).rgb - scene.read(q).rgb) > least);\n"
+            @"}\n"
+            @"constant int2 around[8] = { int2(4, 0), int2(-4, 0), int2(0, 4), int2(0, -4), int2(3, 3), int2(-3, 3), int2(3, -3), int2(-3, -3) };\n"
             @"kernel void rs_lay(texture2d<float, access::read> made [[texture(0)]], texture2d<float, access::read> scene [[texture(1)]],\n"
             @"    texture2d<float, access::read> whole [[texture(2)]], texture2d<float, access::read> cover [[texture(3)]],\n"
-            @"    texture2d<float, access::write> to [[texture(4)]], constant uint &covered [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
-            @"    float3 m = made.read(p).rgb, b = scene.read(p).rgb, w = whole.read(p).rgb, over = w - b;\n"
-            @"    float3 c;\n"
-            @"    if (covered) c = saturate(w + (m - b) * (1.0f - cover.read(p).r));\n"
-            @"    else {\n"
-            @"        float much = max(abs(over.r), max(abs(over.g), abs(over.b)));\n"
-            @"        c = mix(saturate(m + over), w, smoothstep(0.05f, 0.15f, much));\n"
+            @"    texture2d<float, access::write> to [[texture(4)]], constant uint &covered [[buffer(0)]], constant float &least [[buffer(1)]],\n"
+            @"    uint2 p [[thread_position_in_grid]], uint2 group [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]],\n"
+            @"    threadgroup atomic_uint &some [[threadgroup(0)]]) {\n"
+            @"    float3 m = made.read(p).rgb, b = scene.read(p).rgb, w = whole.read(p).rgb;\n"
+            @"    if (covered) {\n"
+            @"        float c = cover.read(p).r;\n"
+            @"        to.write(float4(mix(saturate(w + (m - b) * (1.0f - c)), w, smoothstep(0.02f, 0.10f, c)), 1), p);\n"
+            @"        return;\n"
             @"    }\n"
-            @"    to.write(float4(c, 1), p);\n"
+            // Most of a picture is far from any HUD: that is told once for each 8 x 8 pixels.
+            @"    if (i == 0) atomic_store_explicit(&some, 0u, memory_order_relaxed);\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    bool own = any(abs(w - b) > least);\n"
+            @"    if (own) atomic_store_explicit(&some, 1u, memory_order_relaxed);\n"
+            @"    if (i < 8) { if (hud(scene, whole, int2(group * 8 + 4) + around[i] * 3, least)) atomic_store_explicit(&some, 1u, memory_order_relaxed); }\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    if (!own && atomic_load_explicit(&some, memory_order_relaxed)) {\n"
+            @"        uint near = 0, far = 0;\n"
+            @"        for (uint k = 0; k < 8; k++) { near += hud(scene, whole, int2(p) + around[k], least); far += hud(scene, whole, int2(p) + around[k] * 3, least); }\n"
+            @"        own = near > 5 || far > 5;\n"
+            @"    }\n"
+            @"    to.write(float4(own ? w : m, 1), p);\n"
             @"}\n" options:nil error:&e];
         id<MTLFunction> f = [lib newFunctionWithName:@"rs_lay"];
         pso = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
@@ -147,13 +175,47 @@ static void rs_forget(void)
     rs_anew = 1;
 }
 
+static BOOL rs_ten(MTLPixelFormat format) { return format == MTLPixelFormatRGB10A2Unorm || format == MTLPixelFormatBGR10A2Unorm; }
+// What a picture is kept in and made in: its own format, 16 bits for one of 10. A code of 10 bits comes back from there as it was.
+static MTLPixelFormat rs_kept(MTLPixelFormat format) { return rs_ten(format) ? MTLPixelFormatRGBA16Float : format; }
+// The program for that copy, made in the background when the first such picture comes. nil: not yet, or it cannot be made (then `*never`).
+static id<MTLComputePipelineState> rs_codes_program(BOOL *never)
+{
+    static id<MTLComputePipelineState> pso;
+    static _Atomic int there;                       // 1 it is, -1 it never will be
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"kernel void rs_codes(texture2d<float, access::read> from [[texture(0)]], texture2d<float, access::write> to [[texture(1)]],\n"
+            @"    uint2 p [[thread_position_in_grid]]) { to.write(float4(from.read(p).rgb, 1), p); }\n" options:nil error:&e];
+        id<MTLFunction> f = [lib newFunctionWithName:@"rs_codes"];
+        pso = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
+        if (!pso) fprintf(stderr, "winmac_metal: AMD Redstone: the program that keeps HDR10 pictures was not made: %s\n", e.localizedDescription.UTF8String ?: "?");
+        atomic_store(&there, pso ? 1 : -1);
+    }); });
+    const int is = atomic_load(&there);
+    if (never) *never = is < 0;
+    return is > 0 ? pso : nil;
+}
+
 // With every picture that has depth and motion, whoever's: who makes the next one. 1: Redstone is ready for this size.
-static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h)
+static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, BOOL pq)
 {
     char why[400] = "", line[600];
     if (!src || !in_w || !in_h) return 0;
-    const struct rs_size of = { src.pixelFormat, src.width, src.height, in_w, in_h };
-    const int ready = redstone_ready(src.pixelFormat, of.w, of.h, in_w, in_h, why, sizeof why);
+    const struct rs_size of = { rs_kept(src.pixelFormat), src.width, src.height, in_w, in_h };
+    int ready = redstone_ready((MTLPixelFormat)of.format, of.w, of.h, in_w, in_h, why, sizeof why);
+    if (rs_ten(src.pixelFormat)) {
+        BOOL never = NO;
+        if (!pq) { ready = -1; snprintf(why, sizeof why, "a picture of 10 bits that is not HDR10"); }      // the network takes 16 bits for PQ codes
+        else if (!rs_codes_program(&never) && ready >= 0) {
+            ready = never ? -1 : 0;
+            if (never) snprintf(why, sizeof why, "HDR10 pictures cannot be kept (see the line before)");
+        }
+    }
+    if (ready < 0) atomic_store(&rs_lacks_size, !redstone_has_size(of.w, of.h, in_w, in_h));
     rs_next(&rs_choice, rl_now(), of, ready, why, line, sizeof line);
     rs_say(line);
     return ready > 0;
@@ -170,7 +232,7 @@ static void rs_swap(struct rs_texture *x, id<MTLTexture> __strong *t, u64 *w, u6
 
 // The title's picture (and its HUD) goes into the place, on the title's queue. All that is shown of it comes from there: the title may
 // have to wait for nobody. `split`: fg_curr_color has the scene without the HUD, `layered`: and fg_scene_cover the HUD's cover.
-static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overlay, BOOL split, BOOL layered, u64 frame_id,
+static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overlay, BOOL split, BOOL layered, BOOL pq, u64 frame_id,
                     id<MTL4CommandQueue> q4) API_AVAILABLE(macos(26.0))
 {
     const int at = rs_taken;
@@ -180,13 +242,20 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     NSMutableArray *keep = [NSMutableArray new];
     const NSUInteger w = src.width, h = src.height;
     if (split && (fg_curr_color.width != w || fg_curr_color.height != h || fg_curr_color.pixelFormat != src.pixelFormat)) split = NO;
+    // Ten bits into sixteen: that is drawn and not copied, the scene without its HUD as well.
+    const MTLPixelFormat format = rs_kept(src.pixelFormat);
+    id<MTLComputePipelineState> const codes = format != src.pixelFormat ? rs_codes_program(NULL) : nil;
+    if (format != src.pixelFormat && (!codes || !(src.usage & MTLTextureUsageShaderRead))) return NO;
     if (split) {
         // Written ahead of the HUD on the title's queue. The place gets it, and the next one goes where the last user of this place is through.
-        rs_swap(&p->color, &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage);
+        if (!codes) rs_swap(&p->color, &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage);
         t->covered = layered && fg_scene_cover.width == w && fg_scene_cover.height == h;
         if (t->covered) rs_swap(&p->cover, &fg_scene_cover, &fg_scene_cw, &fg_scene_ch, &fg_scene_cfmt, &fg_scene_cusage);
     }
-    id<MTLTexture> to = rs_ensure(split ? &p->whole : &p->color, w, h, src.pixelFormat, MTLTextureUsageShaderRead, keep);
+    const MTLTextureUsage usage = MTLTextureUsageShaderRead | (codes ? MTLTextureUsageShaderWrite : 0);
+    id<MTLTexture> to = rs_ensure(split ? &p->whole : &p->color, w, h, format, usage, keep);
+    id<MTLTexture> scene = codes && split ? rs_ensure(&p->color, w, h, format, usage, keep) : nil;
+    if (codes && split && !scene) return NO;
     id<MTLTexture> over = overlay ? rs_ensure(&p->overlay, overlay.width, overlay.height, overlay.pixelFormat, MTLTextureUsageShaderRead, keep) : nil;
     if (!to || (overlay && !over)) return NO;
     const int slot = (int)(mtl4_pres_idx++ & (MTL4_PRES_RING - 1));
@@ -201,17 +270,28 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     [alloc reset];
     [cb beginCommandBufferWithAllocator:alloc];
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-    [ce waitForFence:mtl4_fence beforeEncoderStages:MTLStageBlit];
-    if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:MTLStageBlit];
+    const MTLStages stages = MTLStageBlit | (codes ? MTLStageDispatch : 0);
+    [ce waitForFence:mtl4_fence beforeEncoderStages:stages];
+    if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:stages];
     if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
-        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:stages visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
         mtl4_need_queue_bar = 0;
     }
-    [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+    if (codes) {
+        id<MTL4ArgumentTable> const at_c = (id<MTL4ArgumentTable>)mtl4_at_pres_c;
+        [ce setComputePipelineState:codes];
+        [ce setArgumentTable:at_c];
+        for (int i = 0; i < (scene ? 2 : 1); i++) {
+            [at_c setTexture:(i ? fg_curr_color : src).gpuResourceID atIndex:0];
+            [at_c setTexture:(i ? scene : to).gpuResourceID atIndex:1];
+            [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
+        if (scene) [keep addObject:fg_curr_color];
+    } else [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
               toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     if (over) [ce copyFromTexture:overlay sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(over.width, over.height, 1)
                         toTexture:over destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [ce updateFence:mtl4_fence afterEncoderStages:MTLStageBlit];
+    [ce updateFence:mtl4_fence afterEncoderStages:stages];
     [ce endEncoding];
     mtl4_rfence_armed = 0;
     mtl4_last_was_render = 0;
@@ -244,6 +324,7 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     t->place = at;
     t->hold = [WinMacRedHold now:at before:-1 out:-1];
     t->apart = split;
+    t->pq = pq;
     t->real = to;
     t->overlay = over;
     return YES;
@@ -260,7 +341,11 @@ static void rs_lay(id<MTLCommandBuffer> cb, id<MTLFence> fence_, const struct rs
     [e setTexture:covered ? p->cover.t : p->color.t atIndex:3];
     [e setTexture:to atIndex:4];
     const uint32_t c = covered;
+    // Half a step of the title's own format: 8 bits, or the 10 of HDR10 kept in 16.
+    const float least = to.pixelFormat == MTLPixelFormatRGBA16Float ? 0.5f / 1023 : 0.5f / 255;
     [e setBytes:&c length:sizeof c atIndex:0];
+    [e setBytes:&least length:sizeof least atIndex:1];
+    [e setThreadgroupMemoryLength:16 atIndex:0];
     [e dispatchThreads:MTLSizeMake(to.width, to.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [e updateFence:fence_];
     [e endEncoding];
@@ -315,10 +400,11 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
 {
     const struct rs_place *p = &rs_places[t->place];
     const int before = rs_before;
-    const BOOL was_apart = rs_before_apart;
+    const BOOL was_apart = rs_before_apart, was_pq = rs_before_pq;
     NSArray *const onto = rs_onto;
     rs_before = t->place;
     rs_before_apart = t->apart;
+    rs_before_pq = t->pq;
     if (!atomic_exchange(&fg_prev_ready, 1) || atomic_exchange(&rs_gap, 0)) rs_anew = 1;
     const u64 now = now_ns();
     const double since = fg_prev_time_ns && now > fg_prev_time_ns ? (double)(now - fg_prev_time_ns) * 1e-9 : 1.0;
@@ -331,8 +417,8 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     if (!rs_event) rs_event = [device newSharedEvent];
     t->hold = [WinMacRedHold now:t->place before:-1 out:-1];
     t->out = rl_out_free();
-    // One with its HUD and one without are no pair, and neither are two of different sizes.
-    if (before < 0 || !onto.count || was_apart != t->apart || !rs_alike(p, &rs_places[before]) || t->out < 0 || !rs_queue || !rs_event) { rs_anew = 1; return; }
+    // One with its HUD and one without are no pair, and neither are two of different sizes, or one in codes of PQ and one in those of sRGB.
+    if (before < 0 || !onto.count || was_apart != t->apart || was_pq != t->pq || !rs_alike(p, &rs_places[before]) || t->out < 0 || !rs_queue || !rs_event) { rs_anew = 1; return; }
     const NSUInteger w = p->color.t.width, h = p->color.t.height;
     const MTLPixelFormat format = p->color.t.pixelFormat;
     NSMutableArray *keep = [NSMutableArray new];
@@ -356,6 +442,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     WinMacRedAhead *a = rn_takes() ? [WinMacRedAhead new] : nil;
     int made = a ? redstone_ahead(cb, &r, &a->way, why, sizeof why) : redstone_make(cb, &r, why, sizeof why);
     if (made < 1) a = nil;
+    if (made > 0) atomic_store(&rs_by_neural, a != nil);
     id<MTLFence> last = own;                            // behind the network's last step
     if (a) {
         for (int i = 0; i < 2; i++) a->acts[i] = [rs_queue commandBuffer];
@@ -463,7 +550,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
         const BOOL well = done.status == MTLCommandBufferStatusCompleted;
         const double from = done.GPUStartTime, to = done.GPUEndTime;
         al_pair_over(1, frame_id, from, to, well);
-        rs_spent(done);
+        rs_spent(done, a ? "Redstone, act 1" : "Redstone");
         if (soon) soon(well ? to : 0);
         if (a) {
             a->from[0] = from;
