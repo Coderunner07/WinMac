@@ -214,12 +214,20 @@ static double rn_alone(double gap)
     return rn_shows += 0.85 * rn_pace;
 }
 // The plan of a pair that goes this way. What it knows is until when a picture is done; and one that is later than that is still in time until the title's own is due.
+// WINMAC_FG_EARLY=1: the first of several made pictures may be shown before the networks have worked on it, by the title's own motion alone. It shows sooner then. Off: where the camera turns by a car, that motion lies
+// about what is on the road, and marks on it show twice and torn (seen in the game).
+static int rn_early(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_FG_EARLY"); on = e && strcmp(e, "1") == 0; }
+    return on;
+}
 static double rn_added;                         // what it added to when it expects the picture to be done (rt_adds). The presenting thread's
 static int rn_plan(FGPair *pair, u64 frame, u64 called, u64 held, int fresh)
 {
     os_unfair_lock_lock(&rp_lock);
     const int row = pair->many > 1;
-    const double half = rn_pace / (row ? pair->many + 1 : 2), room = fmax(0, half - rp_plan.least) + (row ? 0.5 * PLAN_OWN : 0), first = row ? rn_front : 0;
+    const double half = rn_pace / (row ? pair->many + 1 : 2), room = fmax(0, half - rp_plan.least) + (row ? 0.5 * PLAN_OWN : 0), first = row && rn_early() ? rn_front : 0;
     os_unfair_lock_unlock(&rp_lock);
     const double most = 0.9 * rn_pace;              // of the time behind the first act. The window holds nobody up, so it is only to be over before the next one
     rn_added = rt_adds(&rn_turn);
