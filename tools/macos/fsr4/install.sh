@@ -51,7 +51,11 @@ xcrun metal --version >/dev/null 2>&1 || { echo "fsr4: Xcode's Metal toolchain i
 # compiler (the ready-built engine comes without developer tools), the engine's copy is taken.
 ready_dll="$repo/target/metal/x86_64-windows/winmac_metal.dll"
 if [ ! -x "$cc" ] && [ -s "$ready_dll" ]; then cc=none; fi
-if [ "$cc" != none ] && [ ! -x "$cc" ] && [ ! -x "$arm64_cc" ]; then
+# The same for the ready-built ARM64 Wine (tools/macos/install-arm64.sh).
+ready_arm64="$repo/target/metal-arm64/aarch64-windows/winmac_metal.dll"
+if [ ! -x "$arm64_cc" ] && [ -s "$ready_arm64" ] && [ -f "$repo/target/wine-arm64/winmac-arm64.json" ]; then arm64_cc=none; fi
+has_arm64() { [ "$arm64_cc" = none ] || [ -x "$arm64_cc" ]; }
+if [ "$cc" != none ] && [ ! -x "$cc" ] && ! has_arm64; then
     echo "fsr4: no Windows compiler at $cc: run ./setup.sh or tools/macos/setup-arm64.sh first (or set WINDOWS_CC)" >&2
     exit 1
 fi
@@ -148,7 +152,7 @@ fi
 cd "$repo"
 passed=0
 smoke_arch=x86_64
-if [ "$cc" != none ] && [ ! -x "$cc" ] && [ -x "$arm64_cc" ]; then smoke_arch=arm64; fi
+if [ "$cc" != none ] && [ ! -x "$cc" ] && has_arm64; then smoke_arch=arm64; fi
 for mode in $modes; do
     log=$repo/target/fsr4-smoke-$mode.log
     if WINMAC_BRIDGE_ARCH="$smoke_arch" WINMAC_FSR4_ROOT="$root" WINMAC_FSR4=1 WINMAC_FSR4_MODE="$mode" sh "$here/smoke.sh" >/dev/null 2>"$log"; then
@@ -178,8 +182,9 @@ echo "fsr4: measuring FSR 4 on this chip (M1 to M4 only, a few seconds)"
 WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$root" sh "$here/tune.sh" "$ways" >"$repo/target/fsr4-tune.log" 2>&1 ||
     echo "fsr4: that did not work (target/fsr4-tune.log); FSR 4 computes as it comes" >&2
 if [ -s "$ways" ] && [ -d "$repo/target/metal-fsr4" ]; then cp -f "$ways" "$repo/target/metal-fsr4/fsr4-ways.json"; fi
-if [ -x "$arm64_cc" ] && { [ -d "$repo/target/metal-arm64" ] || [ -x "$repo/target/wine-arm64/bin/wine" ] || [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine" ]; }; then
+if has_arm64 && { [ -d "$repo/target/metal-arm64" ] || [ -x "$repo/target/wine-arm64/bin/wine" ] || [ -x "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine" ]; }; then
     WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-arm64-fsr4" "$arm64_cc"
+    if [ "$arm64_cc" = none ]; then cp -f "$ready_arm64" "$repo/target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll"; fi
     printf '%s\n' "$root" > "$repo/target/metal-arm64-fsr4/fsr4-root"
     [ ! -s "$ways" ] || cp -f "$ways" "$repo/target/metal-arm64-fsr4/fsr4-ways.json"
 fi

@@ -20,6 +20,14 @@ try | grep -q "no Windows compiler" || { echo "FAIL: no word about the missing c
 mkdir -p "$root/target/metal/x86_64-windows"
 echo x > "$root/target/metal/x86_64-windows/winmac_metal.dll"
 try | grep -q "must be an absolute path" || { echo "FAIL: a ready-built engine still needs a compiler"; exit 1; }
+# So has the ready-built ARM64 Wine, and only that one: a bridge built here comes with its compiler.
+mv "$root/target/metal" "$tmp/metal"
+mkdir -p "$root/target/metal-arm64/aarch64-windows" "$root/target/wine-arm64"
+echo x > "$root/target/metal-arm64/aarch64-windows/winmac_metal.dll"
+try | grep -q "no Windows compiler" || { echo "FAIL: a bridge built here was taken for a ready-built one"; exit 1; }
+echo '{}' > "$root/target/wine-arm64/winmac-arm64.json"
+try | grep -q "must be an absolute path" || { echo "FAIL: a ready-built ARM64 Wine still needs a compiler"; exit 1; }
+mv "$tmp/metal" "$root/target/metal"
 # Where the release goes: an empty folder is as good as none, one that holds something else is refused before the download.
 into() { env -i HOME="$tmp/home" PATH="$tmp/bin:/usr/bin:/bin:/usr/sbin:/sbin" WINMAC_FSR4_ROOT="$tmp/$1" \
     sh "$root/tools/macos/fsr4/install.sh" >"$tmp/said" 2>&1 || true; }
