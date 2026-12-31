@@ -185,6 +185,7 @@ static void mtl4_fx_init(void)
 {
     if (!device) return;
     fm_others = mtl4_fx_others;
+    wr_more = tp_line;
     const char *e = getenv("WINMAC_MTL4_FX");
     if (e && !strcmp(e, "0")) return;
     if (@available(macOS 26.0, *)) {
@@ -1539,7 +1540,8 @@ static BOOL present_mtl4_body_impl(
     qg_tell(QG_MAIN, q4, mtl4_xev, handoff_val);
     // With frame generation its two presents are handed over together.
     // So is a picture of Redstone's, and one that comes behind it while the line still has something to show.
-    const int in_turn = present_when_done() || rs.ours || rs_busy();
+    // With WINMAC_WINDOW_HOLD both wait for the screen as well, on a line of their own (window-reuse.h).
+    const int by_line = present_when_done() || rs.ours || rs_busy(), holds = !by_line && set3 < 0 && wr_hold() >= 0, in_turn = by_line || holds;
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^leave_made)(void) = nil; // or this, when it is not shown after all
     void (^show_soon)(id<MTL4CommandQueue>) = nil, (^leave_soon)(void) = nil; // the same of one that waits for no network
@@ -1708,11 +1710,13 @@ static BOOL present_mtl4_body_impl(
         id<CAMetalDrawable> made = rs.ours ? rs.made[made_i].to : drawable_interp;
         const BOOL of_window = made && !fl_is(made);
         __block WinMacDrawn *idrawn = nil; // failed-pictures.h
+        __block u64 iput = 0; // window-reuse.h
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
             NSError *const wrong = FP_ERROR(fb);
             fl_is_drawn(made, !wrong);
             if (of_window) fp_drawn(idrawn, !wrong);
+            wr_begins(iput, wrong ? 0 : fb.GPUStartTime);
             fg3_written(writes, wrong != nil);
             al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !wrong);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
@@ -1746,10 +1750,10 @@ static BOOL present_mtl4_body_impl(
             if (of_window) [to waitForDrawable:made];
             al_sends(frame_id, 0);
             if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
-            if (of_window) idrawn = fp_watches();
+            if (of_window) { idrawn = fp_watches(); iput = wr_goes(made); }
             [to commit:&cb_i4 count:1 options:iopts];
             if (of_window) [to signalDrawable:made];
-            const double when = made_when > 0 ? made_when : made && in_turn && !timed ? on_step_show(made, frame_id) : 0;
+            const double when = made_when > 0 ? made_when : made && by_line && !timed ? on_step_show(made, frame_id) : 0;
             void (^const names)(void) = ^{
                 if (when > 0) [made presentAtTime:when];
                 else [made present];
@@ -1921,11 +1925,14 @@ static BOOL present_mtl4_body_impl(
     const int first_order = rs_late && fl_first();
     const BOOL to_window = drawable && !fl_is(drawable);
     __block WinMacDrawn *rdrawn = nil;
+    __block u64 rput = 0, title_nr = 0;
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         NSError *const wrong = FP_ERROR(fb);
         fl_is_drawn(drawable, !wrong);
         if (to_window) fp_drawn(rdrawn, !wrong);
+        wr_begins(rput, wrong ? 0 : fb.GPUStartTime);
+        if (title_nr) tp_reads(title_nr, wrong ? 0 : fb.GPUEndTime);
         if (first_order) fl_begun(fb.GPUStartTime);
         if (bare_ends) bare_ends(fb.GPUStartTime, wrong ? 0 : fb.GPUEndTime);
         defer_unresident_drain(real_defer_unres);
@@ -1951,6 +1958,12 @@ static BOOL present_mtl4_body_impl(
     u64 disp_done = ++mtl4_disp_val;
     // The next picture of Redstone's has places of its own that nobody reads any more, so the title's queue waits for nothing (redstone-line.h).
     if (!rs.ours) mtl4_disp_done_val = disp_done;
+    // The window reads the title's own texture, and nothing had the title's queue wait for that (title-pictures.h). With MetalFX it does, ahead of the next pair.
+    if (src) {
+        const int direct = !rs.ours && present_src == src;
+        const u64 needs = tp_presents((u64)(uintptr_t)(__bridge void *)src, disp_done, direct, &title_nr);
+        if (needs && tp_guards() && !fg_disp_ready && set3 < 0) qg_wait(QG_MAIN, q4, mtl4_disp_ev, needs);
+    }
     // Redstone's pictures may have their times, and what comes behind one may not overtake it (fg-redstone-neural.h).
     const double real_when = rs.n || rs.real_at > 0 ? rs.real_at : set3 < 0 && rs_choice.wanted && !fg_paced_real ? rn_alone(0.004) : 0;
     __block BOOL alone = NO; // the made picture that was to go ahead of it did not
@@ -1958,7 +1971,7 @@ static BOOL present_mtl4_body_impl(
         if (to_window) [to waitForDrawable:drawable];
         al_sends(frame_id, 1);
         if (drawable && al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
-        if (to_window) rdrawn = fp_watches();
+        if (to_window) { rdrawn = fp_watches(); rput = wr_goes(drawable); }
         [to commit:&cb_r4 count:1 options:ropts];
         if (to_window) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
@@ -1997,6 +2010,19 @@ static BOOL present_mtl4_body_impl(
             rs.job->real = real;
             rl_send(present_line(), rs.job);
         }
+    } else if (holds) {
+        void (^const hands)(void (^)(id<MTL4CommandQueue>)) = ^(void (^what)(id<MTL4CommandQueue>)) {
+            pthread_mutex_lock(&m4q_screen_commit);
+            id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue; // as it is now: a fault may have replaced it since
+            [to waitForEvent:mtl4_xev value:handoff_val];
+            what(to);
+            pthread_mutex_unlock(&m4q_screen_commit);
+        };
+        wr_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), drawable_interp, show_made ? ^{ hands(show_made); } : nil, drawable, ^{
+            rdisp_gen = m4q_epoch(M4Q_SCREEN);
+            real_commit_ns = now_ns();
+            hands(show);
+        });
     } else if (in_turn) {
         present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
             // The queue as it is now: a fault may have replaced it since.

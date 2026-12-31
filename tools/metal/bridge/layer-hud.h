@@ -79,6 +79,10 @@ static NTSTATUS make_layer(void *p)
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                // WINMAC_WINDOW_PLAIN=1: the window's pictures lie in memory as they are and not compressed. For one that is
+                // drawn to while the screen still reads it (window-reuse.h): what is torn then cannot be misread as well.
+                const char *plain = getenv("WINMAC_WINDOW_PLAIN");
+                if (plain && strcmp(plain, "1") == 0) layer.framebufferOnly = NO;
                 NSView *metal = (__bridge NSView *)metal_view;
                 if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
 #if defined(__aarch64__)

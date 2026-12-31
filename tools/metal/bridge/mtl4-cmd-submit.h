@@ -702,10 +702,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     uint32_t _mid_qgen = m4q_epoch(M4Q_MAIN); \
     MTL4CommitOptions *_mopts = [MTL4CommitOptions new]; \
     u64 _mid_commit_ns = now_ns(); \
-    const u64 _mid_al = al_part(); \
+    const u64 _mid_al = al_part(), _mid_tp = atomic_load(&tp_presented); \
     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
         al_part_over(_mid_al, fb.GPUStartTime, fb.GPUEndTime, !fb.error); \
         rn_works(fb.GPUStartTime, fb.GPUEndTime); \
+        tp_works(_mid_tp, fb.GPUStartTime); \
         atomic_fetch_sub(&cb_inflight, 1); \
         mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
         atomic_store(&cb_last_done_ns, now_ns()); \
@@ -3933,10 +3934,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         uint32_t cb_qgen = m4q_epoch(M4Q_MAIN);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
         u64 end_commit_ns = now_ns();
-        const u64 end_al = al_part();
+        const u64 end_al = al_part(), end_tp = atomic_load(&tp_presented);
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             al_part_over(end_al, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
             rn_works(fb.GPUStartTime, fb.GPUEndTime);
+            tp_works(end_tp, fb.GPUStartTime);
             atomic_fetch_sub(&cb_inflight, 1);
             mtl4_slow_note("submit", end_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             atomic_store(&cb_last_done_ns, now_ns());

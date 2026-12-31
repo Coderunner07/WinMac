@@ -12,6 +12,7 @@
 #pragma once
 #include "fg-triple-clock.h"
 #include "command-errors.h"
+#include "window-reuse.h"
 
 enum { FG3_SETS = 2 };
 // The GPU's writes to a set for one frame. The display's event cannot say that they were made: the recovery of a queue
@@ -251,11 +252,13 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
             for (int i = 0; i < count; i++) @autoreleasepool {
                 BOOL real = i == count - 1;
                 if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) continue;
-                id<CAMetalDrawable> d = [layer nextDrawable];
+                id<CAMetalDrawable> d = wr_next(layer);
                 if (!d) break; // hidden or minimised: a second has gone by
                 os_unfair_lock_lock(&fg3_hand);
                 if (atomic_load(&fg3_turn) != turn) { os_unfair_lock_unlock(&fg3_hand); break; } // the ordinary way has taken over
                 if (!real && fg3_stale(CACurrentMediaTime(), due[i], dt, count)) { os_unfair_lock_unlock(&fg3_hand); continue; } // (the wait for it was too long)
+                if (wr_hold() >= 0) wr_waits(d, wr_hold());
+                const u64 put = wr_goes(d);
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[0].texture = d.texture;
                 pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -270,6 +273,7 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 fg3_writes(writes); // (a copy holds the textures as a write does)
                 [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                     fg3_written(writes, NO);
+                    wr_begins(put, done.error ? 0 : done.GPUStartTime);
                     if (done.error) fg3_copy_failed(done.error);
                     if (real) fg3_give_back(set);
                 }];

@@ -404,6 +404,8 @@ static int ct_on(void)
 
 #include "fault-priority.h"
 #include "frame-pace.h"
+#include "window-reuse.h"
+#include "title-pictures.h"
 #include "gpu-gaps.h"
 // WINMAC_ANTI_LAG: the title looks at the controller later.
 #include "anti-lag.h"
@@ -2220,9 +2222,9 @@ static NTSTATUS present(void *p)
         const BOOL late = !triple && rs_late_drawables(asked, want_fg, &late_real);
         int set3 = triple ? fg3_take() : -1;
         if (triple && set3 < 0) { triple = NO; fg3_drain(); }
-        id<CAMetalDrawable> drawable_interp = want_fg && !triple && !late ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> drawable_interp = want_fg && !triple && !late ? wr_next(layer) : nil;
         u64 before_real = before_fg && want_fg ? now_ns() : before_fg;
-        id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : [layer nextDrawable];
+        id<CAMetalDrawable> drawable = triple ? nil : late ? late_real : wr_next(layer);
         a->waited_ns = now_ns() - asked;
         gg_back((asked + a->waited_ns) * 1e-9);
         gg_ends("a present waits for something to draw to, all in all", asked * 1e-9);

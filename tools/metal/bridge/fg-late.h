@@ -22,6 +22,7 @@
 #pragma once
 #include "redstone-deadline.h"
 #include "redstone-pacing.h"
+#include "window-reuse.h"
 
 enum { FL_PAIRS = 6, FL_MOST = 2 * (PLAN_MOST + 1) + 4 };          // so many textures at the most: two pairs, one that is being copied, and two or more that only the title's own may have
 #define FL_SHARE 0.7                                // of the time from one pair to the next the title is held from when the GPU began with the one before. The window did so for about as much
@@ -245,13 +246,16 @@ static void fl_copies(WinMacLate *l)
 {
     if (fl_passes(l)) return;
     const double asked = fl_clock();
-    id<CAMetalDrawable> const d = fl_kept ?: [layer nextDrawable];
+    id<CAMetalDrawable> const d = fl_kept ?: wr_next(layer);
     fl_kept = nil;
+    // The window gives one back as soon as it is its turn, and that may be before the screen is done with it.
+    if (d && wr_hold() >= 0) wr_waits(d, wr_hold());
     if (d && fl_passes(l)) { fl_kept = d; return; }
     const double got = l->got = fl_clock();
     id<MTLRenderPipelineState> const program = d ? fl_program(d.texture.pixelFormat) : nil;
     id<MTLCommandBuffer> const cb = program ? [fl_queue commandBuffer] : nil;
     if (!cb) return;                                // it is let go of, and says itself that it was not shown
+    const u64 put = wr_goes(d);
     MTLRenderPassDescriptor *const pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = d.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -265,6 +269,7 @@ static void fl_copies(WinMacLate *l)
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         const int well = done.status == MTLCommandBufferStatusCompleted;
         [l leaves];
+        wr_begins(put, well ? done.GPUStartTime : 0);
         gg_note("copy to the window", done.kernelStartTime, done.GPUStartTime, done.GPUEndTime);
         if (!well) {
             if (error_word) atomic_fetch_add(error_word, 1);
@@ -323,7 +328,7 @@ static void *fl_thread(void *none)
         pthread_mutex_lock(&fl_lock);
         const int ahead = fl_ahead && !fl_due.count;
         pthread_mutex_unlock(&fl_lock);
-        if (ahead && !fl_kept) fl_kept = [layer nextDrawable];
+        if (ahead && !fl_kept) fl_kept = wr_next(layer);
         [l isOver];
     }
     return NULL;
