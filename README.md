@@ -266,6 +266,8 @@ Two different things look alike here:
 
 The title fades trees and other things in and out as a pattern of dots and counts on its own temporal filter to blend them. MetalFX leaves the dots visible, most of all while driving or in fast turns. Set `WINMAC_METALFX_UNDITHER=1` (**WinMac.app:** **All switches**, *Blend fading dots*; **command line:** in front of the launcher). It costs under 0.2 ms a frame at 1728x972. Off by default.
 
+If fast motion still looks grainy, add `WINMAC_METALFX_FAST=1` (*Less grain in fast motion*; needs `WINMAC_METALFX_CALM` and `WINMAC_METALFX_RIM` above 0). It leaves what moves fast unsharpened and a little softer.
+
 ### White haze from the top of the picture in indoor cutscenes (v0.1.15 and older)
 
 **Applies to:** every Apple family, wherever the game puts black bars above and below the picture: in cutscenes, and when its own camera takes over after you stand still for a minute. The fix was checked on Apple families 9 (M4 Pro) and 10 (M5 Pro) only.

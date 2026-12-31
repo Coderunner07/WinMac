@@ -3096,18 +3096,20 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     }
                                 }
                                 // `WINMAC_METALFX_UNDITHER` (mfx-undither.h): what fades in dots is blended before the scaler sees it.
-                                if (mfx_undither_amount() > 0.0f && mfx_undither_pipeline(0) && temporal_color.pixelFormat == MTLPixelFormatRGBA16Float
-                                    && (temporal_color.usage & MTLTextureUsageShaderRead) != 0 && (depth_tex.usage & MTLTextureUsageShaderRead) != 0) {
+                                if ((mfx_undither_amount() > 0.0f || mfx_fast_amount() > 0.0f) && mfx_undither_pipeline(0) && temporal_color.pixelFormat == MTLPixelFormatRGBA16Float
+                                    && (temporal_color.usage & MTLTextureUsageShaderRead) != 0 && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
+                                    && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
                                     static __strong id<MTLTexture> ud_tex[2];
                                     static u64 ud_w[2], ud_h[2], ud_f[2], ud_u[2];
                                     id<MTLTexture> dots = mfx_ensure_private_tex(&ud_tex[0], &ud_w[0], &ud_h[0], &ud_f[0], &ud_u[0], (in_w + 3) / 4, (in_h + 3) / 4,
-                                        MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                        MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
                                     id<MTLTexture> whole = dots ? mfx_ensure_private_tex(&ud_tex[1], &ud_w[1], &ud_h[1], &ud_f[1], &ud_u[1], temporal_color.width, temporal_color.height,
                                         MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | ts4.colorTextureUsage, cb_retain) : nil;
                                     if (whole) {
                                         M4_PREP_DISPATCH();
                                         if (ok) {
-                                            float ua[4] = { (float)in_w, (float)in_h, mfx_undither_amount(), 0.0f };
+                                            float ua[6] = { (float)in_w, (float)in_h, mfx_undither_amount(), mfx_fast_amount(),
+                                                (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x * out_w / in_w, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y * out_h / in_h };
                                             for (int k = 0; k < 2; k++) {
                                                 if (k || compute_dirty) [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                                                                                      visibilityOptions:MTL4VisibilityOptionDevice];
@@ -3115,7 +3117,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                                 M4_RESET_C();
                                                 [at_c setTexture:temporal_color.gpuResourceID atIndex:0];
                                                 [at_c setTexture:(k ? whole : dots).gpuResourceID atIndex:1];
-                                                if (k) { [at_c setTexture:dots.gpuResourceID atIndex:2]; [at_c setTexture:depth_tex.gpuResourceID atIndex:3]; }
+                                                [at_c setTexture:(k ? dots : depth_tex).gpuResourceID atIndex:2];
+                                                [at_c setTexture:(k ? depth_tex : motion_tex).gpuResourceID atIndex:3];
                                                 [at_c setAddress:M4_TLAB(ua, sizeof(ua)) atIndex:0];
                                                 NSUInteger w = k ? in_w : dots.width, h = k ? in_h : dots.height;
                                                 [ce4 dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -3173,7 +3176,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 int packs = dst_rgb9e5 && use_sharp <= 0.001f && rim <= 0.0f;
                                 id<MTLComputePipelineState> find = calm > 0.0f ? mfx_calm_pipeline(0) : nil, hold = find ? mfx_calm_pipeline(packs ? 2 : 1) : nil;
                                 struct mfx_calm_tex ct;
-                                __unsafe_unretained id<MTLTexture> rim_tex = nil;
+                                __unsafe_unretained id<MTLTexture> rim_tex = nil, way_tex = nil;
                                 int fresh = reset || just_created || calmed4 + 1 != upscaled4;
                                 if (hold && mfx_calm_textures(out_w, out_h, cb_retain, &ct, &fresh)) {
                                     struct mfx_calm_args ca = { { out_w, out_h }, { in_w, in_h },
@@ -3196,15 +3199,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         calmed4 = upscaled4;
                                         if (packs) { compute_dirty = 0; did_mfx = 1; } else out_tex = ct.dst;
-                                        if (rim > 0.0f) rim_tex = ct.rim;
+                                        if (rim > 0.0f) { rim_tex = ct.rim; if (mfx_fast_amount() > 0.0f) way_tex = ct.guide; }
                                     }
                                 }
                                 id<MTLComputePipelineState> fp = did_mfx ? nil : rim_tex ? mfx_calm_pipeline(dst_rgb9e5 ? 4 : 3) : nil;
                                 if (!fp) rim_tex = nil;
                                 if (!fp && !did_mfx) fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
-                                    struct { struct mfx_finish_args a; float soft, uncovered; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f,
-                                                                                                        rim_tex ? mfx_uncovered_amount() : 0.0f };
+                                    struct { struct mfx_finish_args a; float soft, uncovered, fast, pad; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f,
+                                                                                                        rim_tex ? mfx_uncovered_amount() : 0.0f, rim_tex ? mfx_fast_amount() : 0.0f, 0.0f };
                                     M4_PREP_DISPATCH();
                                     if (ok) {
                                         [ce4 setComputePipelineState:fp];
@@ -3212,6 +3215,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         [at_c setTexture:out_tex.gpuResourceID atIndex:0];
                                         [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
                                         if (rim_tex) [at_c setTexture:rim_tex.gpuResourceID atIndex:2];
+                                        if (rim_tex && way_tex) [at_c setTexture:way_tex.gpuResourceID atIndex:3];
                                         [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
                                         [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
                                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];

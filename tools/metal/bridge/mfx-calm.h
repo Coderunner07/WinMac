@@ -28,6 +28,12 @@
 // frames: a band behind the outline, as long as the thing is fast. The search knows such a place by the last frame's motion
 // there, which was another thing's. Its sums begin anew (the jump from hair to wall is not a change of the wall), and for 12
 // frames, fading, it is mixed with its own last pictures, softened a little and not sharpened: as far as it does tremble. A wall that is clean at once stays as sharp as the rest, else every edge would trail a soft band in a drive.
+//
+// `WINMAC_METALFX_FAST=<0..1>` (off unless set, with `WINMAC_METALFX_RIM`): what crosses the picture fast (a road in a
+// drive, everything in a turn) has nearly no history and comes out of the scaler with the grain of single frames, and the
+// sharpening makes that stronger. From 24 output pixels a frame on (more than a walk), fully from 70, it is not sharpened
+// and is averaged over a few pixels along its way. What is slower passes bit for bit as before. (mfx-undither.h has the
+// part before the scaler, for leaves.)
 static const char *MFX_CALM_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -35,6 +41,7 @@ static const char *MFX_CALM_SOURCE =
     "constant bool rims [[function_constant(1)]];\n"
     "constant bool frees [[function_constant(2)]];\n"
     "constant bool plains = !packs;\n"
+    "constant bool fasts [[function_constant(3)]];\n"
     "struct Calm { float2 out; float2 in; float2 mv; float amount; float keep; uint fresh; uint edges; float uncovered; };\n"
     "static inline uint pack9(float3 v) { float3 c = clamp(select(float3(0.0f), v, isfinite(v)), 0.0f, 65408.0f);\n"
     "    float m = max(c.r, max(c.g, c.b)); int e = max(-16, m > 0.0f ? int(floor(log2(m))) : -16) + 16;\n"
@@ -66,7 +73,7 @@ static const char *MFX_CALM_SOURCE =
     "    }\n"
     "    if (c.fresh || !all(isfinite(m)) || !all(was > 0.0f) || !all(was < 1.0f) || !isfinite(lc)) { state_dst.write(half4(0.0h, 0.0h, half(min(isfinite(lc) ? lc : 0.0f, 6e4f)), 0.0h), g);\n"
     "    if (rims) rim.write(half4(half(edge), 0.0h, frees && c.fresh == 0u ? 1.0h : 0.0h, 0.0h), g);\n"
-    "    guide.write(0.0h, g); return; }\n"
+    "    guide.write(fasts && all(isfinite(m)) ? half4(half2(m), 0.0h, 0.0h) : half4(0.0h), g); return; }\n"
     // what stood here in the last frame moved otherwise: this place has just come free. A thing that only changes its speed has not
     "    float young = 0.0f;\n"
     "    if (frees && c.uncovered > 0.0f) {\n"
@@ -123,12 +130,12 @@ static const char *MFX_CALM_SOURCE =
     "    dst.write(half4(C, 1.0h), g);\n"
     "    if (packs) title.write(uint4(pack9(float3(C)), 0u, 0u, 0u), g); }\n"
     // 3. instead of mfx_finish where outlines are smoothed: the same sharpening, less of it at an outline, and the outline along its edge
-    "struct Finish { uint w; uint h; float sharpness; float rim; float soft; float uncovered; };\n"
+    "struct Finish { uint w; uint h; float sharpness; float rim; float soft; float uncovered; float fast; };\n"
     "static inline float luma9(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
     "static inline float3 seen(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma9(c)); }\n"
     "static inline float3 unseen(float3 v) { return max(v / max(1.0f - luma9(v), 1e-4f), 0.0f); }\n"
     "kernel void rim_finish(constant Finish &a [[buffer(0)]], texture2d<float> src [[texture(0)]], texture2d<float, access::write> plain [[texture(1), function_constant(plains)]], texture2d<uint, access::write> title [[texture(1), function_constant(packs)]],\n"
-    "    texture2d<float> rim [[texture(2)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    texture2d<float> rim [[texture(2)]], texture2d<float> guide [[texture(3), function_constant(fasts)]], uint2 g [[thread_position_in_grid]]) {\n"
     "    if (g.x >= a.w || g.y >= a.h) return;\n"
     "    constexpr sampler lp(coord::pixel, filter::linear, address::clamp_to_edge), ln(coord::normalized, filter::linear, address::clamp_to_edge);\n"
     "    const uint2 hi = uint2(a.w - 1u, a.h - 1u);\n"
@@ -147,7 +154,9 @@ static const char *MFX_CALM_SOURCE =
     "        bare = a.uncovered * smoothstep(0.1f, 0.5f, 0.2f * around);\n"
     "        soft = max(soft, 0.3f * bare);\n"
     "    }\n"
-    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - max(e, max(soft, bare)));\n"
+    "    float2 way = float2(0.0f); float fast = 0.0f, reach = 0.0f;\n"
+    "    if (fasts) { way = guide.sample(ln, at).xy * float2(a.w, a.h); float v = length(way); fast = isfinite(v) ? a.fast * smoothstep(24.0f, 70.0f, v) : 0.0f; way = v > 1e-3f ? way / v : float2(0.0f); reach = clamp(v / 100.0f, 0.3f, 0.8f); }\n"
+    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - max(max(e, fast), max(soft, bare)));\n"
     "    if (e > 0.01f) {\n"
     "        const float2 p = float2(g) + 0.5f;\n"
     "        float4 l = float4(luma9(seen(src.sample(lp, p + float2(-1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(-1, 1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, 1)).rgb)));\n"
@@ -166,7 +175,14 @@ static const char *MFX_CALM_SOURCE =
     "        for (int i = 0; i < 4; i++) { near += seen(src.sample(lp, p + ring[i]).rgb); wide += seen(src.sample(lp, p + 2.2f * float2(ring[i].y, -ring[i].x)).rgb); }\n"
     "        C = mix(C, (C * 2.0f + near + 0.5f * wide) / 8.0f, soft);\n"
     "    }\n"
-    "    float3 o = e > 0.01f || soft > 0.01f ? unseen(C) : raw;\n"
+    "    if (fast > 0.01f) {\n"
+    "        const float2 p = float2(g) + 0.5f, n = float2(-way.y, way.x) * 0.4f;\n"
+    "        float3 s = 2.0f * C; float ws = 2.0f;\n"
+    "        for (int i = 0; i < 4; i++) { float k = float(i) + 0.8f, w = 1.0f - 0.2f * float(i); float2 z = i & 1 ? n : -n;\n"
+    "            s += w * (seen(src.sample(lp, p + way * k * reach + z).rgb) + seen(src.sample(lp, p - way * k * reach - z).rgb)); ws += 2.0f * w; }\n"
+    "        C = mix(C, s / ws, fast);\n"
+    "    }\n"
+    "    float3 o = e > 0.01f || soft > 0.01f || fast > 0.01f ? unseen(C) : raw;\n"
     "    if (sharp > 0.001f) {\n"
     "        float3 n = seen(src.read(uint2(g.x, g.y > 0u ? g.y - 1u : 0u)).rgb), s = seen(src.read(uint2(g.x, min(g.y + 1u, hi.y))).rgb);\n"
     "        float3 w = seen(src.read(uint2(g.x > 0u ? g.x - 1u : 0u, g.y)).rgb), r = seen(src.read(uint2(min(g.x + 1u, hi.x), g.y)).rgb);\n"
@@ -242,6 +258,20 @@ static uint32_t mfx_calm_edges(void)
     return on;
 }
 
+// How much to smooth what crosses the picture fast: 0 is off.
+static float mfx_fast_amount(void)
+{
+    static float amount;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_METALFX_FAST");
+        float v = e && e[0] ? strtof(e, NULL) : 0.0f;
+        amount = v > 0.0f && mfx_rim_amount() > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+        if (amount > 0.0f) fprintf(stderr, "winmac_metal: WINMAC_METALFX_FAST=%.2f: what crosses the picture fast is smoothed\n", amount);
+    });
+    return amount;
+}
+
 // 0: the search; 1: the hold; 2: the hold that also writes the title's texture (RGB9E5 packed in R32Uint); 3 and 4: the
 // finish that smooths outlines, into a float texture and into the title's.
 static id<MTLComputePipelineState> mfx_calm_pipeline(int i)
@@ -257,6 +287,8 @@ static id<MTLComputePipelineState> mfx_calm_pipeline(int i)
             [v setConstantValue:&packs type:MTLDataTypeBool atIndex:0];
             [v setConstantValue:&rims type:MTLDataTypeBool atIndex:1];
             [v setConstantValue:&frees type:MTLDataTypeBool atIndex:2];
+            bool fasts = mfx_fast_amount() > 0.0f;
+            [v setConstantValue:&fasts type:MTLDataTypeBool atIndex:3];
             id<MTLFunction> f = [lib newFunctionWithName:k > 2 ? @"rim_finish" : k ? @"calm_hold" : @"calm_find" constantValues:v error:&e];
             if (f) pso[k] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pso[k]) fprintf(stderr, "winmac_metal: WINMAC_METALFX_CALM: %s\n", e.localizedDescription.UTF8String ?: "?");

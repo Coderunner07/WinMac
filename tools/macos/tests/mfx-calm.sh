@@ -3,7 +3,8 @@
 # - a spot that blinks is held, one that grows brighter step by step is not;
 # - strong blinking at a strong edge is held only with WINMAC_METALFX_CALM_EDGES;
 # - the slanted outline of what moves loses its steps (WINMAC_METALFX_RIM), one that stands still stays as it was;
-# - a wall that comes free behind a head trembles less (WINMAC_METALFX_UNCOVERED), and the head leaves no trail on it.
+# - a wall that comes free behind a head trembles less (WINMAC_METALFX_UNCOVERED), and the head leaves no trail on it;
+# - what crosses the picture fast loses its grain (WINMAC_METALFX_FAST), what is slower stays bit for bit.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/mfx-calm.XXXXXX")
@@ -45,7 +46,7 @@ static void put(id<MTLCommandBuffer> cb, id<MTLTexture> t, const void *p, size_t
 static __fp16 pic[H][W][4], shown[H][W][4], mv[IH][IW][2];
 static float z[IH][IW];
 // One frame: search, hold and, for `rim` >= 0, the finish. `shown` is what comes out.
-static float soft, uncovered;
+static float soft, uncovered, fast;
 static void frame(int fresh, uint32_t edges, float rim, float sharp)
 {
     @autoreleasepool {
@@ -57,8 +58,8 @@ static void frame(int fresh, uint32_t edges, float rim, float sharp)
         struct mfx_calm_args a = { { W, H }, { IW, IH }, { 1, 1 }, 0.8f, 0.85f, (uint32_t)f, edges, uncovered };
         id<MTLCommandBuffer> cb = [q commandBuffer];
         put(cb, cur, pic, 8); put(cb, dep, z, 4); put(cb, mot, mv, 4);
-        id<MTLTexture> use[3][9] = { { cur, dep, mot, t.state, t.state_dst, t.guide, t.rim, t.guide_was, t.rim_was }, { cur, t.guide, t.hist, t.dst }, { t.dst, out, t.rim } };
-        struct { uint32_t w, h; float sharpness, rim, soft, uncovered; } fa = { W, H, sharp, rim, soft, uncovered };
+        id<MTLTexture> use[3][9] = { { cur, dep, mot, t.state, t.state_dst, t.guide, t.rim, t.guide_was, t.rim_was }, { cur, t.guide, t.hist, t.dst }, { t.dst, out, t.rim, t.guide } };
+        struct { uint32_t w, h; float sharpness, rim, soft, uncovered, fast, pad; } fa = { W, H, sharp, rim, soft, uncovered, fast, 0 };
         for (int k = 0; k < 3; k++) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             id<MTLComputePipelineState> p = mfx_calm_pipeline(k == 2 ? 3 : k);
@@ -194,10 +195,32 @@ int main(void)
         assert(calmed.trembles < 0.6f * bare.trembles && calmed.off < 0.9f * bare.off && fabsf(calmed.mean - 0.3f) < 0.01f && far == 0);
         assert(kept.off < clean.off + 0.004f && clean_far == 0);
     }
+    // A road in the grain of single frames, sharpened, that moves by `speed` output pixels a frame.
+    static __fp16 plain[H][W][4];
+    static const float speeds[] = { 0, 8, 20, 90 };
+    for (int k = 0; k < 4; k++) {
+        float grain[2] = { 0, 0 }, mean[2] = { 0, 0 }; int differ = 0;
+        for (int y = 0; y < IH; y++) for (int x = 0; x < IW; x++) { z[y][x] = 0.01f; mv[y][x][0] = speeds[k] * IW / W; mv[y][x][1] = 0; }
+        for (int on = 0; on < 2; on++) {
+            fast = on;
+            for (int f = 0; f < 6; f++) {
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                    uint32_t h = (uint32_t)(x * 73856093 ^ y * 19349663 ^ f * 83492791); h = (h ^ (h >> 13)) * 1274126177u;
+                    for (int c = 0; c < 4; c++) pic[y][x][c] = c == 3 ? 1 : 0.3f + 0.1f * ((h >> 16 & 255) / 255.0f - 0.5f);
+                }
+                frame(f == 0, 1, 1, 0.6f);
+            }
+            for (int y = 8; y < H - 8; y++) for (int x = 8; x < W - 8; x++) { grain[on] += fabsf(shown[y][x][0] - shown[y][x + 1][0]) / ((H - 16) * (W - 16)); mean[on] += shown[y][x][0] / ((H - 16) * (W - 16)); }
+            if (on) differ = memcmp(shown, plain, sizeof shown) != 0; else memcpy(plain, shown, sizeof shown);
+        }
+        printf("a road at %.0f pixels a frame: grain %.4f, with FAST %.4f (%s); brightness %.3f and %.3f\n", speeds[k], grain[0], grain[1], differ ? "changed" : "bit for bit", mean[0], mean[1]);
+        assert(k < 3 ? !differ : grain[1] < 0.35f * grain[0] && fabsf(mean[1] - mean[0]) < 0.002f);
+    }
+    fast = 0;
     puts("mfx-calm: PASS");
     return 0;
 }
 OBJC
 /usr/bin/clang -mmacosx-version-min=14.0 -O1 -fobjc-arc -Wall -Wno-unused-function -iquote "$ROOT/tools/metal/bridge" "$TMP/test.m" \
     -framework Foundation -framework Metal -o "$TMP/test"
-WINMAC_METALFX_RIM=1 WINMAC_METALFX_UNCOVERED=1 "$TMP/test"
+WINMAC_METALFX_RIM=1 WINMAC_METALFX_UNCOVERED=1 WINMAC_METALFX_FAST=1 "$TMP/test"

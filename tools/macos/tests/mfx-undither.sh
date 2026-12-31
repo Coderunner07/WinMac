@@ -2,7 +2,8 @@
 # The steps before MetalFX's temporal scaler (tools/metal/bridge/mfx-undither.h) on the GPU, with made-up pictures:
 # - what fades in a pattern of 3x3 rendered pixels becomes even and keeps its brightness (WINMAC_METALFX_UNDITHER);
 # - a sign before it stays readable, and what is away from it stays bit for bit;
-# - a railing, a fine check, bricks and an outline are not such a pattern and stay bit for bit; single-pixel noise loses little.
+# - a railing, a fine check, bricks and an outline are not such a pattern and stay bit for bit; single-pixel noise loses little;
+# - leaves that are loose dots are softened in motion to the brightness the scaler gives them (WINMAC_METALFX_FAST), and stay bit for bit when still.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/mfx-undither.XXXXXX")
@@ -12,12 +13,18 @@ cat > "$TMP/test.m" <<'OBJC'
 #import <Metal/Metal.h>
 #include <assert.h>
 #include <math.h>
+typedef uint64_t u64;
 static id<MTLDevice> device;
+// for mfx-calm.h, which has the switch; its own steps are tested in mfx-calm.sh
+static int mfx_ensure_private_tex(__strong id<MTLTexture> *t, u64 *w, u64 *h, u64 *f, u64 *u, NSUInteger tw, NSUInteger th,
+                                  MTLPixelFormat pf, MTLTextureUsage us, NSMutableArray *r) { return 0; }
+#include "mfx-calm.h"
 #include "mfx-undither.h"
 enum { W = 192, H = 120 };
 static id<MTLCommandQueue> q;
 static __fp16 pic[H][W][4], shown[H][W][4];
-static float z[H][W];
+static __fp16 mv[H][W][2];
+static float z[H][W], undither = 1, fast;
 static id<MTLTexture> tex(MTLPixelFormat f, int w, int h)
 {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
@@ -36,13 +43,13 @@ static void put(id<MTLCommandBuffer> cb, id<MTLTexture> t, const void *p, size_t
 static void run(void)
 {
     @autoreleasepool {
-        static id<MTLTexture> cur, dep, dots, out;
+        static id<MTLTexture> cur, dep, mot, dots, out;
         if (!cur) { cur = tex(MTLPixelFormatRGBA16Float, W, H); dep = tex(MTLPixelFormatDepth32Float, W, H); out = tex(MTLPixelFormatRGBA16Float, W, H);
-                    dots = tex(MTLPixelFormatR8Unorm, (W + 3) / 4, (H + 3) / 4); }
+                    mot = tex(MTLPixelFormatRG16Float, W, H); dots = tex(MTLPixelFormatRG8Unorm, (W + 3) / 4, (H + 3) / 4); }
         id<MTLCommandBuffer> cb = [q commandBuffer];
-        put(cb, cur, pic, 8); put(cb, dep, z, 4);
-        float a[4] = { W, H, mfx_undither_amount(), 0 };
-        id<MTLTexture> use[2][4] = { { cur, dots }, { cur, out, dots, dep } };
+        put(cb, cur, pic, 8); put(cb, dep, z, 4); put(cb, mot, mv, 4);
+        float a[6] = { W, H, undither * mfx_undither_amount(), fast * mfx_fast_amount(), 1.48f, 1.48f }; // the output is 1.48 times as large
+        id<MTLTexture> use[2][4] = { { cur, dots, dep, mot }, { cur, out, dots, dep } };
         for (int k = 0; k < 2; k++) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             assert(mfx_undither_pipeline(k));
@@ -103,10 +110,27 @@ int main(void)
         // noise repeats by chance here and there: it may lose a little, the rest nothing
         assert(k == 3 ? by < 0.02f : n == 0);
     }
+    // A tree far away: single-pixel leaves before the sky. And a wall's outline with an upright wire beside it.
+    undither = 0; fast = 1;
+    static const float speeds[] = { 0, 3, 20 };
+    for (int k = 0; k < 6; k++) {
+        int tree = k < 3; float speed = speeds[k % 3];
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int on = tree ? noise(x, y, 3) < 0.45f : x < 40 + y || x == 180;
+            set(x, y, on ? 0.1f : 0.8f, on ? 0.02f : 0.002f); mv[y][x][0] = speed / 1.48f; mv[y][x][1] = 0;
+        }
+        run();
+        float rough[2] = { 0, 0 }, mean[2] = { 0, 0 }; int n = changed(0, W, 0, H);
+        for (int y = 2; y < H - 2; y++) for (int x = 2; x < W - 2; x++) {
+            rough[0] += fabsf(pic[y][x][0] - pic[y][x + 1][0]); rough[1] += fabsf(shown[y][x][0] - shown[y][x + 1][0]); mean[0] += pic[y][x][0]; mean[1] += shown[y][x][0];
+        }
+        printf("%s at %.0f output pixels a frame: %d pixels changed, rough by %.2f of what it was, brightness %.2f of it\n", tree ? "a far tree" : "an outline and an upright wire", speed, n, rough[1] / rough[0], mean[1] / mean[0]);
+        assert(tree && speed > 5 ? rough[1] < 0.4f * rough[0] && fabsf(mean[1] / mean[0] - 0.82f) < 0.04f : n == 0); // 0.82: where the scaler itself settles for such a tree that stands
+    }
     puts("mfx-undither: PASS");
     return 0;
 }
 OBJC
 /usr/bin/clang -mmacosx-version-min=14.0 -O1 -fobjc-arc -Wall -Wno-unused-function -iquote "$ROOT/tools/metal/bridge" "$TMP/test.m" \
     -framework Foundation -framework Metal -o "$TMP/test"
-WINMAC_METALFX_UNDITHER=1 "$TMP/test"
+WINMAC_METALFX_UNDITHER=1 WINMAC_METALFX_RIM=1 WINMAC_METALFX_FAST=1 "$TMP/test"
