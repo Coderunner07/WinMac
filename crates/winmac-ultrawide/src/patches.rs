@@ -52,17 +52,16 @@ fn ui_cave(w: f64, h: f64) -> Vec<u8> {
     c.push(0x00);
     let j_skip = c.len();
     c.extend(hex("7500")); // jne done
-    c.extend(hex("488d9424c000000031c9"));
+    // Both terms or neither: a 16:10 UI plane (3840x2400) is as wide as 4K, and its matrix must keep its own terms.
+    c.extend(hex("488d9424c0000000b905000000")); // lea rdx, [the matrices]; mov ecx, 5
     let lp = c.len();
-    c.extend(hex("8b048a3d"));
+    c.extend(hex("817c8aec")); // cmp dword [rdx+rcx*4-0x14], a
     c.extend(a);
-    c.extend(hex("7509c7048a"));
-    c.extend(a2);
-    c.extend(hex("eb183d"));
+    c.extend(hex("7518813c8a")); // jne next; cmp dword [rdx+rcx*4], b
     c.extend(b);
-    c.extend(hex("7511817c8aec")); // jne next; cmp dword [rdx+rcx*4-0x14], a2
+    c.extend(hex("750fc7448aec")); // jne next; mov dword [rdx+rcx*4-0x14], a2
     c.extend(a2);
-    c.extend(hex("7507c7048a"));
+    c.extend(hex("c7048a")); // mov dword [rdx+rcx*4], b2
     c.extend(b2);
     c.extend(hex("ffc183f978"));
     c.extend([0x72, (lp as i64 - (c.len() as i64 + 2)) as u8]);
@@ -1452,6 +1451,65 @@ mod output_tests {
         let junk = vec![0x90; 61];
         let fail = super::resolve_output(3440, 1440, junk.clone()).unwrap();
         assert_ne!(fail.1, junk, "unknown bytes must still fail differing()");
+    }
+}
+
+#[cfg(test)]
+mod ui_cave_tests {
+    /// Runs the matrix loop of `ui_cave` on a copy of the title's 120 floats, one emitted instruction at a time.
+    fn run(w: f64, h: f64, m: &mut [f32; 120]) {
+        let code = super::ui_cave(w, h);
+        let lea = super::hex("488d9424c0000000");
+        let mut pc = code.windows(8).position(|x| x == lea).unwrap() + 8;
+        let end = code.windows(5).position(|x| x == super::hex("4584ff0f85")).unwrap();
+        let imm = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let (mut i, mut equal, mut below) = (0usize, false, false);
+        while pc < end {
+            let rest = &code[pc..];
+            let jump = pc.wrapping_add(2).wrapping_add_signed(rest[1] as i8 as isize);
+            pc += match rest {
+                [0xb9, ..] => { i = imm(pc + 1) as usize; 5 }
+                [0x81, 0x3c, 0x8a, ..] => { equal = m[i].to_bits() == imm(pc + 3); 7 }
+                [0x81, 0x7c, 0x8a, 0xec, ..] => { equal = m[i - 5].to_bits() == imm(pc + 4); 8 }
+                [0xc7, 0x04, 0x8a, ..] => { m[i] = f32::from_bits(imm(pc + 3)); 7 }
+                [0xc7, 0x44, 0x8a, 0xec, ..] => { m[i - 5] = f32::from_bits(imm(pc + 4)); 8 }
+                [0xff, 0xc1, 0x83, 0xf9, n, ..] => { i += 1; below = i < *n as usize; 5 }
+                [0x75, ..] => { if !equal { pc = jump; continue; } 2 }
+                [0x72, ..] => { if below { pc = jump; continue; } 2 }
+                _ => panic!("instruction not known here: {:02x?}", &rest[..8]),
+            };
+        }
+    }
+
+    /// 120 floats with a UI matrix for a `w` x `h` plane that starts at float `at`.
+    fn matrix(at: usize, w: f64, h: f64) -> [f32; 120] {
+        let mut m = [0.25f32; 120];
+        m[at] = (2.0 / w) as f32;
+        m[at + 5] = (-2.0 / h) as f32;
+        m
+    }
+
+    #[test]
+    fn a_4k_ui_matrix_becomes_one_for_the_output() {
+        for (w, h) in [(1728.0, 1080.0), (2304.0, 1440.0), (2560.0, 1080.0)] {
+            for at in [0, 16, 114] {
+                let mut m = matrix(at, 3840.0, 2160.0);
+                run(w, h, &mut m);
+                assert_eq!(m, matrix(at, w, h), "{w}x{h} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_matrix_like_4k_in_one_direction_only_is_left_alone() {
+        // 3840x2400 is the 16:10 UI plane: scaled in x alone, the startup video was 3840/w times too wide (#929).
+        for (plane_w, plane_h) in [(3840.0, 2400.0), (5120.0, 2160.0)] {
+            for at in [0, 16, 114] {
+                let mut m = matrix(at, plane_w, plane_h);
+                run(1728.0, 1080.0, &mut m);
+                assert_eq!(m, matrix(at, plane_w, plane_h), "{plane_w}x{plane_h} at {at}");
+            }
+        }
     }
 }
 
