@@ -64,8 +64,8 @@ struct SetupSteps: View {
                 if runtimeMissing {
                     Panel(spacing: 10) {
                         line("Your settings use Native ARM64 Wine, and it is not installed in this folder", false)
-                        Text("Install it under Optional parts below, or play with Rosetta 2, which is ready.").foregroundStyle(.secondary).wraps()
-                        Button("Play with Rosetta 2") { s.settings.values[wineRuntime.id] = nil }.buttonStyle(Primary())
+                        Text("Install it under Recommended and optional parts below, or play with Rosetta 2, which is ready.").foregroundStyle(.secondary).wraps()
+                        Button("Play with Rosetta 2") { s.settings.values[wineRuntime.id] = "rosetta" }.buttonStyle(Primary())
                     }
                 } else if current == 4 {
                     HStack {

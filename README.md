@@ -54,7 +54,7 @@ WinMac.app always uses native Metal. On a fresh installation the **Setup** page 
 3. **Install the engine**: Wine, WinMac and the Metal bridges come ready-built from the release of the same version. It takes a few minutes and 4 GB, and needs no Homebrew or Xcode tools. **Build it from source instead** runs `setup.sh`, which takes about an hour and 15 GB.
 4. **Choose your game**: pick or drop the folder that holds your own copy. WinMac finds the right `.exe` in it.
 
-Setup saves a log in `bench-logs/`, and a step that stops can be started again. FSR 4 and Native ARM64 Wine are optional parts on the same page; both are compiled on your Mac, so they need Apple’s developer tools. An update of the app offers its own ready-built engine again; an engine built from source is rebuilt as before.
+Setup saves a log in `bench-logs/`, and a step that stops can be started again. Native ARM64 Wine (recommended on macOS 27 or newer, about 20 minutes and 20 GB) and FSR 4 are further parts on the same page; both are compiled on your Mac, so they need Apple’s developer tools. Once ARM64 Wine is installed the app uses it by default, and Rosetta 2 can be chosen again under **Settings → Speed and memory → Wine runtime**. An update of the app offers its own ready-built engine again; an engine built from source is rebuilt as before.
 
 Once setup finishes, open **Play** and choose how the game should run. One of the four goals is recommended for your Mac. On native Metal, press **F10** or **fn + F10** in game for quick settings. Read step 5 below before the first launch.
 

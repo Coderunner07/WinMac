@@ -922,8 +922,8 @@ struct LauncherTests {
         let fsrInstall = try run(Settings.fsrProcess(root: repo))
         precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
         try redstone(repo, temp, exe, stub, run)
-        // Optional Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS,
-        // Rosetta 2 stays the default on macOS 27+, and selecting CrossArch or FEX translates
+        // Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS, the default
+        // once it is installed, Rosetta 2 until then, and selecting CrossArch or FEX translates
         // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR while preserving FSR 4 support.
         settings = Settings(exe: exe.path, folder: temp.path)
         Settings.arm64Supported = false
@@ -950,7 +950,30 @@ struct LauncherTests {
         precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "fex")
 
         settings.values[wineRuntime.id] = nil
-        precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil)
+        precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil, "not installed: Rosetta 2")
+        // Installed, it is the default; a choice of Rosetta 2 or a switch set by hand comes first, and older macOS never has it.
+        let usual = Settings.runtimeDefault
+        for (there, translator) in [("arm64-crossarch", "crossarch"), ("arm64-fex", "fex")] {
+            Settings.runtimeDefault = there
+            precondition(settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == "1" && settings.environment["WINMAC_ARM64_TRANSLATOR"] == translator)
+            var other = settings
+            other.values[wineRuntime.id] = "rosetta"
+            other.extra["WINMAC_WINE_ARM64"] = "1"
+            precondition(!other.wineArm64 && other.neuralSize == nil && other.decider("WINMAC_WINE_ARM64")?.id == wineRuntime.id)
+            precondition(["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR", wineRuntime.id].allSatisfy { other.environment[$0] == nil }, "Rosetta 2 chosen")
+            other = try LaunchProfile().restore(JSONEncoder().encode(other))
+            precondition(other.values[wineRuntime.id] == "rosetta" && !other.wineArm64, "it is saved")
+            other.values[wineRuntime.id] = nil
+            other.extra["WINMAC_WINE_ARM64"] = "0"
+            precondition(!other.wineArm64 && other.environment["WINMAC_WINE_ARM64"] == "0", "by hand")
+            Settings.arm64Supported = false
+            precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil, "older macOS")
+            Settings.arm64Supported = true
+            precondition(settings.runtimeLabel(there, "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (default)")
+            precondition(settings.runtimeLabel("rosetta", "Rosetta 2", arm64Installed: true, crossArch: true) == "Rosetta 2")
+        }
+        Settings.runtimeDefault = usual
+        precondition(settings.runtimeLabel("rosetta", "Rosetta 2", arm64Installed: false, crossArch: false) == "Rosetta 2 (default)")
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: false, crossArch: false).hasSuffix("(not installed)"))
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: false).hasSuffix("(not installed)"))
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (CrossArch)")
@@ -974,12 +997,14 @@ struct LauncherTests {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
         }
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.defaultRuntime(root: repo, cache: arm64Cache, msc: fakeMsc) == nil, "a setup that stopped half way leaves Rosetta 2")
         for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
             let f = repo.appendingPathComponent("target/metal-arm64/" + part)
             try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: f)
         }
         precondition(Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.defaultRuntime(root: repo, cache: arm64Cache, msc: fakeMsc) == "arm64-fex")
         precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         try fm.createDirectory(at: arm64Wine.appendingPathComponent("lib/external/CrossArchitecture.framework"), withIntermediateDirectories: true)
         for part in ["lib/wine/aarch64-unix/libcrossarchitecture.so", "lib/wine/aarch64-windows/libcrossarchitecture.dll"] {
@@ -999,6 +1024,7 @@ struct LauncherTests {
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.defaultRuntime(root: repo, cache: arm64Cache, msc: fakeMsc) == "arm64-crossarch", "an update asks for setup and does not change the Wine")
         try fm.removeItem(at: bridgeSource)
 
         // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).

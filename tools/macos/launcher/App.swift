@@ -218,7 +218,7 @@ struct Launcher: View {
             SetupSteps(s: s) { page = $0 }
             // First the one engine that every player needs.
             if !s.needsSetup || s.settings.wineArm64 {
-                Heading("Optional parts")
+                Heading("Recommended and optional parts")
                 SetupGuide(s: s, part: .extras) { page = .log }
             }
             Heading("Files")

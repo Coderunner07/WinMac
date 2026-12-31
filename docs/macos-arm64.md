@@ -1,6 +1,6 @@
 # Native ARM64 Wine + ARM64EC on Apple Silicon (Optional)
 
-By default, WinMac runs under CrossOver Wine via Rosetta 2 (`./setup.sh`, see [docs/macos.md](macos.md)). That remains the default and is completely untouched.
+WinMac runs under CrossOver Wine via Rosetta 2 (`./setup.sh`, see [docs/macos.md](macos.md)) until native ARM64 Wine is installed. From then on WinMac.app uses ARM64 Wine by default on macOS 27 or newer; **Settings → Speed and memory → Wine runtime → Rosetta 2** goes back, and both use the same saves. From a terminal nothing changes: `WINMAC_WINE_ARM64=1` asks for it.
 
 If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command translation, descriptor sync, texture hashing/staging, DirectStorage workers, and Metal bridge to execute as **native ARM64 code** (zero Rosetta 2), you can opt in with `WINMAC_WINE_ARM64=1`. The x86-64 title runs in-process inside ARM64 Wine 12 via either **Apple CrossArchitecture.framework** (GPTK 4.0 beta 4+, recommended) or **FEX-darwin**.
 
