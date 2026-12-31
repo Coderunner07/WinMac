@@ -537,6 +537,23 @@ int main(void)
             hdr10();
         }
 
+        // The GPU lost an order of the network's (fg-redstone.h, rs_spent), three times: each time another queue comes, a history begins there, and Redstone goes on.
+        if (getenv("TEST_LOST")) {
+            stub.ready = 1;
+            begins(); for (int i = 0; i < 100; i++) picture_(0);
+            looks("AMD Redstone", 0, 0);
+            CHECK(rs_makes(&rs_choice));
+            for (int lost = 0; lost < 3; lost++) {
+                atomic_store(&rs_queue_lost, 1);
+                begins(); for (int i = 0; i < 40; i++) picture_(1);
+                const int kept = looks("on another queue", 1, 1);
+                CHECK(kept > 30 && rs_makes(&rs_choice), "%d made", kept);
+            }
+            puts("redstone-present: PASS, orders lost");
+            fflush(NULL);
+            _exit(0);
+        }
+
         // Being made in the background: MetalFX has the pictures meanwhile, and gives them away.
         stub.ready = 0;
         begins(); for (int i = 0; i < 40; i++) picture_(0);
@@ -692,6 +709,7 @@ run() {
 # The title's HDR10 pictures first: RGB10A2 and BGR10A2. Where no screen shows HDR now the test says SKIPPED.
 for ten in 90 94; do for late in 0 1; do run TEST_TEN=$ten WINMAC_HDR=1 WINMAC_FG_LATE=$late; run TEST_TEN=$ten TEST_LARGER=1 WINMAC_HDR=1 WINMAC_FG_LATE=$late; done; done
 for hides in 0 1; do run TEST_FAILS=1 WINMAC_FG_LATE=0 WINMAC_HIDE_FAILED_PICTURES=$hides; done
+for late in 0 1; do run TEST_LOST=1 WINMAC_FG_LATE=$late; done
 run WINMAC_FG_LATE=0
 for pictures in 2 3 4; do for neural in 0 1; do run WINMAC_FG_PICTURES=$pictures WINMAC_REDSTONE_NEURAL=$neural; done; done
 run WINMAC_FG_LATE=0 WINMAC_REDSTONE_NEURAL=1

@@ -79,13 +79,17 @@ static int stub_encode(id<MTLCommandBuffer> cb, id<MTLTexture> now, id<MTLTextur
     return stub_encode_at(cb, 0.5f, now, before, out, wait, tell);
 }
 // 1, 0 or -1 as the real one, before anything is encoded.
-static int stub_takes(const struct redstone_picture *p, char *why, size_t room)
+static __weak id<MTLCommandQueue> stub_queue;
+static int stub_takes(id<MTLCommandBuffer> cb, const struct redstone_picture *p, char *why, size_t room)
 {
+    // As the real one: within a history all come on one queue.
+    if (stub_queue && cb.commandQueue != stub_queue && !p->reset) { snprintf(why, room, "no open command buffer of the queue the pictures began on"); return -1; }
     if (!p->now || !p->before || !p->out || !p->depth || !p->motion) { atomic_fetch_add(&stub.wrong, 1); printf("stub: a texture is missing\n"); }
     if (stub.refuses && ++stub.asked % stub.refuses == 0) { snprintf(why, room, "the test wants it"); return -1; }
     const void *now = (__bridge const void *)p->now, *before = (__bridge const void *)p->before;
     if (!p->reset && before != stub_last) { atomic_fetch_add(&stub.wrong, 1); printf("stub: `before` is not the last `now`\n"); }
     stub_last = now;
+    stub_queue = cb.commandQueue;
     return p->reset ? 0 : 1;
 }
 int redstone_asked(void) { const char *e = getenv("WINMAC_REDSTONE_FG"); return e && !strcmp(e, "1"); }
@@ -121,7 +125,7 @@ struct redstone_take redstone_take_args(uint32_t w, uint32_t h, float sx, float 
 }
 int redstone_make(id<MTLCommandBuffer> cb, const struct redstone_picture *p, char *why, size_t room)
 {
-    const int got = stub_takes(p, why, room);
+    const int got = stub_takes(cb, p, why, room);
     if (got > 0) stub_encode(cb, p->now, p->before, p->out, p->fence, p->fence);
     return got;
 }
@@ -130,7 +134,7 @@ double redstone_neural_takes(void) { return 2 * stub.network_us * 1e-6; }
 int redstone_ahead(id<MTLCommandBuffer> cb, const struct redstone_picture *p, struct redstone_ahead **to, char *why, size_t room)
 {
     *to = NULL;
-    const int got = stub_takes(p, why, room);
+    const int got = stub_takes(cb, p, why, room);
     if (got < 1) return got;
     struct redstone_ahead *a = calloc(1, sizeof *a);
     a->now = p->now; a->before = p->before; a->out = p->out;
