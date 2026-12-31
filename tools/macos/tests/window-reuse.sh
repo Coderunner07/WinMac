@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # tools/metal/bridge/window-reuse.h. First with drawables of the test's own, by numbers: what counts as drawn to too soon, what does not, and how long whoever draws waits. No GPU, no window.
 #   window-reuse.sh --screen [SECONDS]
-# then takes the whole screen for some seconds each and shows noise there in HDR10, 80 pictures a second at times of their own, in every way the bridge could give them to the window, and says for each how often a
-# picture was drawn to while the screen still had it. What that looks like nobody but a camera can tell.
+# then takes the whole screen for some twenty seconds and shows one dim grey there that changes slowly, in the ways the bridge gives pictures to the window, with the hold and without, and says for each how often a picture was
+# drawn to while the screen still had it, and how long the title's thread stood for it. Nothing in it may flash.
 set -eu
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/winmac-window-reuse.XXXXXX")"
@@ -107,151 +107,129 @@ static void numbers(void)
     puts("window-reuse: PASS, by numbers");
 }
 // ---- On the screen ----
-enum { AS_NOW, BY_ORDER, METAL4, HOLD, WAYS };
-static const char *const names[WAYS] = { "Metal 3, named to the screen behind the order (as fg-late.h does)", "Metal 3, presentDrawable:atTime: in the order", "Metal 4, waitForDrawable and signalDrawable", "Metal 3, waits for the screen (WINMAC_WINDOW_HOLD)" };
+// Nothing here may flash: the whole screen is one dim grey that takes eight seconds to get a little lighter and back, and what comes and goes on top has the same grey. The window's memory is plain unless TEST_COMPRESSED
+// is set, for compressed a picture that is drawn to too soon may be seen as magenta. The numbers are the same.
+enum { LATE, LATE_HELD, DIRECT, DIRECT_HELD, WAYS };
+static const char *const names[WAYS] = { "Metal 3, as fg-late.h", "Metal 3, held", "Metal 4, straight from the title's thread", "Metal 4, held on a line of its own" };
 @interface Window : NSWindow @end
 @implementation Window - (BOOL)canBecomeKeyWindow { return YES; } @end
 static id<MTLDevice> gpu;
 static CAMetalLayer *layer;
-static id<MTLTexture> noise[4];
-static id<MTLRenderPipelineState> copies;
-static void way(int which, double seconds)
+static double grey(void) { return 0.16 + 0.03 * sin(2 * M_PI * wr_now() / 8); }
+static void way(int which, double rate, double seconds)
 {
-    id<MTLCommandQueue> queue = [gpu newCommandQueue], load = [gpu newCommandQueue];
+    id<MTLCommandQueue> queue = [gpu newCommandQueue];
     id<MTL4CommandQueue> queue4 = [gpu newMTL4CommandQueue];
-    id<MTLResidencySet> set = [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
-    for (int i = 0; i < 4; i++) [set addAllocation:noise[i]];
-    [set commit];
-    [queue4 addResidencySet:set]; [queue4 addResidencySet:layer.residencySet];
+    [queue4 addResidencySet:layer.residencySet];
     id<MTL4CommandAllocator> alloc[8]; for (int i = 0; i < 8; i++) alloc[i] = [gpu newCommandAllocator];
-    MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new]; td.maxTextureBindCount = 1;
-    id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:td error:nil];
-    dispatch_semaphore_t slots = dispatch_semaphore_create(8), busy = dispatch_semaphore_create(2);
-    char line[600];
+    dispatch_semaphore_t slots = dispatch_semaphore_create(8);
+    id<MTLSharedEvent> ready = [gpu newSharedEvent];
+    char line[700];
     wr_line(line, sizeof line);
-    const double step = 1 / 80.0, end = wr_now() + seconds;
-    double at = wr_now() + .05;
-    int n = 0, none = 0;
+    const int held = which == LATE_HELD || which == DIRECT_HELD;
+    const double end = wr_now() + seconds;
+    double at = wr_now() + .05, stood = 0, longest = 0;
+    int n = 0;
     for (; wr_now() < end; n++) @autoreleasepool {
-        // The title keeps the GPU busy meanwhile
-        if (!dispatch_semaphore_wait(busy, DISPATCH_TIME_NOW)) {
-            id<MTLCommandBuffer> c = [load commandBuffer];
-            id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
-            for (int i = 0; i < 40; i++) [b copyFromTexture:noise[i & 1] toTexture:noise[2 + (i & 1)]];
-            [b endEncoding];
-            [c addCompletedHandler:^(id<MTLCommandBuffer> d) { (void)d; dispatch_semaphore_signal(busy); }];
-            [c commit];
-        }
-        id<CAMetalDrawable> d = [layer nextDrawable];
-        if (!d) { none++; continue; }
-        if (which == HOLD) wr_waits(d, 0);
-        const u64 nr = wr_goes(d);
-        at = fmax(at + step, wr_now() + .004);
-        if (which == METAL4) {
+        const double c = grey(), asked = wr_now();
+        id<CAMetalDrawable> d = held ? wr_next(layer) : [layer nextDrawable];
+        if (!d) continue;
+        if (which == LATE_HELD) wr_waits(d, 0);
+        const double took = wr_now() - asked;
+        stood += took; longest = fmax(longest, took);
+        at = rate > 0 ? fmax(at + 1 / rate, wr_now() + .004) : 0;
+        const double when = at;
+        const MTLClearColor colour = MTLClearColorMake(c, c, c, 1);
+        if (which >= DIRECT) {
             dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
             id<MTL4CommandBuffer> cb = [gpu newCommandBuffer];
             [alloc[n & 7] reset];
             [cb beginCommandBufferWithAllocator:alloc[n & 7]];
             MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
-            pass.colorAttachments[0].texture = d.texture; pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
-            [e setRenderPipelineState:copies];
-            [table setTexture:noise[n & 1].gpuResourceID atIndex:0];
-            [e setArgumentTable:table atStages:MTLRenderStageFragment];
-            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [e endEncoding];
+            pass.colorAttachments[0].texture = d.texture; pass.colorAttachments[0].loadAction = MTLLoadActionClear; pass.colorAttachments[0].clearColor = colour; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
             [cb endCommandBuffer];
-            MTL4CommitOptions *o = [MTL4CommitOptions new];
-            [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)cb; wr_begins(nr, f.error ? 0 : f.GPUStartTime); dispatch_semaphore_signal(slots); }];
-            [queue4 waitForDrawable:d];
-            [queue4 commit:&cb count:1 options:o];
-            [queue4 signalDrawable:d];
-            [d presentAtTime:at];
+            void (^shows)(void) = ^{
+                __block id<MTL4CommandBuffer> one = cb;
+                const u64 nr = wr_goes(d);
+                MTL4CommitOptions *o = [MTL4CommitOptions new];
+                [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)cb; wr_begins(nr, f.error ? 0 : f.GPUStartTime); dispatch_semaphore_signal(slots); }];
+                [queue4 waitForDrawable:d];
+                [queue4 commit:&one count:1 options:o];
+                [queue4 signalDrawable:d];
+                if (when > 0) [d presentAtTime:when]; else [d present];
+            };
+            if (which == DIRECT) shows();
+            else { ready.signaledValue = (u64)n + 1; wr_in_turn(ready, (u64)n + 1, 1, nil, nil, d, shows); }
             continue;
         }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = d.texture; pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
-        [e setRenderPipelineState:copies];
-        [e setFragmentTexture:noise[n & 1] atIndex:0];
-        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [e endEncoding];
+        pass.colorAttachments[0].texture = d.texture; pass.colorAttachments[0].loadAction = MTLLoadActionClear; pass.colorAttachments[0].clearColor = colour; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+        const u64 nr = wr_goes(d);
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { wr_begins(nr, done.error ? 0 : done.GPUStartTime); }];
-        if (which == BY_ORDER) { [cb presentDrawable:d atTime:at]; [cb commit]; }
-        else { [cb commit]; [cb waitUntilScheduled]; [d presentAtTime:at]; }
+        [cb commit]; [cb waitUntilScheduled];
+        if (when > 0) [d presentAtTime:when]; else [d present];
     }
+    wr_drains();
     usleep(150000);
-    int seen = 0, unseen = 0;
-    pthread_mutex_lock(&wr_lock);
-    for (int i = 0; i < WR_RING; i++) if (wr_ring[i].told) { if (wr_ring[i].shown > 0) seen++; else unseen++; }
-    pthread_mutex_unlock(&wr_lock);
     wr_line(line, sizeof line);
-    printf("  %s:\n    %.0f a second; %s (of the last %d %d were not shown%s)\n", names[which], n / seconds, line[0] ? line : "nothing was told", seen + unseen, unseen, none ? ", and the window gave none now and then" : "");
+    printf("  %-42s %3.0f a second; the title's thread stood %.1f ms a picture, %.1f at most; %s\n", names[which], n / seconds, stood * 1e3 / n, longest * 1e3, line[0] ? line : "nothing was told");
     fflush(stdout);
 }
-static void screen(double seconds, int only)
+static void screen(double seconds)
 {
     gpu = MTLCreateSystemDefaultDevice();
     NSApplication *app = NSApplication.sharedApplication;
     app.activationPolicy = NSApplicationActivationPolicyRegular;
     NSScreen *s = NSScreen.mainScreen;
     Window *w = [[Window alloc] initWithContentRect:s.frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-    w.level = NSScreenSaverWindowLevel; w.opaque = YES; w.backgroundColor = NSColor.blackColor;
+    NSColor *const dim = [NSColor colorWithWhite:.16 alpha:1];
+    w.level = NSScreenSaverWindowLevel; w.opaque = YES; w.backgroundColor = dim;
     NSView *v = [[NSView alloc] initWithFrame:s.frame];
     layer = [CAMetalLayer new];
-    layer.device = gpu; layer.pixelFormat = MTLPixelFormatBGR10A2Unorm; layer.framebufferOnly = !getenv("TEST_PLAIN"); layer.maximumDrawableCount = 3; layer.opaque = YES;
-    CGColorSpaceRef pq = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ); layer.colorspace = pq; layer.wantsExtendedDynamicRangeContent = YES;
+    layer.device = gpu; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = getenv("TEST_COMPRESSED") != NULL; layer.maximumDrawableCount = 3; layer.opaque = YES;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB); layer.colorspace = srgb;
     const NSUInteger W = (NSUInteger)(s.frame.size.width * s.backingScaleFactor), H = (NSUInteger)(s.frame.size.height * s.backingScaleFactor);
     layer.drawableSize = CGSizeMake(W, H); layer.contentsScale = s.backingScaleFactor;
     layer.frame = v.bounds;
     v.layer = layer; v.wantsLayer = YES; w.contentView = v;
     w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
     [app finishLaunching]; [w makeKeyAndOrderFront:nil]; [w orderFrontRegardless]; [app activateIgnoringOtherApps:YES]; [NSCursor hide];
-    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:W height:H mipmapped:NO];
-    t.usage = MTLTextureUsageShaderRead; t.storageMode = MTLStorageModeShared;
-    uint32_t *c = malloc(W * H * 4);
-    for (int i = 0; i < 4; i++) {
-        uint32_t h = 1 + (uint32_t)i;
-        for (NSUInteger k = 0; k < W * H; k++) { h = h * 1664525u + 1013904223u; const uint32_t g = 200 + (h >> 24); c[k] = 3u << 30 | (g / 2) << 20 | g << 10 | (g / 2); }   // green, and nothing to compress
-        noise[i] = [gpu newTextureWithDescriptor:t];
-        [noise[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:c bytesPerRow:W * 4];
-    }
-    free(c);
-    id<MTLLibrary> l = [gpu newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3.0f : -1.0f, i == 2 ? 3.0f : -1.0f, 0, 1); }\n"
-        @"fragment float4 f(float4 at [[position]], texture2d<float, access::read> t [[texture(0)]]) { return t.read(uint2(at.xy)); }\n" options:nil error:nil];
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [l newFunctionWithName:@"v"]; d.fragmentFunction = [l newFunctionWithName:@"f"]; d.colorAttachments[0].pixelFormat = layer.pixelFormat;
-    copies = [gpu newRenderPipelineStateWithDescriptor:d error:nil];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         usleep(1200000);                            // until macOS gives the screen to it alone
         // Does anybody see it at all? Else every number behind this says nothing.
         __block _Atomic int seen = 0;
+        id<MTLCommandQueue> first = [gpu newCommandQueue];
         for (int i = 0; i < 30; i++) @autoreleasepool {
             id<CAMetalDrawable> x = [layer nextDrawable];
-            id<MTLCommandBuffer> c = [[gpu newCommandQueue] commandBuffer];
+            if (!x) continue;
+            id<MTLCommandBuffer> c = [first commandBuffer];
             MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = x.texture; pass.colorAttachments[0].loadAction = MTLLoadActionClear; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            const double g = grey();
+            pass.colorAttachments[0].texture = x.texture; pass.colorAttachments[0].loadAction = MTLLoadActionClear; pass.colorAttachments[0].clearColor = MTLClearColorMake(g, g, g, 1); pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             [[c renderCommandEncoderWithDescriptor:pass] endEncoding];
             [x addPresentedHandler:^(id<MTLDrawable> y) { if (y.presentedTime > 0) atomic_fetch_add(&seen, 1); }];
             [c presentDrawable:x]; [c commit];
         }
         usleep(100000);
-        __block int visible = 0;
-        dispatch_sync(dispatch_get_main_queue(), ^{ visible = (w.occlusionState & NSWindowOcclusionStateVisible) != 0; });
-        if (atomic_load(&seen) < 10) { printf("window-reuse: macOS shows none of it (%d of 30, the window is %s): nothing is measured\n", atomic_load(&seen), visible ? "visible" : "covered"); fflush(stdout); _exit(3); }
-        printf("window-reuse: %lux%lu, HDR10, the window's memory %s\n", (unsigned long)W, (unsigned long)H, layer.framebufferOnly ? "compressed" : "plain");
-        for (int k = 0; k < WAYS; k++) if (only < 0 || only == k) way(k, seconds);
-        // And with changes: a small window that comes and goes on top makes macOS put the picture together with it, and then not.
-        __block NSWindow *top;
+        if (atomic_load(&seen) < 10) { printf("window-reuse: macOS shows none of it (%d of 30): nothing is measured\n", atomic_load(&seen)); fflush(stdout); _exit(3); }
+        printf("window-reuse: %lux%lu, dim grey, the window's memory %s\n -- alone on the screen, as fast as it goes (a title's video without a limit):\n", (unsigned long)W, (unsigned long)H, layer.framebufferOnly ? "compressed" : "plain");
+        for (int k = DIRECT; k <= DIRECT_HELD; k++) way(k, 0, seconds);
+        puts(" -- alone, 80 a second at times of their own:");
+        for (int k = LATE_HELD; k <= DIRECT_HELD; k++) way(k, 80, seconds);
+        // Changes of the way: a small window of the same grey that comes and goes on top makes macOS put the picture together with it, and then not.
         dispatch_sync(dispatch_get_main_queue(), ^{
-            top = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 24, 24) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-            top.level = NSScreenSaverWindowLevel + 1; top.backgroundColor = NSColor.grayColor; top.releasedWhenClosed = NO;
+            NSWindow *top = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 40, 24, 24) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+            top.level = NSScreenSaverWindowLevel + 1; top.backgroundColor = dim; top.releasedWhenClosed = NO; top.hasShadow = NO;
             __block int up = 0;
             [NSTimer scheduledTimerWithTimeInterval:.4 repeats:YES block:^(NSTimer *x) { (void)x; if (up ^= 1) [top orderFrontRegardless]; else [top orderOut:nil]; }];
         });
-        puts("  -- with a small window that comes and goes on top, every 0.4 s:");
-        for (int k = 0; k < WAYS; k++) if (only < 0 || only == k) way(k, seconds);
+        puts(" -- something comes and goes on top, as fast as it goes:");
+        for (int k = DIRECT; k <= DIRECT_HELD; k++) way(k, 0, seconds);
+        puts(" -- the same, 80 a second at times of their own:");
+        for (int k = LATE; k < WAYS; k++) way(k, 80, seconds);
         _exit(0);
     });
     [app run];
@@ -261,7 +239,7 @@ int main(int argc, char **argv)
     @autoreleasepool {
         setenv("WINMAC_WINDOW_HOLD", "1", 1);
         numbers();
-        if (argc > 1) screen(argc > 2 ? atof(argv[2]) : 3, getenv("TEST_WAY") ? atoi(getenv("TEST_WAY")) : -1);
+        if (argc > 1) screen(argc > 2 ? atof(argv[2]) : 2);
         return 0;
     }
 }
