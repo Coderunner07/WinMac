@@ -745,7 +745,19 @@ A layer has three drawables at most, one of them on the screen, so the three pic
 - **Take a target that divides the display's rate.** On a 120 Hz display 60 and 120 are even. 80 is not: its pictures stand 8.3 and 16.7 ms.
 - Up to three frames are under way instead of two, with up to six textures each of the window's size.
 
-Not compared in the game yet. Measured with the real presenter in a test window: M5 Pro (24 GB, macOS 27.3), mains power, 1920x1080 output on the built-in 120 Hz display, 8 bits, display sync on, a made-up title of 22 to 45 ms a frame with GPU time to spare. The runs of 9 s took turns with `WINMAC_METALFX_FG_FACTOR=3`, two rounds, each read from 2.5 s on. No picture is made there: this is when pictures are shown, not what making them costs. Error: how far the motion shown between two pictures is from the time between them.
+In the game, on an M5 Pro (24 GB, macOS 27.3, mains power, built-in display): the short Rush Hour scene (60 s), full screen, 1920x1080 output, Series X with `WINMAC_PRO_LOOK=1`, `RAYS=1`, render 66 %, MetalFX temporal, `WINMAC_FRAME_RATE=30`, one after the other with 40 s between them, read with `WINMAC_PACE_32=1`:
+
+| In the order run | rendered / shown a second | pictures that stood over 25 ms, a minute | 95 % of the steps within | change from one step to the next, mean | from ready to the screen, median / 95 % |
+|---|---|---|---|---|---|
+| `TARGET=60` | 26.4 / 60.0 | 6 | 16.7 ms | 0.5 ms | 76 / 99 ms |
+| `FACTOR=3` | 25.8 / 77.9 | 62 | 25.0 ms | 7.1 ms | 65 / 81 ms |
+| `TARGET=60` | 26.0 / 60.0 | 4 | 16.7 ms | 0.3 ms | 82 / 99 ms |
+| `TARGET=60` | 24.8 / 60.0 | 13 | 16.7 ms | 0.6 ms | 82 / 99 ms |
+| `FACTOR=3` | 24.3 / 73.2 | 62 | 16.7 ms | 6.7 ms | 57 / 75 ms |
+
+With the target 96 to 98 % of the pictures stood within 3 ms of 16.7 ms. Making pictures took 3.5 to 3.7 ms of GPU time a rendered frame in the middle in both. One more run with `FACTOR=3`, ahead of these, is left out: two frames took the GPU about half a second each. `4` and other targets were not run in the game this way.
+
+With the real presenter in a test window: M5 Pro (24 GB, macOS 27.3), mains power, 1920x1080 output on the built-in 120 Hz display, 8 bits, display sync on, a made-up title of 22 to 45 ms a frame with GPU time to spare. The runs of 9 s took turns with `WINMAC_METALFX_FG_FACTOR=3`, two rounds, each read from 2.5 s on. No picture is made there: this is when pictures are shown, not what making them costs. Error: how far the motion shown between two pictures is from the time between them.
 
 | Round, in the order run | shown a second | mean error | median from drawn to shown |
 |---|---|---|---|
