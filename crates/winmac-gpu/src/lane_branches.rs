@@ -56,12 +56,24 @@ enum Rule {
     List(Vec<String>),
 }
 
+fn is_explicit_off(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+}
+
 fn parse_rule(raw: &str) -> Rule {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "0" {
+    if is_explicit_off(trimmed) {
         return Rule::Off;
     }
-    if trimmed == "1" {
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
         return Rule::Base;
     }
     if trimmed.eq_ignore_ascii_case("rt") || trimmed == "2" {
@@ -84,7 +96,14 @@ fn rule() -> &'static Rule {
         let raw = std::env::var("WINMAC_LANE_BRANCHES").unwrap_or_default();
         let parsed = parse_rule(&raw);
         match &parsed {
-            Rule::Off => {}
+            Rule::Off => {
+                if !is_explicit_off(raw.trim()) {
+                    tracing::warn!(
+                        value = %raw,
+                        "WINMAC_LANE_BRANCHES: unrecognized value (expected 0|1|rt|rt-all or comma-separated 16-hex hashes); off"
+                    );
+                }
+            }
             Rule::Base => tracing::info!(
                 programs = PROGRAMS.len(),
                 "WINMAC_LANE_BRANCHES=1: programs whose lanes go round what they do not need (WINMAC_SHADER_CLEAN)"
@@ -183,11 +202,17 @@ mod tests {
             assert_eq!(with.shader_clean, clean::ALL | clean::LANES, "{name}");
         }
         assert_eq!(parse_rule("0"), Rule::Off);
+        assert_eq!(parse_rule("off"), Rule::Off);
+        assert_eq!(parse_rule("false"), Rule::Off);
         assert_eq!(parse_rule("1"), Rule::Base);
+        assert_eq!(parse_rule("true"), Rule::Base);
+        assert_eq!(parse_rule("yes"), Rule::Base);
+        assert_eq!(parse_rule("on"), Rule::Base);
         assert_eq!(parse_rule("rt"), Rule::Rt);
         assert_eq!(parse_rule("2"), Rule::Rt);
         assert_eq!(parse_rule("rt-all"), Rule::RtAll);
         assert_eq!(parse_rule("3"), Rule::RtAll);
+        assert_eq!(parse_rule("rtall"), Rule::Off);
         let unhashed = hash("0123456789abcdef");
         let resolve_bytes = b"\0CS_RaytracingResolve_c2566347_Wrapped\0";
         let blur_bytes = b"\0CS_GaussianBlur_Wrapped\0";
