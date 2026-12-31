@@ -105,7 +105,7 @@ static int nr;                              // of the title's picture; its colou
 static int level(int n) { return 40 + n * 20 % 160; }
 static int first_of_run, seen_before, title_us = 6000;
 // How long the title stood in each present() of this phase. Told apart when the GPU's own times are known: what a single order of the network kept it busy meanwhile, and the rest, which is waiting of ours or of the window.
-static struct stand { int nr; double from, to; } stands[4096];
+static struct stand { int nr; double from, to, held; } stands[4096];      // held: on purpose, so that a title that keeps the GPU busy does not run ahead (fl_lets)
 static int stands_n;
 enum { NO_HUD, OWN_PLANE, IN_PICTURE };         // the HUD: none, in a plane of its own, or drawn into the picture behind a copy of the scene (fg-ui-split.h)
 static void picture_(int with_hud)
@@ -145,7 +145,7 @@ static void picture_(int with_hud)
         CHECK(p.ok, "picture %d was not presented", n);
         const u64 to_ = now_ns();
         CHECK(stands_n < 4096);
-        if (n >= 12) stands[stands_n++] = (struct stand){ n, from * 1e-9, to_ * 1e-9 };
+        if (n >= 12) stands[stands_n++] = (struct stand){ n, from * 1e-9, to_ * 1e-9, rs_late ? fl_share_held : 0 };
         CHECK(n < 12 || now_ns() - from < 500000000ull, "the title stood for %.0f ms at picture %d", (now_ns() - from) * 1e-6, n);
         usleep((useconds_t)title_us);
     }
@@ -186,15 +186,17 @@ static int looks(const char *name, int with_hud, int mixed)
 
     }
     CHECK(next == nr + 1, "%s: the last one shown is %d of %d", name, next - 1, nr);
-    double stood = 0, busy = 0, ours = 0;
+    double stood = 0, busy = 0, ours = 0, held = 0;
     int worst = 0;
     for (int i = 0; i < stands_n; i++) {
-        const double all_ = stands[i].to - stands[i].from, chip = stub_busy(stands[i].from, stands[i].to);
+        const double all_ = stands[i].to - stands[i].from, waited = all_ - stands[i].held, chip = stub_busy(stands[i].from, stands[i].to - stands[i].held);
         if (all_ > stood) { stood = all_; busy = chip; }
-        if (all_ - chip > ours) { ours = all_ - chip; worst = stands[i].nr; }
+        held = fmax(held, stands[i].held);
+        if (waited - chip > ours) { ours = waited - chip; worst = stands[i].nr; }
     }
     stands_n = 0;
-    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most, the title stood %.1f ms at most (%.1f of it one order of the network), %.1f beside such an order\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3, stood * 1e3, busy * 1e3, ours * 1e3);
+    printf("redstone-present: %-34s %3d pictures, %3d made ones (%d not half and half), longest gap %.0f ms, uneven by %.0f at most, the title stood %.1f ms at most (%.1f of it one order of the network); it waited %.1f beside such an order and was held %.1f on purpose\n", name, nr + 1 - first_of_run, made, metalfx, gap * 1e3, uneven * 1e3, stood * 1e3, busy * 1e3, ours * 1e3, held * 1e3);
+    CHECK(held < FL_HOLD + 0.002, "%s: held for %.1f ms", name, held * 1e3);
     // Beside a single order that the GPU is at it may stand for one picture of the screen. A title whose pair does not fit between two of its calls
     // (6 ms, and the screen shows the two for 16.7) waits for the screen itself, whichever way the pictures go: that is a pair's two.
     CHECK(ours < (title_us * 1e-6 < 2 / 120.0 ? 2 : 1) / 120.0 + 0.001, "%s: the title stood for %.1f ms beside an order of the network, at picture %d", name, ours * 1e3, worst);

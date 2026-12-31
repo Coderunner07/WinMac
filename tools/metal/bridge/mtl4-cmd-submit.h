@@ -184,7 +184,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 {
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        const double asks = gg_begins();
         pthread_mutex_lock(&submit_lock);
+        gg_ends("a submit waits for the lock", asks);
         if (fg_composite_target) {
             unsigned later = fg_tail_target_write_op(fg_composite_target, w, 0, a->words);
             if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
@@ -3993,7 +3995,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
 static NTSTATUS submit_mtl4(struct submit_args *a)
 {
-    if (@available(macOS 26.0, *)) return submit_mtl4_impl(a);
+    if (@available(macOS 26.0, *)) {
+        const double begins = gg_begins();
+        const NTSTATUS is = submit_mtl4_impl(a);
+        gg_ends("a submit, its wait for the lock included", begins);
+        return is;
+    }
     return 0;
 }
 

@@ -45,7 +45,7 @@ static void al_sleep(double seconds)
 #endif
 static os_unfair_lock al_lock = OS_UNFAIR_LOCK_INIT;
 static ALState al_state;                            // all of these under al_lock
-static struct al_picture { ALFrame f; int open, orders, closed, made; double shown_made, room, lost, cost, did, reserve; } al_ring[AL_RING];     // orders: so many of the pair's are not done yet; closed: there are no more
+static struct al_picture { ALFrame f; int open, orders, closed, made; double shown_made, room, lost, cost, did, reserve; int apart, side; double all; } al_ring[AL_RING];     // orders: so many of the pair's are not done yet; closed: there are no more; the last three: al_apart
 static struct al_title { unsigned nr; double asked, origin, slack, flip, ready; int side, settled; } al_titles[AL_RING];        // what the title's own threads tell of one
 static struct al_look { double asked, went; int side, settled; } al_looks[AL_LOOKS];    // when the title wanted to look at the controller, and when it did
 static unsigned al_look_n;                          // how often it has
@@ -110,6 +110,7 @@ static u64 al_part(void)
     return which;
 }
 static void al_settle(void);
+static void al_beside(struct al_picture *p, int made, double to, int well);
 static void al_part_over(u64 which, double from, double to, int well)
 {
     if (!which) return;
@@ -150,7 +151,8 @@ static void al_sends(u64 frame, int last)           // right before the commit o
     const double now = al_now();
     os_unfair_lock_lock(&al_lock);
     struct al_picture *p = al_of((unsigned)frame);
-    if (p) { if (!p->f.sent) p->f.sent = now; p->orders++; p->closed |= last; }
+    if (p && !p->apart) { if (!p->f.sent) p->f.sent = now; p->orders++; p->closed |= last; }
+    else if (p && last && !p->closed) { p->f.lost = p->closed = 1; al_settle(); }          // its first act never went
     os_unfair_lock_unlock(&al_lock);
 }
 static void al_drop(u64 frame)                      // the window had no picture for it: it is not shown
@@ -161,13 +163,56 @@ static void al_drop(u64 frame)                      // the window had no picture
     if (p) { p->f.lost = p->closed = 1; p->f.from = p->f.to = al_now(); al_settle(); }
     os_unfair_lock_unlock(&al_lock);
 }
-// One of the pair's orders is over. made: it drew the made picture.
-static void al_pair_over(int made, u64 frame, double from, double to, int well)
+// The made picture of `frame` is worked out by another chip for the most part (fg-redstone-neural.h). Then it and the title's own are drawn long after the title's work for the pair is over, while the graphics chip
+// is at the title's next picture. Taken for one piece, the pair would end in the middle of that one: what the chip did for the next picture until then would not count (al_took), there would seem to be room where
+// there is none (al_room), and nothing would tell that the chip waits (lost). So here the pair is over with the title's own order (al_row_over), and the made picture counts until the first act is (al_act_over),
+// which is what the plan of made pictures adds the other chip's time to. What comes later runs beside the next picture's parts, and is in what those take.
+static void al_apart(u64 frame)
 {
     if (!al_mode()) return;
     os_unfair_lock_lock(&al_lock);
     struct al_picture *p = al_of((unsigned)frame);
-    if (p && p->orders > 0) {
+    if (p) p->apart = 1;
+    os_unfair_lock_unlock(&al_lock);
+}
+static void al_act(u64 frame)                       // right before the commit of the first act
+{
+    if (!al_mode()) return;
+    os_unfair_lock_lock(&al_lock);
+    struct al_picture *p = al_of((unsigned)frame);
+    if (p && p->apart) { p->orders++; p->closed = 1; }
+    os_unfair_lock_unlock(&al_lock);
+}
+static void al_act_over(u64 frame, double from, double to, int well)
+{
+    if (!al_mode()) return;
+    os_unfair_lock_lock(&al_lock);
+    struct al_picture *p = al_of((unsigned)frame);
+    if (p && p->apart && p->orders > 0) {
+        if (!well || !(from > 0 && to >= from)) p->f.lost = 1;
+        else p->f.made = to;
+        p->orders--;
+        al_settle();
+    }
+    os_unfair_lock_unlock(&al_lock);
+}
+// One of the late ones is over: for the log alone, which tells when the chip was done with both. al_lock held.
+static void al_beside(struct al_picture *p, int made, double to, int well)
+{
+    if (!well) return;
+    if (made && p->f.nr <= al_state.nr) p->f.made = fmax(p->f.made, to);
+    const double before = fmax(p->all, p->f.to);
+    p->all = fmax(before, to);
+    if (p->side) al_sums[p->side - 1].done += p->all - before;
+}
+// One of the pair's orders is over. made: it drew the made picture.
+static void al_over(int made, int row, u64 frame, double from, double to, int well)
+{
+    if (!al_mode()) return;
+    os_unfair_lock_lock(&al_lock);
+    struct al_picture *p = al_of((unsigned)frame);
+    if (p && p->apart && !row) al_beside(p, made, to, well);
+    else if (p && p->orders > 0) {
         if (!well || !(from > 0 && to >= from)) { p->f.lost = 1; from = to = al_now(); }
         if (!p->f.from || from < p->f.from) p->f.from = from;
         if (made) p->f.made = fmax(p->f.made, to);
@@ -177,6 +222,8 @@ static void al_pair_over(int made, u64 frame, double from, double to, int well)
     }
     os_unfair_lock_unlock(&al_lock);
 }
+static void al_pair_over(int made, u64 frame, double from, double to, int well) { al_over(made, 0, frame, from, to, well); }
+static void al_row_over(u64 frame, double from, double to, int well) { al_over(0, 1, frame, from, to, well); }      // the title's own order, on its own queue
 static void al_settle(void)                         // hands on what the chip is done with, in order; al_lock held
 {
     for (;;) {
@@ -207,7 +254,8 @@ static void al_settle(void)                         // hands on what the chip is
         s->most = fmax(s->most, held);
         s->lead += p->f.from - p->f.origin - p->did;
         s->lost += p->lost;
-        s->done += p->f.to - p->f.origin;
+        s->done += fmax(p->all, p->f.to) - p->f.origin;
+        p->side = 1 + t->side;
     }
 }
 static void al_shown(u64 frame, int real, double time)     // when the window really showed it
@@ -223,7 +271,7 @@ static void al_shown(u64 frame, int real, double time)     // when the window re
         const ALFrame *f = &p->f;
         fprintf(stderr, "ANTILAG %u %d%d at %.6f held %.3f slack %.3f ready %.3f flip %.3f called %.3f got %.3f sent %.3f from %.3f made %.3f to %.3f shown %.3f %.3f | did %.3f room %.3f lost %.3f cost %.3f reserve %.3f parts %d%s\n", f->nr, t->side, t->settled, o,
                 (o - t->asked) * 1e3, t->slack * 1e3, (f->ready - o) * 1e3, f->flip > 0 ? (f->flip - o) * 1e3 : 0.0, (f->called - o) * 1e3, (f->got - o) * 1e3, (f->sent - o) * 1e3, (f->from - o) * 1e3, f->made > 0 ? (f->made - o) * 1e3 : 0.0,
-                (f->to - o) * 1e3, p->shown_made > 0 ? (p->shown_made - o) * 1e3 : 0.0, (time - o) * 1e3, p->did * 1e3, p->room * 1e3, p->lost * 1e3, p->cost * 1e3, p->reserve * 1e3, f->parts, f->lost ? " incomplete" : "");
+                (fmax(p->all, f->to) - o) * 1e3, p->shown_made > 0 ? (p->shown_made - o) * 1e3 : 0.0, (time - o) * 1e3, p->did * 1e3, p->room * 1e3, p->lost * 1e3, p->cost * 1e3, p->reserve * 1e3, f->parts, f->lost ? " incomplete" : "");
     }
     if (p && !real) { p->shown_made = p->made++ ? fmin(p->shown_made, time) : time; }         // of several the first: what is told is how long it takes until the player sees something of it
     else if (p && t->nr == (unsigned)frame && t->settled && time > t->origin && time - t->origin < 1) {

@@ -1526,7 +1526,11 @@ static BOOL present_mtl4_body_impl(
     void (^show_made)(id<MTL4CommandQueue>) = nil;
     void (^leave_made)(void) = nil; // or this, when it is not shown after all
     void (^show_soon)(id<MTL4CommandQueue>) = nil, (^leave_soon)(void) = nil; // the same of one that waits for no network
-    if (rs.asks) rs_order(&rs, handoff_val, drawable, frame_id, rs_called);
+    if (rs.asks) {
+        const double writes = gg_begins();
+        rs_order(&rs, handoff_val, drawable, frame_id, rs_called);
+        gg_ends("Redstone's orders are written", writes);
+    }
     if (rs.ours) {
         if (rs.n) {
             disp_settled = YES; // drawn as it is, like the title's own (what else would mend it: see fg-redstone.h)
@@ -1992,8 +1996,11 @@ static BOOL present_mtl4_body(
     u64 start, u64 before_fg, u64 before_real, u64 real_ns)
 {
     if (@available(macOS 26.0, *)) {
-        return present_mtl4_body_impl(a, drawable, drawable_interp, target, fit, viewport,
-                                      pipeline, start, before_fg, before_real, real_ns);
+        const double begins = gg_begins();
+        const BOOL is = present_mtl4_body_impl(a, drawable, drawable_interp, target, fit, viewport,
+                                               pipeline, start, before_fg, before_real, real_ns);
+        gg_ends("a present has the lock", begins);
+        return is;
     }
     return NO;
 }

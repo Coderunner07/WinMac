@@ -310,7 +310,7 @@ static BOOL rs_keep(struct rs_turn *t, id<MTLTexture> src, id<MTLTexture> overla
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)keep; (void)writes;
         if (first) fl_begun(fb.GPUStartTime);
-        al_pair_over(0, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
+        al_row_over(frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
         mtl4_slow_note("frame generation (the picture kept)", sent, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
@@ -549,7 +549,8 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
         if (done.status < MTLCommandBufferStatusCommitted) return;
         const BOOL well = done.status == MTLCommandBufferStatusCompleted;
         const double from = done.GPUStartTime, to = done.GPUEndTime;
-        al_pair_over(1, frame_id, from, to, well);
+        if (a) al_act_over(frame_id, from, to, well);
+        else al_pair_over(1, frame_id, from, to, well);
         rs_spent(done, a ? "Redstone, act 1" : "Redstone");
         if (soon) soon(well ? to : 0);
         if (a) {
@@ -576,7 +577,8 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     j->chain = rs_chain;
     const uint32_t epoch = m4q_epoch(M4Q_MAIN);         // a queue given up raises its numbers too, for pictures that were never drawn
     j->good = ^BOOL { return m4q_epoch(M4Q_MAIN) == epoch && !atomic_load(&mtl4_gpu_halted) && !atomic_load(&mtl4_residency_released); };
-    j->sends = ^{ al_sends(frame_id, 0); };
+    if (a) al_apart(frame_id);
+    j->sends = a ? ^{ al_act(frame_id); } : ^{ al_sends(frame_id, 0); };
     const NSUInteger in_w = r.depth.width, in_h = r.depth.height;
     const float near_plane = fg_snap_near, far_plane = fg_snap_far, fov = fg_snap_fov;
     const BOOL neural = a != nil;
