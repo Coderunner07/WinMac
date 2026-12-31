@@ -57,7 +57,11 @@ if [ "$URL" = "$FROM" ] && curl -fsSL --retry 3 --connect-timeout 20 --max-files
     mkdir "$work/x"
     # tar misses the end of the archive, which is not in the part, and says so. What it took out is checked instead.
     tar -xf "$work/part" -C "$work/x" --exclude '._*' 2> /dev/null || true
-    if [ -d "$work/x/$INSIDE" ]; then mv "$work/x/$INSIDE" "$work/wine.app"; fi
+    if [ -d "$work/x/$INSIDE" ]; then
+        mv "$work/x/${INSIDE%/}" "$work/wine.app"
+        # Which file is a program stands at the end of the archive too.
+        chmod 755 "$work/wine.app/Contents/MacOS/wine" || true
+    fi
     if verify "$work/wine.app"; then place; fi
     rm -rf "$work/wine.app"
 fi
