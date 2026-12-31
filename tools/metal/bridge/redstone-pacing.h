@@ -91,6 +91,8 @@ typedef struct {
     double spare;               // so long ahead of its time the first made one is to be done
     double slim;                // so much time the last one had that was late by itself, of several the least
     double firm, low;           // until then the way from the chip to the screen is not taken to be shorter: it was not, the last time. And the shortest it was of late while they showed after their time
+    int sooner;                 // the way is tried as by plan_shorter (WINMAC_FG_SOONER)
+    double bound, hold, tries;  // a way as short as this was too short, the last time (0: not known); for how long nothing shorter is tried then, and until when
     int placed;                 // the last real one that was seen showed when it was to, but for whole pictures of the screen
     int bare;                   // so many of the title's in a row have no made one ahead of them: there is no room for one on the screen
     int any, row;               // a made picture can be of any time between the two real ones: so there are rows of one as well, where two pictures fill the screen. And for how many the last pair had a row (0: it had none)
@@ -126,6 +128,12 @@ static void plan_coarse(FGPlan *s)
 #define PLAN_SPARE 0.0025       // and so long before its time a picture is to be done on one that does not
 #define PLAN_OWN 0.004          // where the next pair waits for nothing (FGPlan.own) there is room to show both much later. That much of it is taken for even gaps, as there was before: it all adds to what the player waits
 
+#define PLAN_NEAR 0.0005        // so far above the way that was too short it stays, until that is tried again
+#define PLAN_PART 0.02          // and from further away it goes there by so much of what is between with each picture
+#define PLAN_HOLD 3.0           // s until it is tried again, twice as long each time in vain, up to
+#define PLAN_HOLD_MOST 20.0
+#define PLAN_TRIED 2.0          // and what is late sooner than this behind a try was that try
+
 static double plan_middle(double a, double b, double c) { return fmax(fmin(a, b), fmin(fmax(a, b), c)); }
 static double plan_slot(FGPlan *s, double due, double step)
 {
@@ -134,6 +142,31 @@ static double plan_slot(FGPlan *s, double due, double step)
     s->off = at - due;
     return at;
 }
+
+// The way from the chip to the screen can only be found out by trying: a picture that has its time shows then, however much sooner it could have. In a window it is some 13 ms longer than where nothing else is on the
+// screen, and it is longer for a while behind a picture that took long. With a hundredth of a millisecond less for each picture the player waited for most of a minute as if it still were. So it goes back soon to just
+// above the last one that was too short, and after a while to where every plan begins: if that one was not the way's doing, or the way is another by now, nobody else would find out. Each try in vain is a picture or two that
+// show late, so the next one comes later. Below where every plan begins it is tried little by little, as ever.
+// Not where the window holds the title up, for there the plan is another, and not ahead of rows: those find their own way soon (plan_row_shown).
+static int plan_tries(const FGPlan *s) { return s->sooner && s->own && s->most < 2; }
+static void plan_shorter(FGPlan *s, double now, double step)
+{
+    if (!plan_tries(s)) { s->way = fmax(0, s->way - step); return; }
+    const double over = s->way - (now < s->tries ? fmax(s->bound + PLAN_NEAR, 0.5 * s->least) : 0.5 * s->least);
+    if (over > step) s->way -= fmax(step, PLAN_PART * over);
+    else if (now >= s->tries) s->way = fmax(0, s->way - step);
+}
+// The way was too short, and is taken to be longer from here on.
+static void plan_longer(FGPlan *s, double now, double way)
+{
+    if (!plan_tries(s)) { s->way = way; return; }
+    s->hold = s->tries > 0 && now - s->tries < PLAN_TRIED ? fmin(PLAN_HOLD_MOST, 2 * s->hold) : PLAN_HOLD;
+    s->bound = s->way;
+    s->tries = now + s->hold;
+    s->way = way;
+}
+// The window is shown in another way, over the whole screen or not any more: nothing is known of its way.
+static void plan_window(FGPlan *s) { if (plan_tries(s)) s->bound = s->hold = s->tries = s->firm = 0; }
 
 // Ahead of asking the window for its pictures. 1: for a made one too. 0: for the real one alone.
 static int plan_two(FGPlan *s, double now)
@@ -580,6 +613,10 @@ static void plan_shown(FGPlan *s, const FGPair *p)
         s->moved = 0;
         if (fabs(whole) > 0.001) return;                        // asked for before that was known
     }
-    if (late > half) { if (++s->late >= 2 && took > s->way) s->way += 0.5 * (took - s->way); }
-    else { s->late = 0; s->way = s->blind ? fmax(PLAN_SPARE, s->way - 0.000002) : fmax(0, fmin(s->way, gap) - 0.00001); }
+    if (late > half) { if (++s->late >= 2 && took > s->way) plan_longer(s, p->called, s->way + 0.5 * (took - s->way)); }
+    else {
+        s->late = 0;
+        if (s->blind) s->way = fmax(PLAN_SPARE, s->way - 0.000002);
+        else { s->way = fmin(s->way, gap); plan_shorter(s, p->called, 0.00001); }
+    }
 }
