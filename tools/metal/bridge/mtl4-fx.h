@@ -185,6 +185,7 @@ static void mtl4_fx_init(void)
 {
     if (!device) return;
     fm_others = mtl4_fx_others;
+    wr_more = tp_line;
     const char *e = getenv("WINMAC_MTL4_FX");
     if (e && !strcmp(e, "0")) return;
     if (@available(macOS 26.0, *)) {
@@ -1924,13 +1925,14 @@ static BOOL present_mtl4_body_impl(
     const int first_order = rs_late && fl_first();
     const BOOL to_window = drawable && !fl_is(drawable);
     __block WinMacDrawn *rdrawn = nil;
-    __block u64 rput = 0;
+    __block u64 rput = 0, title_nr = 0;
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         NSError *const wrong = FP_ERROR(fb);
         fl_is_drawn(drawable, !wrong);
         if (to_window) fp_drawn(rdrawn, !wrong);
         wr_begins(rput, wrong ? 0 : fb.GPUStartTime);
+        if (title_nr) tp_reads(title_nr, wrong ? 0 : fb.GPUEndTime);
         if (first_order) fl_begun(fb.GPUStartTime);
         if (bare_ends) bare_ends(fb.GPUStartTime, wrong ? 0 : fb.GPUEndTime);
         defer_unresident_drain(real_defer_unres);
@@ -1956,6 +1958,12 @@ static BOOL present_mtl4_body_impl(
     u64 disp_done = ++mtl4_disp_val;
     // The next picture of Redstone's has places of its own that nobody reads any more, so the title's queue waits for nothing (redstone-line.h).
     if (!rs.ours) mtl4_disp_done_val = disp_done;
+    // The window reads the title's own texture, and nothing had the title's queue wait for that (title-pictures.h). With MetalFX it does, ahead of the next pair.
+    if (src) {
+        const int direct = !rs.ours && present_src == src;
+        const u64 needs = tp_presents((u64)(uintptr_t)(__bridge void *)src, disp_done, direct, &title_nr);
+        if (needs && tp_guards() && !fg_disp_ready && set3 < 0) qg_wait(QG_MAIN, q4, mtl4_disp_ev, needs);
+    }
     // Redstone's pictures may have their times, and what comes behind one may not overtake it (fg-redstone-neural.h).
     const double real_when = rs.n || rs.real_at > 0 ? rs.real_at : set3 < 0 && rs_choice.wanted && !fg_paced_real ? rn_alone(0.004) : 0;
     __block BOOL alone = NO; // the made picture that was to go ahead of it did not

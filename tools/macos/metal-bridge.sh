@@ -405,6 +405,7 @@ static int ct_on(void)
 #include "fault-priority.h"
 #include "frame-pace.h"
 #include "window-reuse.h"
+#include "title-pictures.h"
 #include "gpu-gaps.h"
 // WINMAC_ANTI_LAG: the title looks at the controller later.
 #include "anti-lag.h"
