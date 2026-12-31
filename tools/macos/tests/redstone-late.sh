@@ -31,7 +31,9 @@ static struct { void (*on_main_thread)(dispatch_block_t); } *macdrv;
 static void *metal_view;
 
 @interface Texture : NSObject @property NSUInteger width, height; @property MTLPixelFormat pixelFormat; @property int number; @end
-@implementation Texture @end
+@implementation Texture
+- (IOSurfaceRef)iosurface { return NULL; }
+@end
 @interface Encoder : NSObject { @public Texture *from; } @end
 @implementation Encoder
 - (void)setRenderPipelineState:(id)p { (void)p; }

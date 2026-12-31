@@ -1708,11 +1708,13 @@ static BOOL present_mtl4_body_impl(
         id<CAMetalDrawable> made = rs.ours ? rs.made[made_i].to : drawable_interp;
         const BOOL of_window = made && !fl_is(made);
         __block WinMacDrawn *idrawn = nil; // failed-pictures.h
+        __block u64 iput = 0; // window-reuse.h
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
             NSError *const wrong = FP_ERROR(fb);
             fl_is_drawn(made, !wrong);
             if (of_window) fp_drawn(idrawn, !wrong);
+            wr_begins(iput, wrong ? 0 : fb.GPUStartTime);
             fg3_written(writes, wrong != nil);
             al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !wrong);
             mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
@@ -1746,7 +1748,7 @@ static BOOL present_mtl4_body_impl(
             if (of_window) [to waitForDrawable:made];
             al_sends(frame_id, 0);
             if (made && al_mode()) [made addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 0, d.presentedTime); }];
-            if (of_window) idrawn = fp_watches();
+            if (of_window) { idrawn = fp_watches(); iput = wr_goes(made); }
             [to commit:&cb_i4 count:1 options:iopts];
             if (of_window) [to signalDrawable:made];
             const double when = made_when > 0 ? made_when : made && in_turn && !timed ? on_step_show(made, frame_id) : 0;
@@ -1921,11 +1923,13 @@ static BOOL present_mtl4_body_impl(
     const int first_order = rs_late && fl_first();
     const BOOL to_window = drawable && !fl_is(drawable);
     __block WinMacDrawn *rdrawn = nil;
+    __block u64 rput = 0;
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         NSError *const wrong = FP_ERROR(fb);
         fl_is_drawn(drawable, !wrong);
         if (to_window) fp_drawn(rdrawn, !wrong);
+        wr_begins(rput, wrong ? 0 : fb.GPUStartTime);
         if (first_order) fl_begun(fb.GPUStartTime);
         if (bare_ends) bare_ends(fb.GPUStartTime, wrong ? 0 : fb.GPUEndTime);
         defer_unresident_drain(real_defer_unres);
@@ -1958,7 +1962,7 @@ static BOOL present_mtl4_body_impl(
         if (to_window) [to waitForDrawable:drawable];
         al_sends(frame_id, 1);
         if (drawable && al_mode()) [drawable addPresentedHandler:^(id<MTLDrawable> d) { al_shown(frame_id, 1, d.presentedTime); }];
-        if (to_window) rdrawn = fp_watches();
+        if (to_window) { rdrawn = fp_watches(); rput = wr_goes(drawable); }
         [to commit:&cb_r4 count:1 options:ropts];
         if (to_window) [to signalDrawable:drawable];
         [to signalEvent:mtl4_disp_ev value:disp_done];
