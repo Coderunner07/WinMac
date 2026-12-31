@@ -142,18 +142,31 @@ static bool bt_encode(BtOutput *b, uint8_t out[2 * BT_OPUS], unsigned frame)
 // macOS can keep the pad in Bluetooth sniff mode, with room for one packet of
 // about 80 bytes every 7.5 ms (15 ms outside Game Mode). A full speaker report
 // then takes 50 ms or more, and most of the sound is lost while it waits.
-// Two late reports in a row switch the speaker to short frames for good.
-// WINMAC_DUALSENSE_BT_SHORT=0 keeps the full frames, 1 starts with short ones.
+// With WINMAC_DUALSENSE_BT_SHORT=auto two late reports in a row switch the
+// speaker to short frames for good. The launcher sets it on Apple family 10,
+// measured on an M5 Pro only. 1 starts with short frames, anything else keeps
+// the full ones.
 static int bt_short(const char *value)
 {
-    return !value ? -1 : !strcmp(value, "0") ? 0 : !strcmp(value, "1") ? 1 : -1;
+    return !value ? 0 : !strcmp(value, "auto") ? -1 : !strcmp(value, "1");
 }
 
-static bool bt_narrow(unsigned *frame, unsigned *late, double took)
+static bool bt_narrow(unsigned frame, unsigned *late, double took)
 {
     *late = took > BT_FRAMES / 48000. ? *late + 1 : 0;
-    if (*frame == BT_NARROW || *late < 2) return false;
-    *frame = BT_NARROW;
+    if (frame == BT_NARROW || *late < 2) return false;
+    *late = 0;
+    return true;
+}
+
+// The old encoder and its frame size stay until there is a new one.
+static bool bt_change(AudioConverterRef *opus, unsigned *frame, unsigned size)
+{
+    AudioConverterRef next = bt_encoder(size);
+    if (!next) return false;
+    AudioConverterDispose(*opus);
+    *opus = next;
+    *frame = size;
     return true;
 }
 
@@ -251,11 +264,8 @@ static void bt_tick(void)
     double sent = CACurrentMediaTime();
     bt.errors = bt_send(bt_pad, report, size) == kIOReturnSuccess ? 0 : bt.errors + 1;
     if (speaking && bt_short(getenv("WINMAC_DUALSENSE_BT_SHORT")) < 0 &&
-        bt_narrow(&bt_frame, &bt.late, CACurrentMediaTime() - sent)) {
-        AudioConverterDispose(bt.opus);
-        bt.opus = bt_encoder(bt_frame);
+        bt_narrow(bt_frame, &bt.late, CACurrentMediaTime() - sent) && bt_change(&bt.opus, &bt_frame, BT_NARROW))
         fprintf(stderr, "winmac_metal: slow Bluetooth link, DualSense speaker uses short frames\n");
-    }
     if (bt.errors == 3) atomic_store(&usb_failed, true);
 }
 

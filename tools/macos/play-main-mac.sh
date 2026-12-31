@@ -346,6 +346,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # The sun's shadow for every pixel, by the title's own programs for it: edges in the sun lose their teeth. On Apple
   # family 10 (M5, M6), where it costs little (an M6 is not measured). On the other families it comes with WINMAC_PRO_LOOK=1. 0 turns it off.
   if [ "$fg_family" = 1010 ]; then d WINMAC_FULL_SUN_SHADOWS 1; fi
+  # Shorter speaker frames for a DualSense whose Bluetooth link proves too slow for full ones. Applies to: Apple
+  # family 10 (M5, M6), measured on an M5 Pro only. The other families keep the full frames; 1 sends short ones there.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_DUALSENSE_BT_SHORT auto; fi
   # Indirect dispatches from the title's own arguments, but for the first behind a WINMAC_DRAIN_BEFORE commit (the meshlet
   # cull), which keeps the clamp (5): on for Apple family 10 (M5, M6), where far trees and buildings stayed steady in play
   # on an M5 Pro. 1 runs that one directly too and made them blink there. The other families take the clamp (0); on family 8 repro-native.sh may have set 4 before this.

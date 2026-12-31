@@ -92,13 +92,17 @@ static void signals(void)
 // carry full speaker reports, and it stays narrow from then on.
 static void narrow_link(void)
 {
-    assert(bt_short(NULL) < 0 && bt_short("") < 0 && bt_short("2") < 0 && !bt_short("0") && bt_short("1") == 1);
+    assert(!bt_short(NULL) && !bt_short("") && !bt_short("0") && bt_short("1") == 1 && bt_short("auto") < 0);
     unsigned frame = BT_OPUS, late = 0;
-    assert(!bt_narrow(&frame, &late, .050) && frame == BT_OPUS);
-    assert(!bt_narrow(&frame, &late, .001) && frame == BT_OPUS);
-    assert(!bt_narrow(&frame, &late, .050));
-    assert(bt_narrow(&frame, &late, .050) && frame == BT_NARROW);
-    assert(!bt_narrow(&frame, &late, .050) && !bt_narrow(&frame, &late, .001) && frame == BT_NARROW);
+    assert(!bt_narrow(frame, &late, .050) && !bt_narrow(frame, &late, .001) && !bt_narrow(frame, &late, .050));
+    assert(bt_narrow(frame, &late, .050));
+    // Without a new encoder the old one goes on with its own frame size.
+    AudioConverterRef full = bt_encoder(BT_OPUS), opus = full;
+    assert(full && !bt_encoder(0) && !bt_change(&opus, &frame, 0) && opus == full && frame == BT_OPUS);
+    assert(!bt_narrow(frame, &late, .050) && bt_narrow(frame, &late, .050)); // and it tries again
+    assert(bt_change(&opus, &frame, BT_NARROW) && opus && opus != full && frame == BT_NARROW);
+    assert(!bt_narrow(frame, &late, .050) && !bt_narrow(frame, &late, .050));
+    AudioConverterDispose(opus);
     // Every narrow frame has the same size and Opus mode, for silence, beeps
     // and noise. The pad distorts the sound where the mode changes.
     static BtOutput b;
