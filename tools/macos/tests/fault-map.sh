@@ -15,6 +15,13 @@ cat > "$TMP/test.m" <<'OBJC'
 typedef unsigned long long u64;
 #include "fault-map.h"
 #define IS(x, ...) do { if (!(x)) { printf("fault-map: not so (line %d, %s) ", __LINE__, #x); printf("" __VA_ARGS__); printf("\n"); return 1; } } while (0)
+// As a scaler of MetalFX's has its set: in a variable nobody but itself names
+@interface Scaler : NSObject { int size; id<MTLResidencySet> theirs; NSString *other; } @end
+@implementation Scaler
+- (instancetype)initWith:(id<MTLResidencySet>)s { if ((self = [super init])) { size = 1; theirs = s; other = @"x"; } return self; }
+@end
+@interface Larger : Scaler @end
+@implementation Larger @end
 static void report(const char *folder, const char *name, u64 address, int read)
 {
     char path[1024];
@@ -51,6 +58,20 @@ int main(int argc, char **argv)
         for (int i = 0; i < FM_GONE; i++) fm_leaves(buffer);            // so many later it is forgotten
         IS(!fm_look(gone.at, held, 0, 0, line, sizeof line), "%s", line);
         IS(fm_look(held[1].at + 4095, &held[1], 1, 0, line, sizeof line) > 1 && !fm_look(held[1].at + 4096, &held[1], 1, 0, line, sizeof line), "%s", line);
+        // What is in a set of somebody else's: through a thing that has one, in a class above its own, and the set itself
+        id<MTLResidencySet> set = [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+        [set addAllocation:picture];
+        [set commit];
+        for (int i = 0; i < 2; i++) {
+            NSMutableArray *things = [NSMutableArray new], *names = [NSMutableArray new];
+            fm_theirs(i ? (id)set : [[Larger alloc] initWith:set], "a scaler", things, names);
+            fm_theirs(nil, "nobody", things, names);
+            IS(things.count == 1 && things[0] == picture && [names[0] isEqual:@"a scaler"]);
+            struct fm_place its;
+            IS(fm_where(things[0], &its));
+            its.whose = [names[0] UTF8String];
+            IS(fm_look(its.at + 1, &its, 1, 0, line, sizeof line) == 1 && strstr(line, "which is in the set of a scaler"), "%s", line);
+        }
         // The reports: a new one of each kind, each told once, and one that is none of these
         report(argv[1], "gpuEvent-a.ips", held[0].at + 16, 0);
         report(argv[1], "gpuEvent-b.ips", 0x7000000000000, 1);

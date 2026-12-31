@@ -165,9 +165,25 @@ static void mtl4_detach_disp_residency(void)
     }
 }
 
+// What the fault map (fault-map.h) cannot find in our own residency set. submit_lock is held for a moment: these change under it.
+static void mtl4_fx_others(NSMutableArray *things, NSMutableArray *names)
+{
+    if (@available(macOS 26.0, *)) {
+        pthread_mutex_lock(&submit_lock);
+        id const window = fx4_scaler, title = mfx4_temporal;
+        NSMutableArray *const between = [NSMutableArray new];
+        for (int i = 0; i < MFX_FG_CACHE_CAP; i++) if (mfx_fg4_cache[i].interp) [between addObject:mfx_fg4_cache[i].interp];
+        pthread_mutex_unlock(&submit_lock);
+        fm_theirs(window, "the window's MetalFX scaler", things, names);
+        fm_theirs(title, "MetalFX' temporal scaler", things, names);
+        for (id x in between) fm_theirs(x, "MetalFX' frame interpolator", things, names);
+        fm_theirs(layer.residencySet, "the window's own pictures", things, names);
+    }
+}
 static void mtl4_fx_init(void)
 {
     if (!device) return;
+    fm_others = mtl4_fx_others;
     const char *e = getenv("WINMAC_MTL4_FX");
     if (e && !strcmp(e, "0")) return;
     if (@available(macOS 26.0, *)) {

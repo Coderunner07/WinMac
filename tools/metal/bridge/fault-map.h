@@ -2,15 +2,17 @@
 // WINMAC_GPU_FAULT_MAP=1 (off unless set, for whoever looks for a page fault of the GPU): what lies at the address. Metal only says that an order failed, and macOS' own report of it (gpuEvent-*.ips) only names an
 // address. Some seconds after a failure these reports are read here, and each address is looked for among all that the bridge holds in its residency set, and among the last FM_GONE things it took out of there, with
 // the time that was. So the log says whether it was ours, still held, taken out too early, or nothing the bridge ever had. Nothing is sent anywhere, and nothing is changed for the GPU.
+// What MetalFX makes for itself and the window's own pictures are in residency sets of theirs: those are looked through as well (fm_theirs), and named as such.
 // The addresses of textures and heaps come from methods Metal does not document: they are asked for only if they are there, and only here.
 #pragma once
 #include <dirent.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <sys/stat.h>
 
 enum { FM_GONE = 8192, FM_FILES = 48, FM_LINES = 200 };
 #define FM_WAIT 4.0                                 // s until macOS has written its report
-struct fm_place { u64 at, size; char what[56]; };
+struct fm_place { u64 at, size; char what[56]; const char *whose; };     // whose: nil for our own
 static struct fm_gone { struct fm_place p; double when; } fm_gone[FM_GONE];      // under fm_lock
 static unsigned fm_gone_n;
 static os_unfair_lock fm_lock = OS_UNFAIR_LOCK_INIT;
@@ -63,7 +65,8 @@ static int fm_look(u64 address, const struct fm_place *held, int n, double now, 
     size_t at = 0;
     line[0] = 0;
     for (int i = 0; i < n; i++) if (address >= held[i].at && address - held[i].at < held[i].size) {
-        if (at < room) at += (size_t)snprintf(line + at, room - at, "%s in %s at %llx + %llx of %llx, which is in the residency set", found ? ";" : "", held[i].what, held[i].at, address - held[i].at, held[i].size);
+        if (at < room) at += (size_t)snprintf(line + at, room - at, "%s in %s at %llx + %llx of %llx, which is in %s%s", found ? ";" : "", held[i].what, held[i].at, address - held[i].at, held[i].size,
+                                                       held[i].whose ? "the set of " : "the residency set", held[i].whose ?: "");
         found++;
     }
     os_unfair_lock_lock(&fm_lock);
@@ -113,6 +116,25 @@ static void fm_reads(const char *folder, time_t since, const struct fm_place *he
     closedir(d);
     if (!reports) fprintf(stderr, "winmac_metal: GPU fault map: macOS has written no new report in %s\n", folder);
 }
+// The residency sets that somebody else keeps: `of` is one, or a thing of MetalFX's that has one in it. Its variables are only looked at, and only those that hold an object.
+static void fm_theirs(id of, const char *whose, NSMutableArray *things, NSMutableArray *names)
+{
+    if (!of) return;
+    NSString *const name = [NSString stringWithUTF8String:whose];
+    void (^adds)(id<MTLResidencySet>) = ^(id<MTLResidencySet> set) { for (id a in set.allAllocations) { [things addObject:a]; [names addObject:name]; } };
+    if ([of conformsToProtocol:@protocol(MTLResidencySet)]) { adds(of); return; }
+    for (Class c = object_getClass(of); c && c != NSObject.class; c = class_getSuperclass(c)) {
+        unsigned n = 0;
+        Ivar *const all = class_copyIvarList(c, &n);
+        for (unsigned i = 0; i < n; i++) {
+            const char *const type = ivar_getTypeEncoding(all[i]);
+            id const x = type && type[0] == '@' ? object_getIvar(of, all[i]) : nil;
+            if ([x conformsToProtocol:@protocol(MTLResidencySet)]) adds(x);
+        }
+        free(all);
+    }
+}
+static void (*fm_others)(NSMutableArray *things, NSMutableArray *names);        // mtl4-fx.h: whose those are. On any thread, seconds after a failure
 static void fm_failed(id<MTLResidencySet> set, os_unfair_lock *lock)
 {
     if (!fm_on() || atomic_exchange(&fm_asked, 1)) return;
@@ -124,10 +146,14 @@ static void fm_failed(id<MTLResidencySet> set, os_unfair_lock *lock)
             os_unfair_lock_lock(lock);
             NSArray *const all = set.allAllocations;
             os_unfair_lock_unlock(lock);
-            struct fm_place *const held = calloc(all.count + 1, sizeof *held);
+            NSMutableArray *const things = [NSMutableArray new], *const names = [NSMutableArray new];
+            if (fm_others) fm_others(things, names);
+            struct fm_place *const held = calloc(all.count + things.count + 1, sizeof *held);
             int n = 0;
             for (id a in all) n += held && fm_where(a, &held[n]);
-            fprintf(stderr, "winmac_metal: GPU fault map: %d of the %lu things in the residency set tell where they lie\n", n, (unsigned long)all.count);
+            const int ours = n;
+            for (NSUInteger i = 0; held && i < things.count; i++) if (fm_where(things[i], &held[n])) held[n++].whose = [names[i] UTF8String];
+            fprintf(stderr, "winmac_metal: GPU fault map: %d of the %lu things in the residency set tell where they lie, and %d of %lu of MetalFX and the window\n", ours, (unsigned long)all.count, n - ours, (unsigned long)things.count);
             os_unfair_lock_lock(&one);
             fm_reads("/Library/Logs/DiagnosticReports", since, held, n);
             os_unfair_lock_unlock(&one);
