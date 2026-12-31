@@ -832,6 +832,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if let Some(dist) = options.ray_max_dist {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"ray max dist");
+        hasher.update(&dist.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `WINMAC_READ_MARKS=0|host|verify`, `WINMAC_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -955,6 +964,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         fast_legacy_mul: crate::mac_switches::fast_legacy_mul(),
         dxil_fast_math: crate::mac_switches::dxil_fast_math(),
         agx_fast_valu: crate::mac_switches::agx_fast_valu(),
+        ray_max_dist: None,
         reflection_limit: None,
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -1089,6 +1099,8 @@ pub(crate) fn host_shader_with(
     options = crate::light_limits::options_for(options, container);
     // The programs whose lanes go round what they do not need (`WINMAC_LANE_BRANCHES`).
     options = crate::lane_branches::options_for(options, || *blake3::hash(container).as_bytes());
+    // Opt-in quality-gated RT ray distance cap (`WINMAC_RT_MAX_DIST`), only on matching RT trace shaders.
+    options = crate::rt_throttle::options_for(options, container);
     // The screen effects left out at the switches' request (`crate::postfx`): only a program
     // they change is translated without them, under a key of its own (below).
     let strips = crate::postfx::strips(container);

@@ -313,3 +313,50 @@ fn a_root_pointer_that_each_lane_loads_is_not_read_from_memory() {
     assert_ne!(walk(0x8816_B416, LOAD, true), walk(0x8816_B416, ONE, true));
     assert_eq!(walk(0x8816_B416, LOAD, true), walk(0x8816_B416, LOAD, false));
 }
+
+/// With `Options::ray_max_dist`: both opaque (`WALK`) and candidate (`RULED`)
+/// ray queries emit the requested `TMax` cap (and reject rays with `TMin > cap`),
+/// distinct caps emit distinct DXIL, and invalid caps (`0.0`, `NaN`, `-5.0`,
+/// `Inf`) leave the emitted DXIL unchanged.
+#[test]
+fn ray_max_dist_clamps_opaque_and_candidate_walks() {
+    for words in [WALK, RULED] {
+        let base = translated(words, Options { ray_queries: true, shader_clean: crate::emit::clean::ALL, ..Options::default() });
+        assert!(last_taken(), "{:?}", last_why());
+        let cap80 = translated(
+            words,
+            Options {
+                ray_queries: true,
+                ray_max_dist: Some(80.0f32.to_bits()),
+                shader_clean: crate::emit::clean::ALL,
+                ..Options::default()
+            },
+        );
+        assert!(last_taken(), "{:?}", last_why());
+        let cap120 = translated(
+            words,
+            Options {
+                ray_queries: true,
+                ray_max_dist: Some(120.0f32.to_bits()),
+                shader_clean: crate::emit::clean::ALL,
+                ..Options::default()
+            },
+        );
+        assert!(last_taken(), "{:?}", last_why());
+        assert_ne!(base.dxil, cap80.dxil);
+        assert_ne!(base.dxil, cap120.dxil);
+        assert_ne!(cap80.dxil, cap120.dxil, "distinct caps must emit distinct DXIL");
+        for invalid in [0.0f32, -5.0, f32::NAN, f32::INFINITY] {
+            let same = translated(
+                words,
+                Options {
+                    ray_queries: true,
+                    ray_max_dist: Some(invalid.to_bits()),
+                    shader_clean: crate::emit::clean::ALL,
+                    ..Options::default()
+                },
+            );
+            assert_eq!(base.dxil, same.dxil, "invalid cap {invalid} should be ignored");
+        }
+    }
+}
