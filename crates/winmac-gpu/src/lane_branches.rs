@@ -64,37 +64,51 @@ fn is_explicit_off(trimmed: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("off")
 }
 
-fn parse_rule(raw: &str) -> Rule {
+fn parse_rule_checked(raw: &str) -> (Rule, Vec<String>) {
     let trimmed = raw.trim();
     if is_explicit_off(trimmed) {
-        return Rule::Off;
+        return (Rule::Off, Vec::new());
     }
     if trimmed == "1"
         || trimmed.eq_ignore_ascii_case("true")
         || trimmed.eq_ignore_ascii_case("yes")
         || trimmed.eq_ignore_ascii_case("on")
     {
-        return Rule::Base;
+        return (Rule::Base, Vec::new());
     }
     if trimmed.eq_ignore_ascii_case("rt") || trimmed == "2" {
-        return Rule::Rt;
+        return (Rule::Rt, Vec::new());
     }
     if trimmed.eq_ignore_ascii_case("rt-all") || trimmed == "3" {
-        return Rule::RtAll;
+        return (Rule::RtAll, Vec::new());
     }
-    let list: Vec<String> = trimmed
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .collect();
-    if list.is_empty() { Rule::Off } else { Rule::List(list) }
+    let mut list = Vec::new();
+    let mut rejected = Vec::new();
+    for item in trimmed.split(',') {
+        let token = item.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.len() == 16 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            list.push(lower);
+        } else {
+            rejected.push(token.to_string());
+        }
+    }
+    if list.is_empty() { (Rule::Off, rejected) } else { (Rule::List(list), rejected) }
+}
+
+#[cfg(test)]
+fn parse_rule(raw: &str) -> Rule {
+    parse_rule_checked(raw).0
 }
 
 fn rule() -> &'static Rule {
     static RULE: OnceLock<Rule> = OnceLock::new();
     RULE.get_or_init(|| {
         let raw = std::env::var("WINMAC_LANE_BRANCHES").unwrap_or_default();
-        let parsed = parse_rule(&raw);
+        let (parsed, rejected) = parse_rule_checked(&raw);
         match &parsed {
             Rule::Off => {
                 if !is_explicit_off(raw.trim()) {
@@ -115,11 +129,19 @@ fn rule() -> &'static Rule {
             Rule::RtAll => tracing::info!(
                 "WINMAC_LANE_BRANCHES=rt-all: sun shadow, final gather, RT shading, and all CS_RaytracingResolve variants get lane branches (WINMAC_SHADER_CLEAN)"
             ),
-            Rule::List(list) => tracing::info!(
-                programs = list.len(),
-                ?list,
-                "WINMAC_LANE_BRANCHES: listed programs get lane branches (WINMAC_SHADER_CLEAN)"
-            ),
+            Rule::List(list) => {
+                if !rejected.is_empty() {
+                    tracing::warn!(
+                        ?rejected,
+                        "WINMAC_LANE_BRANCHES: ignoring invalid shader hash entries (expected 16 hex digits)"
+                    );
+                }
+                tracing::info!(
+                    programs = list.len(),
+                    ?list,
+                    "WINMAC_LANE_BRANCHES: listed programs get lane branches (WINMAC_SHADER_CLEAN)"
+                );
+            }
         }
         parsed
     })
@@ -226,6 +248,21 @@ mod tests {
         );
         let custom = parse_rule("0123456789abcdef");
         assert_eq!(own_branches_for(plain, &hash("0123456789abcdef"), &custom).shader_clean, clean::ALL | clean::LANES);
+
+        // Rejected values and mixed valid/invalid lists are surfaced for warning.
+        assert_eq!(parse_rule_checked(""), (Rule::Off, Vec::new()));
+        assert_eq!(parse_rule_checked("rtall"), (Rule::Off, vec!["rtall".to_string()]));
+        assert_eq!(
+            parse_rule_checked("0123456789abcde"),
+            (Rule::Off, vec!["0123456789abcde".to_string()])
+        );
+        assert_eq!(
+            parse_rule_checked("0123456789ABCDEF,badhash,0123456789abcdef0123"),
+            (
+                Rule::List(vec!["0123456789abcdef".to_string()]),
+                vec!["badhash".to_string(), "0123456789abcdef0123".to_string()],
+            )
+        );
     }
 
     /// The pass is not one a mask of passes can ask for.
