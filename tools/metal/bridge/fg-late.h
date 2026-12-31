@@ -217,13 +217,6 @@ static void fl_whole(const WinMacLate *l)
     fl_told.spare += spare;
     fl_told.broken += spare < 0;
 }
-// WINMAC_FG_WHOLE=1: a picture is named to the window only when its copy is done.
-static int fl_waits(void)
-{
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_FG_WHOLE"); on = e && strcmp(e, "1") == 0; }
-    return on;
-}
 static void fl_tells(WinMacLate *l, double time)
 {
     pthread_mutex_lock(&fl_lock);
@@ -294,13 +287,12 @@ static void fl_copies(WinMacLate *l)
         if (say) { memset(&fl_told, 0, sizeof fl_told); fl_told.since = now; }
         pthread_mutex_unlock(&fl_lock);
         if (say) fprintf(stderr, "winmac_metal: the window was asked late for %d pictures (%.0f s): it gave one after %.1f ms, %.1f at most; %d lost, %d made ones came too late and were left out; "
-                         "copied %.1f ms after that, %.1f ms ahead of showing, %.1f at the least; %d of %d showed before their copy was done%s\n",
-                         t.n, now - t.since, t.waits * 1e3 / t.n, t.longest * 1e3, t.lost, t.passed, t.copies * 1e3 / t.n, t.both ? t.spare * 1e3 / t.both : 0.0, t.least * 1e3, t.broken, t.both, fl_waits() ? " (WINMAC_FG_WHOLE)" : "");
+                         "copied %.1f ms after that, %.1f ms ahead of showing, %.1f at the least; %d of %d showed before their copy was done\n",
+                         t.n, now - t.since, t.waits * 1e3 / t.n, t.longest * 1e3, t.lost, t.passed, t.copies * 1e3 / t.n, t.both ? t.spare * 1e3 / t.both : 0.0, t.least * 1e3, t.broken, t.both);
     }];
     [cb commit];
     // What presentDrawable: does when the order is scheduled, but on this thread: so the window hears of them one after the other whatever threads macOS has for that, and nobody can come ahead of this one afterwards (fl_drain).
-    if (fl_waits()) [cb waitUntilCompleted];
-    else [cb waitUntilScheduled];
+    [cb waitUntilScheduled];
     // And none for a time ahead of the one before it: that would be seen the wrong way round. Where a plan begins behind pictures that had none it can come to that.
     double at = l->at;
     if (!(l->after > 0) && got < fl_named && at < fl_named + 0.002) at = fl_named + 0.002;

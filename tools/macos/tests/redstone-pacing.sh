@@ -152,10 +152,11 @@ typedef struct { double rate, all, first, last, most, uneven, left; int changes;
 // `jerk`: from one picture to the next the world goes on by the title's clock and the screen by its own. How far these are apart, on average, ms; `leap`: the same from one real one to the next, at the most. `wide`: how many pictures a
 // second stand for more than one and a half of the screen's.
 static int blindfold;                   // the rule is told that every picture showed when it was to
-static const Screen *elsewhere;           // every `stays_for` s the window is shown on this one instead, and back
-static double stays_for;
+static const Screen *elsewhere;           // of `every` s the window is shown on this one for the last `away` s
+static double every, away;
 static int sooner;                      // WINMAC_FG_SOONER
 static int unheard;                     // and the plan is not told
+static const double *bins;              // until so long behind that, s, three of them, and the last so many
 static struct { double waits[5], late[2]; } turned;        // from the chip done until the real one shows, ms, by how long ago that was (row()); and made ones that showed after their time, a second, over the whole screen and in the window
 static int nobody_holds;                // a title that fills the screen by itself runs ahead for as long as there are textures
 // When no more than `keep` of the places taken so far are taken. They do not come free in the order they were taken in: one that was not needed does at once.
@@ -203,7 +204,7 @@ static Row row(Title t, Screen usual, int most, double seconds)
         tick += 1 / rate + (t.spurt && i % t.spurt < 4 ? (i % t.spurt ? -.5 / 3 : .5) / rate : 0) + (t.hitch && i % t.hitch == t.hitch - 1 ? t.stop > 0 ? t.stop : .040 : 0);
         const double called = fmax(returned + (t.bound ? .008 : .002), t.bound ? 0 : tick + t.shake * even()), ready = fmax(chip, called - .005) + t.chip * (1 + (t.wild > 0 ? t.wild : .05) * even()) + (fmod(tick, 2) > 1 ? t.heavy : 0);
         tick = fmax(tick, called - .1);
-        if (elsewhere && (int)(called / stays_for) % 2 != side) { side = !side; s = side ? *elsewhere : usual; if (!unheard) plan_window(&plan); }
+        if (elsewhere && (fmod(called, every) >= every - away) != side) { side = !side; s = side ? *elsewhere : usual; if (!unheard) plan_window(&plan); }
         for (; known < i && way[known].ready + .0005 < called; known++) if (!unknown[known]) plan_done(&plan, &way[known]);
         for (; told < i && way[told].shown_real + .0005 < called; told++) if (!unknown[told]) plan_shown(&plan, &way[told]);
         unknown[i] = t.engaged && i % t.engaged >= t.engaged - 2;
@@ -300,16 +301,16 @@ static Row row(Title t, Screen usual, int most, double seconds)
         if (third != 1) { sum[third > 1] += real - called; n[third > 1]++; }
     }
     if (elsewhere) {
-        // From the chip done until the real one shows: over the whole screen in the first four seconds, the six after them, the five after those, and in the last ten; and in the window all the time.
+        // From the chip done until the real one shows: on the usual one by how long ago the turn was (bins); and on the other all the time.
         int of[5] = { 0 };
         memset(&turned, 0, sizeof turned);
         for (int i = 0; i < ALL && when[i] > 0; i++) {
-            const double in = fmod(when[i], 2 * stays_for);
-            const int k = when[i] < 2 * stays_for ? -1 : in >= stays_for ? 4 : in < 4 ? 0 : in < 10 ? 1 : in < 15 ? 2 : in > stays_for - 10 ? 3 : -1;      // the usual one is that with the short way
+            const double in = fmod(when[i], every);
+            const int k = when[i] < 60 ? -1 : in >= every - away ? 4 : in < bins[0] ? 0 : in < bins[1] ? 1 : in < bins[2] ? 2 : in > every - away - bins[3] ? 3 : -1;     // the usual one is that with the short way
             if (k >= 0) { turned.waits[k] += stood[i] * 1e3; of[k]++; }
         }
-        for (int k = 0; k < 5; k++) turned.waits[k] /= of[k];
-        for (int k = 0; k < 2; k++) turned.late[k] = tardy[k] / (.5 * (to - from));
+        for (int k = 0; k < 5; k++) turned.waits[k] /= of[k] ? of[k] : 1;
+        for (int k = 0; k < 2; k++) turned.late[k] = tardy[k] / (to - from);
     }
     return (Row){ reals / (to - from), all / (to - from), sum[0] / n[0] * 1e3, sum[1] / n[1] * 1e3, longest * 1e3, uneven / reals * 1e3, left / (to - from), changes, soon / fmax(1, firsts) * 1e3, 2 * seen < firsts ? 0 : beside / fmax(1, seen) * 1e3, quicks, plan.shift * 1e3, late, jerk / jerks * 1e3, leap * 1e3, wide / (to - from), gave, swaps, 1e2 * given_up / fmax(1, planned_n), ahead_of / fmax(1, planned_n) * 1e3, added / fmax(1, planned_n) * 1e3 };
 }
@@ -634,7 +635,9 @@ static void rows(void)
         Title t = { .bound = 1, .rate = 25, .chip = kind == 1 ? .028 : .038, .wild = .05, .nets = .0078, .any = 1, .spread = kind == 2 ? .006 : .002 };
         t.adds = 1;
         elsewhere = &window;
-        stays_for = 30;
+        every = 60;
+        away = 30;
+        bins = (const double[4]){ 4, 10, 15, 10 };
         unheard = !told;
         const int before = sooner;
         sooner = 0;
@@ -650,7 +653,44 @@ static void rows(void)
         const char *const how = told ? "window and whole screen" : "window and whole screen, not told";
         holds(made > 1 || ended > turned.waits[3] + 8, "the stand-in does not see how long the player waited", "25 a second", how, made, r, was);
         holds(made > 1 || (told ? turned.waits[1] < waited - 8 : turned.waits[3] < ended - 8), "the player waits as in the window for long", "25 a second", how, made, r, was);
-        holds(turned.late[0] + turned.late[1] < late + .7 && r.uneven < was.uneven + .25 && r.rate > was.rate * .995, "more are late", "25 a second", how, made, r, was);
+        // One that waits long is seldom late: so against that, or against what is late where nothing ever changes, 0.75 a second with the switch and without (below).
+        holds(turned.late[0] + turned.late[1] < fmax(late, .75) + .65 && r.uneven < was.uneven + .25 && r.rate > was.rate * .995, "more are late", "25 a second", how, made, r, was);
+    }
+    // Something is over the title's window for a moment, as a notification, or its own picture for whoever takes one: so long all goes by way of the desktop. The size of the window stays, so nobody tells the plan. In a
+    // drive a second of it every eight left the player waiting some 20 ms longer all the time (measured). And at times it lasts longer.
+    static const double lasts[] = { .3, .6, 1, 20 };
+    for (int kind = 0; kind < 3; kind++) for (int l = 0; l < 4; l++) {
+        Title t = { .bound = 1, .rate = 25, .chip = kind == 1 ? .028 : .038, .wild = .05, .nets = .0078, .any = 1, .spread = kind == 2 ? .006 : .002, .adds = 1 };
+        const int before = sooner;
+        unheard = 1;
+        bins = (const double[4]){ 1, 2, 4, 3 };
+        elsewhere = &window;
+        every = 60;
+        away = 0;
+        double waited[2][4], late[2][2], still[2], still_late[2], unevens[2][2];
+        for (sooner = 0; sooner < 2; sooner++) {
+            away = 0;
+            const Row calm = row(t, whole, 1, 230);
+            still[sooner] = turned.waits[3];
+            still_late[sooner] = turned.late[0];
+            unevens[sooner][0] = calm.uneven;
+            every = l < 3 ? 8 : 50;
+            away = lasts[l];
+            const Row r = row(t, whole, 1, 230);
+            every = 60;
+            unevens[sooner][1] = r.uneven;
+            memcpy(waited[sooner], turned.waits, sizeof waited[0]);
+            memcpy(late[sooner], turned.late, sizeof late[0]);
+        }
+        sooner = before;
+        unheard = 0;
+        elsewhere = NULL;
+        const Row none = { 0 };
+        char title[80];
+        snprintf(title, sizeof title, "%d a second, %.1f s by way of the desktop every %d", kind == 1 ? 35 : 26, lasts[l], l < 3 ? 8 : 50);
+        if (getenv("SHOW")) for (int k = 0; k < 2; k++) printf("%s%s: %.1f ms in the first second after it, %.1f, %.1f, then %.1f; undisturbed %.1f; %.2f and %.2f late a second (%.2f), uneven by %.2f (%.2f)\n", title, k ? ", sooner" : "", waited[k][0], waited[k][1], waited[k][2], waited[k][3], still[k], late[k][0], late[k][1], still_late[k], unevens[k][1], unevens[k][0]);
+        holds(waited[1][2] < still[1] + 4 && waited[1][3] < still[1] + 4, "the player waits on as by way of the desktop", title, whole.name, 1, none, none);
+        holds(still_late[1] < still_late[0] + .05 && late[1][0] + late[1][1] < fmax(late[0][0] + late[0][1], still_late[0]) + .65 && unevens[1][1] < unevens[0][1] + .3, "more are late", title, whole.name, 1, none, none);
     }
 }
 static void check(int good, const char *what, const char *screen, double rate, Result r, Result other)
