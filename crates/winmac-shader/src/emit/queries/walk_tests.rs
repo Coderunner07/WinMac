@@ -314,15 +314,32 @@ fn a_root_pointer_that_each_lane_loads_is_not_read_from_memory() {
     assert_eq!(walk(0x8816_B416, LOAD, true), walk(0x8816_B416, LOAD, false));
 }
 
+/// Returns a copy of `WALK` or `RULED` with a constant non-zero `TMin` loaded
+/// into `v38` and compared against hit distance `v22` in place of literal `0`.
+fn with_t_min(words: &[u32], t_min: f32) -> Vec<u32> {
+    // v_mov_b32_e32 v38, <t_min>
+    let mut out = vec![0x7E4C_02FF, t_min.to_bits()];
+    out.extend_from_slice(words);
+    // Replace `v_cmp_lt_f32_e32 vcc_lo, 0, v22` with `v_cmp_lt_f32_e32 vcc_lo, v38, v22`.
+    let cmp = out.iter_mut().find(|w| **w == 0x7C02_2C80).expect("t_min compare");
+    *cmp = 0x7C02_2D26;
+    out
+}
+
 /// With `Options::ray_max_dist`: both opaque (`WALK`) and candidate (`RULED`)
 /// ray queries emit the requested `TMax` cap (and reject rays with `TMin > cap`),
 /// distinct caps emit distinct DXIL, and invalid caps (`0.0`, `NaN`, `-5.0`,
 /// `Inf`) leave the emitted DXIL unchanged.
 #[test]
 fn ray_max_dist_clamps_opaque_and_candidate_walks() {
+    let orig_tmax = f32::from_bits(0x7149_F2CA);
     for words in [WALK, RULED] {
         let base = translated(words, Options { ray_queries: true, shader_clean: crate::emit::clean::ALL, ..Options::default() });
         assert!(last_taken(), "{:?}", last_why());
+        let b = emit::lower::last_trace_bounds();
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].0, b[0].1), (Some(0.0), Some(orig_tmax)));
+        assert_ne!(b[0].2, Some(false));
         let cap80 = translated(
             words,
             Options {
@@ -333,6 +350,10 @@ fn ray_max_dist_clamps_opaque_and_candidate_walks() {
             },
         );
         assert!(last_taken(), "{:?}", last_why());
+        let b = emit::lower::last_trace_bounds();
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].0, b[0].1), (Some(0.0), Some(80.0)));
+        assert_ne!(b[0].2, Some(false));
         let cap120 = translated(
             words,
             Options {
@@ -343,6 +364,10 @@ fn ray_max_dist_clamps_opaque_and_candidate_walks() {
             },
         );
         assert!(last_taken(), "{:?}", last_why());
+        let b = emit::lower::last_trace_bounds();
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].0, b[0].1), (Some(0.0), Some(120.0)));
+        assert_ne!(b[0].2, Some(false));
         assert_ne!(base.dxil, cap80.dxil);
         assert_ne!(base.dxil, cap120.dxil);
         assert_ne!(cap80.dxil, cap120.dxil, "distinct caps must emit distinct DXIL");
@@ -356,7 +381,44 @@ fn ray_max_dist_clamps_opaque_and_candidate_walks() {
                     ..Options::default()
                 },
             );
+            assert!(last_taken(), "{:?}", last_why());
+            let b = emit::lower::last_trace_bounds();
+            assert_eq!(b.len(), 1);
+            assert_eq!((b[0].0, b[0].1), (Some(0.0), Some(orig_tmax)));
             assert_eq!(base.dxil, same.dxil, "invalid cap {invalid} should be ignored");
         }
+
+        // A ray whose `TMin` exceeds the cap is rejected by the guard before
+        // `TraceRayInline`, while a cap >= `TMin` still traces with clamped `TMax`.
+        let near100 = with_t_min(words, 100.0);
+        let _rejected = translated(
+            &near100,
+            Options {
+                ray_queries: true,
+                ray_max_dist: Some(80.0f32.to_bits()),
+                shader_clean: crate::emit::clean::ALL,
+                ..Options::default()
+            },
+        );
+        assert!(last_taken(), "{:?}", last_why());
+        let b = emit::lower::last_trace_bounds();
+        assert!(
+            b.is_empty() || b.iter().all(|&(_, _, guard)| guard == Some(false)),
+            "TMin (100.0) > cap (80.0) must reject the trace: {b:?}"
+        );
+        let _kept = translated(
+            &near100,
+            Options {
+                ray_queries: true,
+                ray_max_dist: Some(120.0f32.to_bits()),
+                shader_clean: crate::emit::clean::ALL,
+                ..Options::default()
+            },
+        );
+        assert!(last_taken(), "{:?}", last_why());
+        let b = emit::lower::last_trace_bounds();
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].0, b[0].1), (Some(100.0), Some(120.0)));
+        assert_ne!(b[0].2, Some(false), "TMin (100.0) <= cap (120.0) must not reject the trace");
     }
 }
