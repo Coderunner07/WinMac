@@ -3,7 +3,8 @@
 # - what fades in a pattern of 3x3 rendered pixels becomes even and keeps its brightness (WINMAC_METALFX_UNDITHER);
 # - a sign before it stays readable, and what is away from it stays bit for bit;
 # - a railing, a fine check, bricks and an outline are not such a pattern and stay bit for bit; single-pixel noise loses little;
-# - leaves that are loose dots are softened in motion to the brightness the scaler gives them (WINMAC_METALFX_FAST), and stay bit for bit when still.
+# - leaves that are loose dots are softened in motion to the brightness the scaler gives them (WINMAC_METALFX_FAST), and stay bit for bit when still;
+#   without WINMAC_METALFX_CALM or WINMAC_METALFX_RIM the switch does nothing.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/mfx-undither.XXXXXX")
@@ -72,8 +73,9 @@ static void set(int x, int y, float v, float depth) { for (int c = 0; c < 4; c++
 static float noise(int x, int y, int f) { uint32_t h = (uint32_t)(x * 73856093 ^ y * 19349663 ^ f * 83492791); h = (h ^ (h >> 13)) * 1274126177u; return (h >> 16 & 255) / 255.0f; }
 static int changed(int x0, int x1, int y0, int y1) { int n = 0; for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) n += memcmp(shown[y][x], pic[y][x], 8) != 0; return n; }
 enum { X0 = 48, X1 = 144, Y0 = 24, Y1 = 96, SX0 = 80, SX1 = 112, SY0 = 52, SY1 = 64 };
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1) return mfx_fast_amount() != (float)atof(argv[1]); // only the switch: what it comes to
     device = MTLCreateSystemDefaultDevice(); q = [device newCommandQueue];
     // The order in which a tree's pixels go, as the title leaves them out: n of 9 are left.
     static const int order[9] = { 1, 5, 6, 0, 8, 4, 2, 3, 7 };
@@ -133,4 +135,7 @@ int main(void)
 OBJC
 /usr/bin/clang -mmacosx-version-min=14.0 -O1 -fobjc-arc -Wall -Wno-unused-function -iquote "$ROOT/tools/metal/bridge" "$TMP/test.m" \
     -framework Foundation -framework Metal -o "$TMP/test"
-WINMAC_METALFX_UNDITHER=1 WINMAC_METALFX_RIM=1 WINMAC_METALFX_FAST=1 "$TMP/test"
+WINMAC_METALFX_RIM=1 WINMAC_METALFX_FAST=1 "$TMP/test" 0 || { echo "mfx-undither: FAST is on without CALM"; exit 1; }
+WINMAC_METALFX_CALM=1 WINMAC_METALFX_FAST=1 "$TMP/test" 0 || { echo "mfx-undither: FAST is on without RIM"; exit 1; }
+WINMAC_METALFX_CALM=1 WINMAC_METALFX_RIM=1 WINMAC_METALFX_FAST=0.5 "$TMP/test" 0.5
+WINMAC_METALFX_UNDITHER=1 WINMAC_METALFX_CALM=1 WINMAC_METALFX_RIM=1 WINMAC_METALFX_FAST=1 "$TMP/test"

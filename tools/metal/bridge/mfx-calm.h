@@ -258,7 +258,8 @@ static uint32_t mfx_calm_edges(void)
     return on;
 }
 
-// How much to smooth what crosses the picture fast: 0 is off.
+// How much to smooth what crosses the picture fast: 0 is off, as it is without WINMAC_METALFX_CALM and WINMAC_METALFX_RIM: its
+// second half is in their steps, and the first alone would only soften.
 static float mfx_fast_amount(void)
 {
     static float amount;
@@ -266,7 +267,7 @@ static float mfx_fast_amount(void)
     dispatch_once(&once, ^{
         const char *e = getenv("WINMAC_METALFX_FAST");
         float v = e && e[0] ? strtof(e, NULL) : 0.0f;
-        amount = v > 0.0f && mfx_rim_amount() > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+        amount = v > 0.0f && mfx_calm_amount() > 0.0f && mfx_rim_amount() > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
         if (amount > 0.0f) fprintf(stderr, "winmac_metal: WINMAC_METALFX_FAST=%.2f: what crosses the picture fast is smoothed\n", amount);
     });
     return amount;

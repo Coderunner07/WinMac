@@ -223,4 +223,4 @@ int main(void)
 OBJC
 /usr/bin/clang -mmacosx-version-min=14.0 -O1 -fobjc-arc -Wall -Wno-unused-function -iquote "$ROOT/tools/metal/bridge" "$TMP/test.m" \
     -framework Foundation -framework Metal -o "$TMP/test"
-WINMAC_METALFX_RIM=1 WINMAC_METALFX_UNCOVERED=1 WINMAC_METALFX_FAST=1 "$TMP/test"
+WINMAC_METALFX_CALM=1 WINMAC_METALFX_RIM=1 WINMAC_METALFX_UNCOVERED=1 WINMAC_METALFX_FAST=1 "$TMP/test"
