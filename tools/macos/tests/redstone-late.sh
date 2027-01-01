@@ -286,6 +286,67 @@ int main(void)
             if (busy) CHECK(!gave_up);
         }
 
+        // WINMAC_FG_AT_ONCE: pairs of a title of 25 a second that are done up to 6 ms ahead of or behind what the plan was told. Shown as soon as they are done the real ones are on the screen sooner, and all show, each once
+        // and in their order, with the made one between two real ones. One in 25 is not done for so long that the made one is left out.
+        double waits[2] = { 0 }, uneven[2] = { 0 };
+        for (int once = 0; once < 2 && fg_pictures() < 3; once++) {
+            atomic_store(&rp_least_ns, 8333333); atomic_store(&rp_step_ns, 8333333);
+            os_unfair_lock_lock(&rp_lock);
+            rp_plan = (FGPlan){ .nr = 0 };
+            rp_named = 0;
+            os_unfair_lock_unlock(&rp_lock);
+            settles();
+            from = shown_n;
+            atomic_store(&heard, 0);
+            static double done_[200];
+            const int all = 150;
+            int gone = 0, bare = 0;
+            for (int i = 0; i < all; i++) @autoreleasepool {
+                const double called = fl_clock();
+                CHECK(rp_two((u64)(called * 1e9), &bare) == 1);
+                fl_lets(0, fl_until(called)); fl_first(); fl_begun(fl_clock());
+                id<CAMetalDrawable> a = takes(5000 + i, 2), b = takes(7000 + i, 2);
+                CHECK(a && b);
+                const double tells = called + .024, off = (double[]){ 0, .003, -.004, .006, -.002, .001, -.006, .002 }[i * 5 % 8];
+                const int late = i % 25 == 24;
+                const struct rp_elsewhere by = { .010, tells + .003, .014, .040, 0 };
+                FGPair pair = { .many = 1 };
+                const int planned = rp_pair(&pair, (u64)i, (u64)(called * 1e9), 100000, 0, !i, &by);
+                pair.given = fl_clock();
+                rp_end ends = rp_follow(@[a], b, &pair, once, NULL);
+                const double done = done_[i] = tells + off, last = pair.real - pair.shift - rp_plan.least - rp_plan.way;
+                drawn(b, .012);
+                after((late ? last : done) - fl_clock(), ^{
+                    if (late) [(WinMacLate *)(id)a leftOut];
+                    else { fl_is_drawn(a, 1); [a presentAtTime:planned ? plan_ask(&pair, pair.made) : 0]; }
+                    [b presentAtTime:planned ? plan_ask(&pair, pair.real) : done + .018];
+                    ends(done - .010, late ? 0 : done);
+                });
+                gone += late;
+                usleep((useconds_t)(fmax(0, called + .040 - fl_clock()) * 1e6));
+            }
+            settles();
+            CHECK(shown_n - from == 2 * all - gone && atomic_load(&heard) == 2 * all, "%d of %d shown, %d heard", shown_n - from, 2 * all - gone, heard);
+            int nr = 0, n = 0;
+            double before = 0, made_at = 0;
+            for (int i = from; i < shown_n; i++) {
+                if (shown_[i] < 7000) { CHECK(shown_[i] == 5000 + nr, "%d is ahead of %d", shown_[i], nr); made_at = shown_at[i]; continue; }
+                CHECK(shown_[i] == 7000 + nr, "%d in place of %d", shown_[i], nr);
+                if (nr > 40 && made_at > 0 && nr % 25 < 24 && nr % 25) { waits[once] += shown_at[i] - done_[nr]; uneven[once] += fabs(shown_at[i] - 2 * made_at + before); n++; }
+                before = shown_at[i];
+                made_at = 0;
+                nr++;
+            }
+            waits[once] /= n; uneven[once] /= n;
+        }
+        if (fg_pictures() < 3) {
+            printf("redstone-late: from done to the real one on the screen %.1f ms, with WINMAC_FG_AT_ONCE %.1f; the two gaps differ by %.1f and %.1f ms\n", waits[0] * 1e3, waits[1] * 1e3, uneven[0] * 1e3, uneven[1] * 1e3);
+            CHECK(waits[1] < waits[0] - .002 && uneven[1] < uneven[0] + .002);
+        }
+        os_unfair_lock_lock(&rp_lock);
+        rp_plan = (FGPlan){ .nr = 0 };
+        os_unfair_lock_unlock(&rp_lock);
+
         // The plan's bookkeeping: rows of up to three, some left out. Each pair is told once, and the plan learns the screen.
         atomic_store(&rp_least_ns, 8333333); atomic_store(&rp_step_ns, 4166667);
         rp_between = 1;
@@ -304,7 +365,7 @@ int main(void)
             Drawable *own = onto.lastObject;
             [onto removeLastObject];
             void (^soon)(double) = nil;
-            rp_end ends = rp_follow(onto, own, &pair, &soon);
+            rp_end ends = rp_follow(onto, own, &pair, 0, &soon);
             CHECK(!soon);
             const double done = fmax(chip, called + .010) + .004;
             chip = done;

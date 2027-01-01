@@ -48,6 +48,7 @@ static int fl_asked(void)
     id<MTLTexture> picture;                         // what it is drawn to
     int place;                                      // which of the textures that is, -1: it is copied, and somebody else's by now
     double at, after, shown;                        // when it is to show (0: at once), or for how long the one before it does at the least; and when it did (0: never)
+    double (^when)(double got);                     // asked in place of `at` once the window has something to copy it to, at `got`: when it is to show (WINMAC_FG_AT_ONCE). nil: nobody knows better. Of the thread once it is named
     double last;                                    // until when the window has to have it, or it is left out. 0: it never is
     double got;                                     // when the window had something to copy it to (0: it has not been asked)
     double named;                                   // when it came into the line
@@ -299,7 +300,8 @@ static void fl_copies(WinMacLate *l)
     // What presentDrawable: does when the order is scheduled, but on this thread: so the window hears of them one after the other whatever threads macOS has for that, and nobody can come ahead of this one afterwards (fl_drain).
     [cb waitUntilScheduled];
     // And none for a time ahead of the one before it: that would be seen the wrong way round. Where a plan begins behind pictures that had none it can come to that.
-    double at = l->at;
+    double at = l->when ? l->when(got) : l->at;
+    l->when = nil;
     if (!(l->after > 0) && got < fl_named && at < fl_named + 0.002) at = fl_named + 0.002;
     fl_named = at;
     if (at > 0) [d presentAtTime:at];

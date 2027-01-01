@@ -483,7 +483,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     pair.given = rl_now();
     rp_end ends = nil;
     void (^soon)(double) = nil;
-    if (made > 0 && rs_late && rs_two > 0) ends = rp_follow([onto subarrayWithRange:NSMakeRange(0, (NSUInteger)n)], real, &pair, &soon);
+    if (made > 0 && rs_late && rs_two > 0) ends = rp_follow([onto subarrayWithRange:NSMakeRange(0, (NSUInteger)n)], real, &pair, a && rp_at_once(), &soon);
     if (a) {
         rn_times(a, called, &pair, until, t->gap);
         for (int i = 0; i < n; i++) t->made[i].at = a->made_at[i];
@@ -556,7 +556,7 @@ static rp_end rs_bare(id<CAMetalDrawable> real, u64 frame_id, u64 called)
     FGPair pair = { .planned = 0 };
     rp_pair(&pair, frame_id, called, rs_held, 1, 0, NULL);
     pair.given = rl_now();
-    return rp_follow(@[], real, &pair, NULL);
+    return rp_follow(@[], real, &pair, 0, NULL);
 }
 
 // Whether something of ours is still on its way, so that nothing may go to the window past it.

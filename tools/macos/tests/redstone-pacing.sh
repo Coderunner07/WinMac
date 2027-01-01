@@ -155,6 +155,8 @@ static int blindfold;                   // the rule is told that every picture s
 static const Screen *elsewhere;           // of `every` s the window is shown on this one for the last `away` s
 static double every, away;
 static int sooner;                      // WINMAC_FG_SOONER
+static int at_once;                     // WINMAC_FG_AT_ONCE
+static struct { double waits, gaps; int n; } paired;       // of pairs with one made picture that are no row: from done until the real one shows, and by how much the two gaps differ
 static int unheard;                     // and the plan is not told
 static const double *bins;              // until so long behind that, s, three of them, and the last so many
 static struct { double waits[5], late[2]; } turned;        // from the chip done until the real one shows, ms, by how long ago that was (row()); and made ones that showed after their time, a second, over the whole screen and in the window
@@ -190,6 +192,8 @@ static Row row(Title t, Screen usual, int most, double seconds)
     memset(unknown, 0, sizeof unknown);
     memset(when, 0, sizeof when);
     seed = 7;
+    memset(&paired, 0, sizeof paired);
+    double named_real = 0;
     struct rs_choice choice = RS_CHOICE_INIT;
     const struct rs_size size = { 80, 2304, 1440, 1536, 960 };
     char said[400];
@@ -266,6 +270,9 @@ static Row row(Title t, Screen usual, int most, double seconds)
             p->got[is_made ? k : PLAN_MOST] = got;
             free_at[taken++] = got + .0004;
             if (is_made && ((lost && !quick) || got > until)) { left++; continue; }
+            // The window's thread has something to copy it to, and only then gives the two their times.
+            if (at_once && is_made && planned) plan_at_once(&plan, p, got, named_real);
+            if (!is_made && planned) named_real = p->real;
             const double ask = !planned ? (unknown[i] ? real + .85 / t.rate : 0) : plan_ask(p, !is_made ? p->real : row ? p->at[k] : p->made) + (s.later ? s.least : 0);
             double shows = at(fmax(fmax(got + .0004 + s.way, ask), before + s.least - 1e-5), s);
             if (t.missed > 0 && fabs(even()) < t.missed) shows += s.least;
@@ -288,6 +295,7 @@ static Row row(Title t, Screen usual, int most, double seconds)
             to = shows;
         }
         when[i] = called;
+        if (called > BEGINS && planned && !row && p->shown_made > 0 && had_real > 0) { paired.waits += real - done; paired.gaps += fabs(real - 2 * p->shown_made + had_real); paired.n++; }
         stood[i] = real - done;
         if (planned && made && called > BEGINS) tardy[side] += p->shown_made > p->made + .6 * (p->step > 0 ? p->step : s.least);
         for (int k = made; k < many; k++) free_at[taken++] = given;
@@ -627,6 +635,38 @@ static void rows(void)
         holds(r.given_up < .5, "made pictures come too late", title, fast[s].name, 1, r, was);
         holds(r.last < was.last + 5 && r.first < was.first + 5, "it costs more than 5 ms", title, fast[s].name, 1, r, was);
         holds(r.uneven <= was.uneven && fabs(r.rate - was.rate) < .001 * was.rate, "less even, or another pace", title, fast[s].name, 1, r, was);
+    }
+    // WINMAC_FG_AT_ONCE over the whole screen: titles of 20 to 32 a second that are more or less even, and a plan that knows more or less well when a picture will be done. Every one is on the screen sooner or at least as
+    // soon, all of them together by 2 ms and more, and they are no less even on average, nor is any by more than 1.5 ms. Where two pictures fill the screen nothing changes.
+    for (int s = 0; s < 2; s++) {
+        double less = 0, gaps = 0;
+        int of = 0;
+        for (int i = 0; i < 4; i++) for (int wide = 0; wide < 3; wide++) for (int wild = 0; wild < 2; wild++) {
+            const double rate = 20 + 4 * i;
+            const Title t = { .bound = 1, .rate = rate, .chip = .97 / rate - .002, .wild = wild ? .12 : .04, .nets = .0078, .any = 1, .spread = .004 + .005 * wide, .adds = 1 };
+            const int before = sooner;
+            sooner = 1;
+            const Row was = row(t, s ? sixty : whole, 1, 85);
+            const double waited = paired.waits / fmax(1, paired.n) * 1e3, apart = paired.gaps / fmax(1, paired.n) * 1e3;
+            at_once = 1;
+            const Row r = row(t, s ? sixty : whole, 1, 85);
+            at_once = 0;
+            sooner = before;
+            const double waits = paired.waits / fmax(1, paired.n) * 1e3, differ = paired.gaps / fmax(1, paired.n) * 1e3;
+            char title[100];
+            snprintf(title, sizeof title, "%.0f a second%s, the plan is off by %.1f ms or so, shown at once", rate, wild ? ", uneven" : "", t.spread * .289e3);
+            if (getenv("SHOW")) printf("%s, %s: from done to the real one %.1f ms, as ever %.1f; the gaps differ by %.2f, as ever %.2f\n", s ? sixty.name : whole.name, title, waits, waited, differ, apart);
+            if (s && t.chip < .0450) { holds(fabs(r.last - was.last) < 3, "another wait where two pictures fill the screen", title, sixty.name, 1, r, was); continue; }
+            if (s) continue;
+            less += waited - waits;
+            gaps += differ - apart;
+            of++;
+            holds(waits < waited + .5, "it shows later", title, whole.name, 1, r, was);
+            holds(differ < apart + 1.5 && fabs(r.rate - was.rate) < .005 * was.rate && r.left <= was.left + .05, "less even, another pace, or made pictures are missing", title, whole.name, 1, r, was);
+        }
+        const Row none = { 0 };
+        if (!s) holds(less / of > 2 && gaps / of < .1, "it gains too little", "all of them", whole.name, 1, none, none);
+        if (!s && getenv("SHOW")) printf("shown at once: %.2f ms sooner on average, the gaps differ by %+.2f ms\n", less / of, gaps / of);
     }
     // From a window to the whole screen and back, every half minute: there a picture is on the screen some 13 ms sooner. The player waited for that long as in the window, a little less with each picture, for most of a
     // minute (read in the log of a session).
