@@ -195,4 +195,5 @@ MM
 /usr/bin/clang++ -arch "$(uname -m)" -std=c++20 -mmacosx-version-min=15.0 -O1 -fobjc-arc -Wall -Wextra -Werror -I"$tools/metal/bridge" "$work/test.mm" -framework Metal -framework Foundation -framework CoreGraphics -framework IOSurface -o "$work/test"
 [ "$(uname -m)" != arm64 ] || sh "$tools/macos/redstone/engine.sh" "$work/redstone-engine.dylib"
 [ "${REDSTONE_BUILD_ONLY:-0}" = 0 ] || { echo "redstone-glue-gpu: built"; exit 0; }
-WINMAC_REDSTONE_FG=1 WINMAC_REDSTONE_NEURAL="${WINMAC_REDSTONE_NEURAL:-1}" "$work/test" "$@"
+# Once as it is, and once with the look at both real pictures behind the networks (redstone-agree.h). That one is made in the background while the first pictures go on without it.
+for agree in 0 1; do WINMAC_REDSTONE_AGREE=$agree WINMAC_REDSTONE_FG=1 WINMAC_REDSTONE_NEURAL="${WINMAC_REDSTONE_NEURAL:-1}" "$work/test" "$@"; done

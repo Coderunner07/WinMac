@@ -552,7 +552,7 @@ std::shared_ptr<Pictures> there()
 }
 
 // What looks at a picture like `out` once the network has made it. The first question has it made in the background, and until then pictures are shown as they are. NULL: not asked for, not yet or never.
-rsnet::Agree *agree_for(const std::shared_ptr<Pictures> &with, id<MTLTexture> out)
+rsnet::Agree *agree_for(const std::shared_ptr<Pictures> with, id<MTLTexture> out)       // a pointer of its own: the block below keeps it
 {
     if (!agree_asked() || !out) return nullptr;
     int is = 0;
