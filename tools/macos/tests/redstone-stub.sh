@@ -26,6 +26,7 @@ static struct {
     int breaks;                 // from this network call on it fails, 0: never
     _Atomic int wrong;          // rules that were broken
     int asked, networks;
+    unsigned long format;       // what redstone_ready was asked for last
 } stub = { .ready = 1 };
 static const void *stub_last;
 enum { STUB_ORDERS = 4096 };
@@ -99,6 +100,7 @@ int redstone_has_size(uint64_t w, uint64_t h, uint64_t iw, uint64_t ih) { (void)
 int redstone_ready(MTLPixelFormat f, uint64_t w, uint64_t h, uint64_t iw, uint64_t ih, char *why, size_t room)
 {
     (void)w; (void)h; (void)iw; (void)ih;
+    stub.format = f;
     // As the real one (redstone-net.h).
     if (f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatRGBA16Float) { snprintf(why, room, "pictures of this format are not made"); return -1; }
     if (stub.ready < 0) snprintf(why, room, "the test wants it");

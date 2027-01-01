@@ -31,10 +31,14 @@ enum { FL_PAIRS = 6, FL_MOST = 2 * (PLAN_ROOM + 1) + 4 };          // so many te
 #define FL_HOLD 0.040                               // s of it at the most
 #define FL_LOST 1.0                                 // s
 
-// WINMAC_FG_PICTURES=3 or 4 (2 unless set): so many pictures the window shows for each of the title's at the most, with that one.
+// WINMAC_FG_PICTURES=3 or 4 (2 unless set), or the settings menu's multiplier: so many pictures the window shows for each of the title's at the most, with that one.
+static _Atomic int fg_pictures_asked;               // the menu's: 2, 3 or 4, and 0 for what the environment says
+static void fg_pictures_ask(int n) { atomic_store(&fg_pictures_asked, n >= 2 && n <= 4 ? n : 0); }
 static int fg_pictures(void)
 {
     static int most;
+    const int asked = atomic_load(&fg_pictures_asked);
+    if (asked) return asked;
     if (!most) { const char *e = getenv("WINMAC_FG_PICTURES"); most = !e ? 2 : !strcmp(e, "3") ? 3 : !strcmp(e, "4") ? 4 : 2; }
     return most;
 }

@@ -685,10 +685,11 @@ inline bool texture_fits(id<MTLTexture> t, id<MTLDevice> device, MTLPixelFormat 
            t.storageMode != MTLStorageModeMemoryless && (t.usage == MTLTextureUsageUnknown || (t.usage & use) == use);
 }
 
-// One of the pictures. Where they are of 16 bits, the PQ codes of HDR10, it may be one of 10 as well, as the title and the window have them: a step reads and writes the same codes there.
+// One of the pictures. It may be one of 10 bits as well, as the title and the window have them in HDR10 and after it: a step reads and writes the same codes there, those of PQ where
+// the net is of 16 bits and those of sRGB where it is of 8.
 inline bool picture_fits(id<MTLTexture> t, id<MTLDevice> device, MTLPixelFormat format, unsigned w, unsigned h, MTLTextureUsage use)
 {
-    const bool ten = t && format == MTLPixelFormatRGBA16Float && (t.pixelFormat == MTLPixelFormatRGB10A2Unorm || t.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+    const bool ten = t && (format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatRGBA8Unorm) && (t.pixelFormat == MTLPixelFormatRGB10A2Unorm || t.pixelFormat == MTLPixelFormatBGR10A2Unorm);
     return texture_fits(t, device, ten ? t.pixelFormat : format, w, h, use);
 }
 

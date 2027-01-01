@@ -20,7 +20,8 @@
 //   the HUD's own motion (fg-overlay.h)                                 off: it lives in the settle step's order. Both pictures show the same HUD
 //   spacing, on-step                           only with WINMAC_FG_LATE=0 and on the GPU's own way. Else every picture has times of its own
 //                                              (fg-redstone-plan.h, fg-redstone-neural.h)
-//   three pictures for one (fg-triple.h)       off: two at a third and two thirds come out of the settle step alone. Redstone has WINMAC_FG_PICTURES
+//   three pictures for one (fg-triple.h)       off: two at a third and two thirds come out of the settle step alone. Redstone has WINMAC_FG_PICTURES,
+//                                              and the settings menu's multiplier is for whichever of the two makes them
 //   WINMAC_METALFX_FG_HITCH_SKIP               off: behind a long gap the network begins a new history by itself
 #pragma once
 #include "redstone-line.h"
@@ -178,17 +179,17 @@ static void rs_forget(void)
 }
 
 static BOOL rs_ten(MTLPixelFormat format) { return format == MTLPixelFormatRGB10A2Unorm || format == MTLPixelFormatBGR10A2Unorm; }
-// What the network is asked for: its programs for PQ codes go by the name of 16 bits, and take and make pictures of 10 (picture_fits, redstone-net.h).
-static MTLPixelFormat rs_asked_as(MTLPixelFormat format) { return rs_ten(format) ? MTLPixelFormatRGBA16Float : format; }
+// What the network is asked for: its programs for PQ codes go by the name of 16 bits, those for the codes of sRGB by that of 8, and both take and make pictures of 10 (picture_fits, redstone-net.h).
+// How many bits a picture has does not tell which codes it holds: a title that goes from HDR to SDR while it runs keeps its 10.
+static MTLPixelFormat rs_asked_as(MTLPixelFormat format, BOOL pq) { return !rs_ten(format) ? format : pq ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm; }
 
 // With every picture that has depth and motion, whoever's: who makes the next one. 1: Redstone is ready for this size.
 static int rs_decide(id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, BOOL pq)
 {
     char why[400] = "", line[600];
     if (!src || !in_w || !in_h) return 0;
-    const struct rs_size of = { rs_asked_as(src.pixelFormat), src.width, src.height, in_w, in_h };
+    const struct rs_size of = { rs_asked_as(src.pixelFormat, pq), src.width, src.height, in_w, in_h };
     int ready = redstone_ready((MTLPixelFormat)of.format, of.w, of.h, in_w, in_h, why, sizeof why);
-    if (rs_ten(src.pixelFormat) && !pq) { ready = -1; snprintf(why, sizeof why, "a picture of 10 bits that is not HDR10"); }      // the network takes these for PQ codes
     if (ready < 0) atomic_store(&rs_lacks_size, !redstone_has_size(of.w, of.h, in_w, in_h));
     rs_next(&rs_choice, rl_now(), of, ready, why, line, sizeof line);
     rs_say(line);
@@ -381,7 +382,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     NSMutableArray *keep = [NSMutableArray new];
     const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     // More than one ahead of it, or one at another time than the middle, only where such pictures can be made (redstone_times_ready).
-    if (rs_late && (fg_pictures() > 2 || fg_project_target()) && rp_between >= 0) rp_between = redstone_times_ready(rs_asked_as(format), w, h);
+    if (rs_late && (fg_pictures() > 2 || fg_project_target()) && rp_between >= 0) rp_between = redstone_times_ready(rs_asked_as(format, t->pq), w, h);
     const int most = !rs_late || rs_two < 1 ? 0 : (int)onto.count < 2 && !rs_steady ? 1 : rp_between > 0 ? (int)onto.count : 0;
     id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), beside[PLAN_ROOM] = { nil };
     BOOL there = out != nil && (!t->apart || rs_lay_program());

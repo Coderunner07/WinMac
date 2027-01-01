@@ -1748,11 +1748,13 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
 //         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says);
 //         4: anti-lag (0 off, 1 on, 2 as WINMAC_ANTI_LAG says);
-//         5: pictures shown for each of the title's (2, 3 or 4, 0 as WINMAC_METALFX_FG_FACTOR says);
+//         5: pictures shown for each of the title's (2, 3 or 4, 0 as WINMAC_METALFX_FG_FACTOR and, with AMD Redstone, WINMAC_FG_PICTURES say);
 //         6: pictures shown a second, whatever the title draws (0 off, 40 to 240, 1 as WINMAC_METALFX_FG_TARGET says).
 //   op 3: changes nothing; `value` returns who really makes the pictures in between, and why (fg-maker.h).
 #include "fg-maker.h"
-static int fl_asked(void);                          // fg-late.h
+static int fl_asked(void);                          // fg-late.h, like the next two
+static int fg_pictures(void);
+static void fg_pictures_ask(int n);
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -1843,12 +1845,14 @@ static NTSTATUS panel(void *p)
             if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG target %llu a second (the settings)\n", a->value);
         } else if (a->op == 2 && a->slot == 5) {
             mfx_fg_init();
-            const int was = fg_project_multiplier();
+            // For both: the other one has it when the menu changes who makes the pictures.
+            const int redstone = rs_choice.wanted, was = redstone ? fg_pictures() : fg_project_multiplier();
             atomic_store(&fg_factor_asked, a->value >= 2 && a->value <= 4 ? (int)a->value : 0);
-            a->value = fg_project_multiplier();
-            // More than one made picture is the settle step's work on the Metal 4 presenter (fg-triple.h).
-            a->ok = mfx_fg_ok && mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled();
-            if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG factor %llu (the settings)\n", a->value);
+            fg_pictures_ask((int)a->value);
+            a->value = redstone ? fg_pictures() : fg_project_multiplier();
+            // More than one made picture is the settle step's work on the Metal 4 presenter (fg-triple.h); with AMD Redstone the window has to be asked late.
+            a->ok = mfx_fg_ok && (redstone ? fl_asked() : mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled());
+            if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG factor %llu%s (the settings)\n", a->value, redstone ? " with AMD Redstone" : "");
         } else if (a->op == 2 && a->slot == 4) {
             a->value = al_turn(a->value >= 2 ? -1 : (int)a->value) != 0;
             a->ok = 1;

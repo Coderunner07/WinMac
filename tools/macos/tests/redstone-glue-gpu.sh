@@ -139,9 +139,12 @@ int main(int argc, char **argv)
             printf("  over the Neural Engine: %.2f of 255 off, %.2f from the graphics chip's; both networks took %.2f ms in Setup's test\n", off, from, redstone_neural_takes() * 1e3);
         }
         // HDR10: the title's own pictures of 10 bits, in both orders of their colours, give the made one that the same codes give in 16 bits, and it is written in 10 as well. By the graphics chip, and over the Neural Engine where that is there.
-        if (until(^{ return redstone_ready(MTLPixelFormatRGBA16Float, W, H, RW, RH, why, sizeof why); }, 90) != 1) no(why);
+        // And likewise with the codes of sRGB, which a title has in 10 bits once it went from HDR to SDR while it runs: those give what they give in 8, but for the step of 8 bits.
+        for (int plain = 0; plain < 2; plain++) {
+        const MTLPixelFormat base = plain ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float;
+        if (until(^{ return redstone_ready(base, W, H, RW, RH, why, sizeof why); }, 90) != 1) no(why);
         const bool engine = until(^{ return redstone_neural(); }, 20);
-        const MTLPixelFormat kinds[3] = { MTLPixelFormatRGBA16Float, MTLPixelFormatRGB10A2Unorm, MTLPixelFormatBGR10A2Unorm };
+        const MTLPixelFormat kinds[3] = { base, MTLPixelFormatRGB10A2Unorm, MTLPixelFormatBGR10A2Unorm };
         for (int over = 0; over < (engine ? 2 : 1); over++) {
             std::vector<__fp16> first;
             for (int kind = 0; kind < 3; kind++) {
@@ -149,13 +152,16 @@ int main(int argc, char **argv)
                 for (int n = 0; n < 4; n++) {
                     const Bytes c = painted(12 * n);
                     std::vector<__fp16> wide(kind ? 0 : size_t(W) * H * 4);
-                    Bytes ten(kind ? size_t(W) * H : 0);
+                    Bytes ten(kind || plain ? size_t(W) * H : 0);
                     for (size_t i = 0; i < c.size(); i++) {
-                        const uint32_t code[3] = { (c[i] >> 16 & 255) * 4 + uint32_t(i % 3), (c[i] >> 8 & 255) * 4 + uint32_t(i % 4), (c[i] & 255) * 4 };
-                        if (kind) ten[i] = code[kind == 1 ? 0 : 2] | code[1] << 10 | code[kind == 1 ? 2 : 0] << 20 | 3u << 30;
+                        const uint32_t eight[3] = { c[i] >> 16 & 255, c[i] >> 8 & 255, c[i] & 255 };
+                        uint32_t code[3] = { eight[0] * 4 + uint32_t(i % 3), eight[1] * 4 + uint32_t(i % 4), eight[2] * 4 };
+                        if (plain) for (int k = 0; k < 3; k++) code[k] = (eight[k] * 1023 + 127) / 255;
+                        if (plain && !kind) ten[i] = eight[0] | eight[1] << 8 | eight[2] << 16 | 255u << 24;
+                        else if (kind) ten[i] = code[kind == 1 ? 0 : 2] | code[1] << 10 | code[kind == 1 ? 2 : 0] << 20 | 3u << 30;
                         else for (int k = 0; k < 4; k++) wide[i * 4 + size_t(k)] = k < 3 ? __fp16(float(code[k]) / 1023) : __fp16(1);
                     }
-                    [in[n % 2] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:kind ? (const void *)ten.data() : wide.data() bytesPerRow:W * (kind ? 4 : 8)];
+                    [in[n % 2] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:kind || plain ? (const void *)ten.data() : wide.data() bytesPerRow:W * (kind || plain ? 4 : 8)];
                     struct redstone_picture p = picture(n);
                     p.now = in[n % 2]; p.before = in[(n + 1) % 2]; p.out = hdr;
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -173,18 +179,19 @@ int main(int argc, char **argv)
                     if (way) redstone_let_go(way);
                 }
                 std::vector<__fp16> got(size_t(W) * H * 4);
-                if (!kind) [hdr getBytes:got.data() bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+                if (!kind && !plain) [hdr getBytes:got.data() bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
                 else {
                     const Bytes b = bytes(hdr);
-                    for (size_t i = 0; i < b.size(); i++) for (int k = 0; k < 3; k++) got[i * 4 + size_t(k)] = __fp16(float(b[i] >> 10 * (kind == 1 ? k : 2 - k) & 1023) / 1023);
+                    for (size_t i = 0; i < b.size(); i++) for (int k = 0; k < 3; k++) got[i * 4 + size_t(k)] = kind ? __fp16(float(b[i] >> 10 * (kind == 1 ? k : 2 - k) & 1023) / 1023) : __fp16(float(b[i] >> 8 * k & 255) / 255);
                 }
                 if (!kind) { first = got; continue; }
                 double most = 0, all = 0, light = 0;
                 size_t beyond = 0;
-                for (size_t i = 0; i < got.size(); i++) if (i % 4 < 3) { const double x = std::abs(double(got[i]) - double(first[i])) * 1023; most = std::max(most, x); all += x; beyond += x > 1; light = std::max(light, double(got[i])); }
-                printf("  HDR10, %s, 10 bits %s: %.4f codes from the picture made of 16 bits, %.2f at most, %zu of %zu beyond one\n", over ? "over the Neural Engine" : "by the graphics chip", kind == 1 ? "RGB" : "BGR", all / (double(W) * H * 3), most, beyond, size_t(W) * H * 3);
-                is(light > 0.2 && all / (double(W) * H * 3) < 0.35 && beyond < size_t(W) * H / 1000, "a picture of 10 bits gives what its codes give in 16, but for the step to 10");
+                for (size_t i = 0; i < got.size(); i++) if (i % 4 < 3) { const double x = std::abs(double(got[i]) - double(first[i])) * 1023; most = std::max(most, x); all += x; beyond += x > (plain ? 6 : 1); light = std::max(light, double(got[i])); }
+                printf("  %s, %s, 10 bits %s: %.4f codes from the picture made of %d bits, %.2f at most, %zu of %zu beyond %d\n", plain ? "sRGB" : "HDR10", over ? "over the Neural Engine" : "by the graphics chip", kind == 1 ? "RGB" : "BGR", all / (double(W) * H * 3), plain ? 8 : 16, most, beyond, size_t(W) * H * 3, plain ? 6 : 1);
+                is(light > 0.2 && all / (double(W) * H * 3) < (plain ? 1.6 : 0.35) && beyond < size_t(W) * H / 1000, "a picture of 10 bits gives what its codes give in " + std::string(plain ? "8" : "16") + ", but for the step");
             }
+        }
         }
         printf("redstone-glue-gpu: %ux%u out of %ux%u, %d wrong\n", W, H, RW, RH, bad);
         fflush(stdout);

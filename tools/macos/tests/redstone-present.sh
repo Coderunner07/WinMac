@@ -295,6 +295,7 @@ static void panels_hold(void)
 
 // ---- HDR10: the title's picture has 10 bits a channel, PQ codes. A picture of the window is told by its red code of 10 bits.
 static u64 ten[3], film[3];
+enum { HDR, FILM, PLAIN };                       // what the title's picture holds: PQ codes in 10 bits; those of sRGB in 8; and those in 10, as a title has them that goes from HDR to SDR while it runs
 static int ten_format;
 enum { LEVELS = 7 };
 static const int codes_[LEVELS] = { 200, 460, 300, 620, 380, 700, 540 };       // PQ codes: from a nit to several hundred
@@ -304,16 +305,16 @@ static uint32_t ten_bits(int r, int g, int b)
     const uint32_t low = (uint32_t)(ten_format == MTLPixelFormatRGB10A2Unorm ? r : b), high = (uint32_t)(ten_format == MTLPixelFormatRGB10A2Unorm ? b : r);
     return low | (uint32_t)g << 10 | high << 20 | 3u << 30;
 }
-// `code`: red, green is 40 more and blue 40 less, so that no channel takes another's place unseen. `is_film`: 8 bits without HDR.
-static void picture10(int code, int with_hud, BOOL is_film)
+// `code`: red, green is 40 more and blue 40 less, so that no channel takes another's place unseen.
+static void picture10(int code, int with_hud, int holds)
 {
     @autoreleasepool {
         const int n = ++nr;
-        const u64 at = (u64)(n % 8) * 65536 * 4, whole = at + 65536 * 4 * 8, covers = 65536 * 4 * 16, to = (is_film ? film : ten)[n % 3];
+        const u64 at = (u64)(n % 8) * 65536 * 4, whole = at + 65536 * 4 * 8, covers = 65536 * 4 * 16, to = (holds == FILM ? film : ten)[n % 3];
         struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
         call(8, &before);
         uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at), *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
-        const uint32_t v = is_film ? 0xff000000u | (uint32_t)(code >> 2) << 16 | (uint32_t)((code + 40) >> 2) << 8 | (uint32_t)((code - 40) >> 2) : ten_bits(code, code + 40, code - 40);
+        const uint32_t v = holds == FILM ? 0xff000000u | (uint32_t)(code >> 2) << 16 | (uint32_t)((code + 40) >> 2) << 8 | (uint32_t)((code - 40) >> 2) : ten_bits(code, code + 40, code - 40);
         for (int i = 0; i < W * H; i++) { c[i] = v; l[i] = i % W < 32 && i / W < 32 ? ten_bits(900, 500, 100) : v; }
         words_n = 0;
         PUT(K_TEMPORAL_UPSCALE, color, depth_, motion, 0, 0, scaled, (u64)IW | (u64)IH << 32, (u64)W | (u64)H << 32, (u64)IW | (u64)IH << 32, 0,
@@ -337,7 +338,7 @@ static void picture10(int code, int with_hud, BOOL is_film)
         CHECK(s.ok, "stopped at word %llu", s.bad);
         last_serials[n % 3] = s.serial;
         if (with_hud == IN_PICTURE) { fg_composite_target = OBJ(to); fg_scene_shown = YES; }
-        struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0, .pq = !is_film };
+        struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0, .pq = holds == HDR };
         present(&p);
         CHECK(p.ok, "picture %d was not presented", n);
         usleep((useconds_t)title_us);
@@ -359,11 +360,11 @@ static int through(void)
     return atomic_load(&seen_n);
 }
 // Pictures that stand still: every one of the window, made or the title's own, has to have the same codes to within one. Returns the red one.
-static int still(int code, int with_hud, BOOL is_film, int *hud_code)
+static int still(int code, int with_hud, int holds, int *hud_code)
 {
-    for (int i = 0; i < 4; i++) picture10(code, with_hud, is_film);
+    for (int i = 0; i < 4; i++) picture10(code, with_hud, holds);
     const int from = through();
-    for (int i = 0; i < 8; i++) picture10(code, with_hud, is_film);
+    for (int i = 0; i < 8; i++) picture10(code, with_hud, holds);
     const int all = through();
     CHECK(all - from >= 14, "%d pictures of the window for 8 of the title's: there are no made ones", all - from);
     int least[2] = { 0 };
@@ -386,27 +387,27 @@ static void hdr10(void)
     for (int i = 0; i < 3; i++) { ten[i] = texture_((MTLPixelFormat)ten_format, W, H); film[i] = texture_(MTLPixelFormatBGRA8Unorm, W, H); }
     title_us = fl_asked() ? 28000 : 9000;
     if (fl_asked()) { atomic_store(&rp_least_ns, 8333333); atomic_store(&rp_step_ns, 8333333); }
-    for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), OWN_PLANE, NO);
+    for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), OWN_PLANE, HDR);
     through();
     CHECK(rs_makes(&rs_choice), "MetalFX has the pictures");
     // What the window makes of each level, and of the middle between each two that follow one another.
     int shown[LEVELS], middle[LEVELS], own_hud = 0, in_hud = 0;
     for (int k = 0; k < LEVELS; k++) {
         int corner;
-        shown[k] = still(codes_[k], k & 1 ? OWN_PLANE : NO_HUD, NO, &corner);
+        shown[k] = still(codes_[k], k & 1 ? OWN_PLANE : NO_HUD, HDR, &corner);
         if (k & 1) own_hud = corner;
-        middle[k] = still((codes_[k] + codes_[(k + 1) % LEVELS]) / 2, NO_HUD, NO, NULL);
+        middle[k] = still((codes_[k] + codes_[(k + 1) % LEVELS]) / 2, NO_HUD, HDR, NULL);
     }
-    still(codes_[0], IN_PICTURE, NO, &in_hud);
+    still(codes_[0], IN_PICTURE, HDR, &in_hud);
     CHECK(own_hud && in_hud);
     printf("redstone-present: HDR10, format %d: made and real ones within one code on %d levels\n", ten_format, 2 * LEVELS + 1);
     id const scaler = fx4_scaler;
     CHECK(!larger || scaler, "nothing scales for the larger window");
     for (int with_hud = NO_HUD; with_hud <= IN_PICTURE; with_hud++) {
-        picture10(ten_level(nr + 1), with_hud, NO);
+        picture10(ten_level(nr + 1), with_hud, HDR);
         const int from = through();
         int next = nr + 1, made = 0;
-        for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), with_hud, NO);
+        for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), with_hud, HDR);
         const int all = through();
         for (int i = from; i < all; i++) {
             const int v = window10(i, 0, 0), h = window10(i, 1, 0), half = middle[(next - 1) % LEVELS];
@@ -421,11 +422,11 @@ static void hdr10(void)
         printf("redstone-present: HDR10, HUD %d: 60 pictures, %d made ones, each half way between its two in codes\n", with_hud, made);
     }
     // A film without HDR and back, without a pause: nothing is made of one of each.
-    const int as_hdr = still(600, NO_HUD, NO, NULL), as_film = still(300, NO_HUD, YES, NULL);
+    const int as_hdr = still(600, NO_HUD, HDR, NULL), as_film = still(300, NO_HUD, FILM, NULL);
     CHECK(abs(as_hdr - as_film) > 20);
     const int from = through();
     int films = 0, scenes = 0;
-    for (int i = 0; i < 48; i++) { const BOOL is_film = i / 6 & 1; picture10(is_film ? 300 : 600, NO_HUD, is_film); }
+    for (int i = 0; i < 48; i++) { const BOOL is_film = i / 6 & 1; picture10(is_film ? 300 : 600, NO_HUD, is_film ? FILM : HDR); }
     const int all = through();
     for (int i = from; i < all; i++) {
         const int v = window10(i, 0, 0);
@@ -433,11 +434,33 @@ static void hdr10(void)
         else { CHECK(abs(v - as_hdr) <= 1, "picture %d of the window has %d: that is neither HDR's %d nor the film's %d", i, v, as_hdr, as_film); scenes++; }
     }
     CHECK(films >= 36 && scenes >= 36 && rs_makes(&rs_choice), "%d of films, %d of scenes", films, scenes);
+    // A title that goes to SDR while it runs, as with HDR turned off in F10, and keeps its 10 bits: AMD Redstone goes on, by its programs for the codes of sRGB, and the made ones lie between
+    // their two in those codes. Then back to HDR.
+    int plain[LEVELS], between[LEVELS];
+    for (int k = 0; k < LEVELS; k++) {
+        plain[k] = still(codes_[k], NO_HUD, PLAIN, NULL);
+        between[k] = still((codes_[k] + codes_[(k + 1) % LEVELS]) / 2, NO_HUD, PLAIN, NULL);
+    }
+    CHECK(rs_makes(&rs_choice) && stub.format == MTLPixelFormatRGBA8Unorm && abs(plain[5] - shown[5]) > 20, "format %lu, %d without HDR and %d with it", stub.format, plain[5], shown[5]);
+    picture10(ten_level(nr + 1), NO_HUD, PLAIN);
+    const int plain_from = through();
+    int plain_next = nr + 1, plain_made = 0;
+    for (int i = 0; i < 60; i++) picture10(ten_level(nr + 1), NO_HUD, PLAIN);
+    const int plain_all = through();
+    for (int i = plain_from; i < plain_all; i++) {
+        const int v = window10(i, 0, 0), half = between[(plain_next - 1) % LEVELS];
+        if (abs(v - plain[plain_next % LEVELS]) <= 1) { plain_next++; continue; }
+        CHECK(abs(v - half) <= 1, "without HDR: picture %d of the window has %d, half way is %d", i, v, half);
+        plain_made++;
+    }
+    CHECK(plain_next == nr + 1 && plain_made >= 54, "without HDR: %d made ones, the last real one is %d of %d", plain_made, plain_next - 1, nr);
+    CHECK(abs(still(codes_[5], NO_HUD, HDR, NULL) - shown[5]) <= 1 && rs_makes(&rs_choice) && stub.format == MTLPixelFormatRGBA16Float);
+    printf("redstone-present: 10 bits without HDR: 60 pictures, %d made ones by AMD Redstone\n", plain_made);
     // HDR turned off in F10 and on again (in thousandths and one more, hdr-options.h), where the title's codes stay what they are.
     for (int turn = 0; turn < 4; turn++) {
         atomic_store(&hdr_menu[HDR_OUTPUT], turn & 1 ? 1001 : 1);
-        for (int i = 0; i < 3; i++) picture10(700, NO_HUD, NO);
-        const int v = still(700, NO_HUD, NO, NULL);
+        for (int i = 0; i < 3; i++) picture10(700, NO_HUD, HDR);
+        const int v = still(700, NO_HUD, HDR, NULL);
         CHECK(turn & 1 ? abs(v - shown[5]) <= 1 : v < shown[5] - 20, "HDR %s in F10: %d, with HDR it was %d", turn & 1 ? "on" : "off", v, shown[5]);
     }
     CHECK(!atomic_load(&stub.wrong) && !atomic_load(error_word) && rs_makes(&rs_choice));
@@ -594,6 +617,19 @@ int main(void)
             const int made_by_metalfx = looks("late: F10: MetalFX", 1, 0) > 20;
             CHECK(!rs_late && !fl_open && made_by_metalfx, "it is still the line's turn");
             f10(3); begins(); for (int i = 0; i < 60; i++) picture_(1); CHECK(looks("late: F10: AMD Redstone", 1, 0) > 40);
+            // The menu's multiplier is for AMD Redstone too, at once: 4x has more of them than 2x, and its default is the environment's again.
+            const int first = fg_pictures();
+            int rate[3] = { 0 };
+            for (int k = 0; k < 3; k++) {
+                struct panel_args times = { .op = 2, .slot = 5, .value = (u64[]){ 2, 4, 0 }[k] };
+                panel(&times);
+                CHECK(times.ok && times.value == (u64)(k < 2 ? 2 + 2 * k : first) && (int)times.value == fg_pictures(), "the menu is told %llu", times.value);
+                begins(); for (int i = 0; i < 40; i++) picture_(1);
+                looks("late: F10: another multiplier", 1, 0);
+                begins(); for (int i = 0; i < 90; i++) picture_(1);
+                rate[k] = looks((const char *[]){ "late: F10: 2x", "late: F10: 4x", "late: F10: as it was" }[k], 1, 0);
+            }
+            CHECK(rate[0] > 70 && rate[0] <= 91 && rate[1] > 150 && (first < 3 ? rate[2] <= 91 : rate[2] > 130), "%d, %d and %d made ones of 90", rate[0], rate[1], rate[2]);
             f10(0); begins(); for (int i = 0; i < 20; i++) picture_(1); CHECK(!looks("late: F10: off", 1, 0));
             printf("redstone-present: PASS, the window asked late, %d pictures, Neural Engine %d\n", fg_pictures(), redstone_neural_asked());
             fflush(NULL);
