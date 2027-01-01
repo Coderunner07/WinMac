@@ -100,14 +100,14 @@ static int rp_pair(FGPair *pair, u64 frame, u64 called, u64 held, int alone, int
     return planned;
 }
 
-// WINMAC_FG_AT_ONCE=1: a pair made on the Neural Engine gets its times once the made one is done, and not when the title hands its picture over (plan_at_once).
+// A pair made on the Neural Engine gets its times once the made one is done, and not when the title hands its picture over (plan_at_once). WINMAC_FG_AT_ONCE=0: when it does.
 static int rp_at_once(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("WINMAC_FG_AT_ONCE");
-        on = e && strcmp(e, "1") == 0;
-        if (on) fprintf(stderr, "winmac_metal: AMD Redstone's pictures show as soon as they are done (WINMAC_FG_AT_ONCE)\n");
+        on = !e || strcmp(e, "0") != 0;
+        if (!on) fprintf(stderr, "winmac_metal: AMD Redstone's pictures keep the times they were planned for (WINMAC_FG_AT_ONCE=0)\n");
     }
     return on;
 }
