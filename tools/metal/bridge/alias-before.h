@@ -63,6 +63,25 @@ static inline int rt_alias_barrier_needed(int alias_mode, int rt_alias_on, int c
     return alias_mode == 0 && rt_alias_on != 0 && ce4_rt_alias_due != 0;
 }
 
+// Whether WINMAC_MTL4_ALIAS_BEFORE requests intra-encoder barriers only (`encoder` or `encoder:<hashes>`),
+// omitting the cross-encoder barrierAfterQueueStages barriers (GPU errors on an M4 Max, Apple family 9).
+static inline int alias_before_mode_encoder_only(const char *e)
+{
+    if (!e) return 0;
+    while (*e == ' ' || *e == '\t') e++;
+    if (e[0] == 'e' && e[1] == 'n' && e[2] == 'c' && e[3] == 'o' && e[4] == 'd' && e[5] == 'e' && e[6] == 'r') {
+        const char c = e[7];
+        return c == '\0' || c == ':' || c == ' ' || c == '\t';
+    }
+    return 0;
+}
+
+static inline unsigned alias_named_needs_mode(int due, int due_render, int opened_here, int encoder_only)
+{
+    if (encoder_only) return opened_here ? 0u : ALIAS_INSIDE;
+    return alias_named_needs(due, due_render, opened_here);
+}
+
 #ifdef __OBJC__
 // Entry 33.
 struct alias_named_args { uint64_t pipeline, named; };
@@ -85,18 +104,31 @@ static void alias_named_line(unsigned needs)
             "inside their encoder %llu\n", alias_named_count[0], alias_named_count[1], alias_named_count[2]);
 }
 
+static int alias_before_encoder_only(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = alias_before_mode_encoder_only(getenv("WINMAC_MTL4_ALIAS_BEFORE"));
+        if (on) fprintf(stderr, "winmac_metal: WINMAC_MTL4_ALIAS_BEFORE=encoder: intra-encoder barriers only before named programs\n");
+    }
+    return on;
+}
+
 // Straight before the dispatch of `pipe`, its other barriers encoded.
 #define M4_ALIAS_BEFORE(pipe) do { \
     if (alias_is_named(pipe)) { \
-        const unsigned _needs = alias_named_needs(mtl4_alias_due, mtl4_alias_due_render, alias_opened_at == at); \
+        const int _enc_only = alias_before_encoder_only(); \
+        const unsigned _needs = alias_named_needs_mode(mtl4_alias_due, mtl4_alias_due_render, alias_opened_at == at, _enc_only); \
         if (_needs & (ALIAS_AFTER_COMPUTE | ALIAS_AFTER_RENDER)) { \
             [ce4 barrierAfterQueueStages:M4_CE_ALL3 | (_needs & ALIAS_AFTER_RENDER ? M4_ALL_RENDER : 0) beforeStages:M4_CE_ALL3 \
                        visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
             mtl4_alias_due = 0; mtl4_alias_due_render = 0; \
         } \
-        if (_needs & ALIAS_INSIDE) \
-            [ce4 barrierAfterEncoderStages:M4_CE_ALL3 beforeEncoderStages:MTLStageDispatch \
-                         visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
+        if (_needs & ALIAS_INSIDE) { \
+            MTLStages _dirty = _enc_only ? (ce4_stages_dirty & M4_CE_ALL3) : M4_CE_ALL3; \
+            if (_dirty) [ce4 barrierAfterEncoderStages:_dirty beforeEncoderStages:MTLStageDispatch \
+                                     visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
+        } \
         alias_named_line(_needs); \
     } \
 } while (0)
