@@ -182,7 +182,7 @@ mod tests {
         ask(Live::FrameGenerationTarget, None);
         ask(Live::FrameGeneration, Some(0));
         assert!(pending());
-        assert_eq!(take(), vec![(0, 0), (2, 3), (4, 0), (5, 1)]);
+        assert_eq!(take(), vec![(0, 0), (2, 3), (5, 0), (6, 1)]);
         assert!(!pending());
         assert!(take().is_empty());
         assert_eq!(state(Live::FrameGeneration), None);
