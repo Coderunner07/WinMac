@@ -99,7 +99,11 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::AntiLag => env("WINMAC_ANTI_LAG")?,
-        Target::FrameGenerationFactor => env("WINMAC_METALFX_FG_FACTOR").unwrap_or_else(|| "2".to_owned()),
+        // AMD Redstone has a number of its own.
+        Target::FrameGenerationFactor => {
+            let redstone = env("WINMAC_REDSTONE_FG").as_deref() == Some("1");
+            env(if redstone { "WINMAC_FG_PICTURES" } else { "WINMAC_METALFX_FG_FACTOR" }).unwrap_or_else(|| "2".to_owned())
+        }
         Target::FrameGenerationTarget => env("WINMAC_METALFX_FG_TARGET").unwrap_or_else(|| "0".to_owned()),
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
