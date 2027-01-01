@@ -574,6 +574,12 @@ static BOOL rs_settled(double seconds)
         if (rl_now() >= until) return NO;
     }
 }
+// The player chose Redstone, and MetalFX makes the pictures in its place: a steady rate (WINMAC_METALFX_FG_TARGET) is MetalFX's to keep then, by its own clock (fg-triple.h). Only once the last of Redstone's are
+// with the window, for what comes behind must not overtake them; and not for the moment that Redstone is being made ready.
+static BOOL rs_stood_in(void)
+{
+    return fg_project_target() && !rs_makes(&rs_choice) && rs_stands(&rs_choice) != RS_IS_PREPARED && !rs_lined && !rs_late && !rs_busy();
+}
 // A place for a picture that has to wait in the line. It must not wait in the title's own texture: the title draws there again, and then a later
 // picture shows too early. So with all of them taken the title waits for one, for one picture of its own at the most. -1: there is none.
 static int rs_place_soon(void)
