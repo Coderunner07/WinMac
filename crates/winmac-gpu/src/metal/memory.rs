@@ -466,11 +466,11 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     // third buffer of 64 MiB over both.
     let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
-    let need_rewrap = match map.range(..=va_u).next_back() {
+    let need_rewrap = || match map.range(..=va_u).next_back() {
         Some((s, w)) if va_u - *s < w.len => s.saturating_add(w.len) < hi_limit,
         _ => true,
     };
-    if need_rewrap && UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 {
+    if UNWIRED_WRAPS_LEN.load(Ordering::Acquire) > 0 && need_rewrap() {
         map = rewrap_contiguous_unwired(map, va_u, hi_limit.max(va_u.saturating_add(1)));
     }
     let (&first, w) = match map.range(..=va_u).next_back() {
@@ -1890,8 +1890,8 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
     wrap_range(m, at, len, 0, lazy && lazy_residency());
 }
 
-/// mac (`WINMAC_PAGER_DEFER_CPU_WRAP=1`, `crate::pager`): registers a committed
-/// CPU-half pager step as unwired without creating a Metal buffer, keeping
+/// mac (`WINMAC_METAL_DEFER_LAZY=1`, [`wrap`]): registers a step of a large
+/// commit as unwired without creating a Metal buffer, keeping
 /// untouched CPU-only steps out of `device.currentAllocatedSize`. If GPU work
 /// later references `[at, at + len)` (via `translate`, `translate_root_view`,
 /// or `pages::name_holding`), on-demand wrapping restores it without upgrading
