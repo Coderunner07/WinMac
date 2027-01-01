@@ -1023,6 +1023,8 @@ struct Presenting {
     /// the frame line resets), and what that showed at the frame before.
     gpu_all: u64,
     gpu_seen: u64,
+    /// What [`GPU_NS`] showed at the frame before (`WINMAC_AB`).
+    ab_seen: u64,
     /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
     fast_verify_frames: u64,
     /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
@@ -1337,6 +1339,11 @@ impl Metal {
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         crate::lamps::frame(GPU_NS.load(Ordering::Relaxed));
+        if crate::ab::on() {
+            let gpu = GPU_NS.load(Ordering::Relaxed);
+            crate::ab::gpu_frame(if gpu >= p.ab_seen { gpu - p.ab_seen } else { gpu });
+            p.ab_seen = gpu;
+        }
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
@@ -1397,6 +1404,7 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
+            p.ab_seen = 0;
             if crate::frame_budget::enabled() {
                 p.budget.report(frames as u32, gpu_ms, frames / seconds);
             }
@@ -1408,6 +1416,7 @@ impl Metal {
             let (unmap_waits, unmap_wait_ms) = memory::take_unmap_waits();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            crate::list::depth_copy::log(frames);
             crate::descriptor::metal::shadow_log(frames);
             crate::descriptor::metal::null_views_log(frames);
             crate::descriptor::metal::make_kinds_log(frames);
