@@ -92,17 +92,71 @@ static _Atomic u64 errors, *error_word = &errors;
 static _Atomic int resident;
 static void make_resident(id<MTLAllocation> a) { (void)a; atomic_fetch_add(&resident, 1); }
 static void unresident(id<MTLAllocation> a) { (void)a; atomic_fetch_sub(&resident, 1); }
-static int pace_on(void) { return 0; }
-static void pace_display(id<CAMetalDrawable> d, u64 frame, int made) { (void)d; (void)frame; (void)made; }
+static int count_copies, copies;
+static int pace_on(void) { return count_copies; }
+static void pace_display(id<CAMetalDrawable> d, u64 frame, int made) { (void)d; (void)frame; (void)made; copies++; }
 #include "tools/metal/bridge/fg-triple.h"
 static void idle(void) { dispatch_sync(fg3_line, ^{}); }
-int main(void) { @autoreleasepool {
+// Refuse a command buffer, or let one copy through and refuse the next encoder.
+@interface RefuseCopy : NSObject {
+@public
+    id<MTLCommandBuffer> first;
+    BOOL refuseEncoder;
+}
+@end
+@implementation RefuseCopy
+- (id<MTLCommandBuffer>)commandBuffer {
+    if (first) { id<MTLCommandBuffer> cb = first; first = nil; return cb; }
+    return refuseEncoder ? (id)self : nil;
+}
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)pass { return nil; }
+- (NSError *)error { return nil; }
+- (void)addCompletedHandler:(MTLCommandBufferHandler)handler { assert(0 && "empty copy"); }
+@end
+static void refuse_copy(BOOL encoder, id<MTLSharedEvent> ev) {
+    count_copies = 1;
+    int set = fg3_take();
+    assert(set >= 0);
+    WinMacFG3Writes *w = fg3_sets[set].writes;
+    RefuseCopy *q = [RefuseCopy new];
+    q->refuseEncoder = encoder;
+    id<MTLCommandBuffer> first = nil;
+    if (encoder) {
+        first = [fg3_queue commandBuffer];
+        [first encodeWaitForEvent:ev value:2];
+        q->first = first;
+    }
+    fg3_queue = (id)q;
+    fg3_submit(set, encoder ? 1 : 0, ev, 1, 5, 0.125, 1, YES);
+    idle(); idle(); // the frame, then the replacement it queued
+    assert(w->left == encoder && fg3_showing == encoder && !fg3_sets[set].busy);
+    assert(copies == encoder && !fg3_clock.next);
+    assert(fg3_queue && fg3_queue != (id)q && fg3_on() && errors == 1);
+    assert(fg3_take() == set);
+    assert(resident == (encoder ? 6 : 3)); // only the committed copy keeps its textures
+    if (encoder) {
+        ev.signaledValue = 2;
+        [first waitUntilCompleted];
+        assert(!w->left && resident == 3);
+    }
+    int other = fg3_take();
+    assert(other >= 0 && other != set);
+    fg3_submit(set, 0, ev, 1, 5, 1 / 30.0, 2, YES);
+    idle();
+    assert(fg3_take() == set && copies == 1 + encoder && errors == 1);
+}
+int main(int argc, char **argv) { @autoreleasepool {
     device = MTLCreateSystemDefaultDevice();
     layer = [Counted layer];
     layer.device = device; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.drawableSize = CGSizeMake(64, 32);
     id<MTLSharedEvent> ev = [device newSharedEvent];
     const double dt = 1 / 30.0;
     assert(fg3_on());
+    if (argc > 1) {
+        ev.signaledValue = 1;
+        refuse_copy(!strcmp(argv[1], "encoder"), ev);
+        return 0;
+    }
     // Drawn: all three are shown and the set is free again.
     int set = fg3_take();
     WinMacFG3Writes *w = fg3_sets[set].writes;
@@ -154,13 +208,19 @@ int main(void) { @autoreleasepool {
     set = fg3_take(); assert(set >= 0); fg3_submit(set, 2, ev, 3, 5, dt, 8, YES); idle(); assert(layer->asked == 4); // and on again
     // Copies that fail: a new queue twice, then the ordinary way.
     NSError *bad = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorTimeout userInfo:nil];
-    for (int i = 0; i < 3; i++) { assert(fg3_on()); id q = fg3_queue; fg3_copy_failed(bad); idle(); assert(fg3_queue && fg3_queue != q); }
+    for (int i = 0; i < 3; i++) {
+        assert(fg3_on()); id q = fg3_queue;
+        fg3_copy_failed(bad, "a copy to the display failed"); idle();
+        assert(fg3_queue && fg3_queue != q);
+    }
     assert(!fg3_on() && errors == 3);
     puts("presenter passed");
 } return 0; }
 OBJC
 /usr/bin/clang -fobjc-arc -Wall -Werror -Wno-unused-function -mmacosx-version-min=15.0 -I. -framework Metal -framework QuartzCore -framework Foundation "$tmp/line.m" -o "$tmp/line"
 WINMAC_METALFX_FG_FACTOR=3 MTL_DEBUG_LAYER=1 "$tmp/line"
+WINMAC_METALFX_FG_FACTOR=3 MTL_DEBUG_LAYER=1 "$tmp/line" buffer
+WINMAC_METALFX_FG_FACTOR=3 MTL_DEBUG_LAYER=1 "$tmp/line" encoder
 # Two pictures between two real ones have to reach the presenter by the switch alone, and one stays the default.
 grep -q 'fg3_on() && mfx_fg_enabled' tools/macos/metal-bridge.sh
 # No set to be had: the frame goes the ordinary way and is not lost.

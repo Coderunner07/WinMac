@@ -113,15 +113,19 @@ static void fg3_give_up(int set)
 
 // A copy to the display failed. Its queue is this file's, so nothing else looks after it: a new queue twice, then the
 // ordinary way with one made picture.
-static void fg3_copy_failed(NSError *error)
+static void fg3_copy_failed(NSError *error, const char *reason)
 {
     static _Atomic int times;
     const int n = atomic_fetch_add(&times, 1) + 1;
     if (error_word) atomic_fetch_add(error_word, 1);
     note_present_error(error);
     if (n >= 3 || access_revoked(error)) atomic_store(&fg3_bad, 1);
-    if (n <= 3) fprintf(stderr, "winmac_metal: FG factor 3: a copy to the display failed (code %ld): %s\n",
-                        (long)error.code, atomic_load(&fg3_bad) ? "going on with 2" : "a new queue");
+    if (n <= 3) {
+        char code[32] = "";
+        if (error) snprintf(code, sizeof(code), " (code %ld)", (long)error.code);
+        fprintf(stderr, "winmac_metal: FG factor 3: %s%s: %s\n", reason, code,
+                atomic_load(&fg3_bad) ? "going on with 2" : "a new queue");
+    }
     dispatch_async(fg3_line, ^{
         id<MTLCommandQueue> fresh = [device newCommandQueue];
         if (fresh) fg3_queue = fresh; else atomic_store(&fg3_bad, 1);
@@ -131,10 +135,16 @@ static void fg3_copy_failed(NSError *error)
 static BOOL fg3_init(MTLPixelFormat format)
 {
     if (!fg3_line) {
+        // Once the line starts, only it may read or replace the queue, even across a format change.
+        fg3_queue = [device newCommandQueue];
+        if (!fg3_queue) {
+            fprintf(stderr, "winmac_metal: FG factor 3 unavailable, going on with 2: no queue\n");
+            fg3_bad = 1;
+            return NO;
+        }
         fg3_free = dispatch_semaphore_create(FG3_SETS);
         fg3_line = dispatch_queue_create("winmac.present3", dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-        fg3_queue = [device newCommandQueue];
     }
     if (fg3_copy && fg3_copy_format == format) return YES;
     NSError *e = nil;
@@ -148,8 +158,9 @@ static BOOL fg3_init(MTLPixelFormat format)
     d.fragmentFunction = [lib newFunctionWithName:@"f"];
     d.colorAttachments[0].pixelFormat = format;
     id<MTLRenderPipelineState> made = lib ? [device newRenderPipelineStateWithDescriptor:d error:&e] : nil;
-    if (!made || !fg3_queue) {
-        fprintf(stderr, "winmac_metal: FG factor 3 unavailable, going on with 2: %s\n", e.localizedDescription.UTF8String ?: "no queue");
+    if (!made) {
+        fprintf(stderr, "winmac_metal: FG factor 3 unavailable, going on with 2: %s\n",
+                e.localizedDescription.UTF8String ?: "no copy pipeline");
         fg3_bad = 1;
         return NO;
     }
@@ -265,6 +276,11 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 pass.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLCommandBuffer> cb = [fg3_queue commandBuffer];
                 id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass];
+                if (!e) {
+                    os_unfair_lock_unlock(&fg3_hand);
+                    fg3_copy_failed(cb.error, cb ? "no copy encoder" : "no copy command buffer");
+                    break; // give up the set below; earlier copies still hold their textures
+                }
                 [e setRenderPipelineState:fg3_copy];
                 [e setFragmentTexture:fg3_sets[set].tex[real ? 2 : i] atIndex:0];
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -274,7 +290,7 @@ static void fg3_submit(int set, int made, id<MTLSharedEvent> ev, u64 value, int 
                 [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                     fg3_written(writes, NO);
                     wr_begins(put, done.error ? 0 : done.GPUStartTime);
-                    if (done.error) fg3_copy_failed(done.error);
+                    if (done.error) fg3_copy_failed(done.error, "a copy to the display failed");
                     if (real) fg3_give_back(set);
                 }];
                 atomic_fetch_add(&fg3_showing, 1);
