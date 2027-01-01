@@ -8,6 +8,7 @@ static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins, fg_flow_around;
 static NSUInteger fg_flow_w, fg_flow_h, fg_flow_ow, fg_flow_oh, fg_flow_cells;
 static BOOL fg_flow_failed;
+static BOOL fg_flow_parallel;
 
 // `WINMAC_METALFX_FG_FLOW_DIV=4` (2 unless set; not the same picture): the flow is looked for in pictures a quarter of the
 // output's width in place of half. It only speaks where next to nothing moves and the two real pictures still disagree (smoke,
@@ -67,7 +68,10 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
     if (fg_flow_failed) return NO;
     if (!fg_flow_luma) {
         NSError *e = nil;
-        id<MTLLibrary> lib = [device newLibraryWithSource:FG_FLOW_SOURCE options:nil error:&e];
+        // Measured on M5 Pro only. Keep the shader and its dispatch width together.
+        fg_flow_parallel = [device supportsFamily:(MTLGPUFamily)1010] && ![device supportsFamily:(MTLGPUFamily)1011];
+        NSString *source = fg_flow_parallel ? [@"#define FLOW_PARALLEL 1\n" stringByAppendingString:FG_FLOW_SOURCE] : FG_FLOW_SOURCE;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&e];
         if (!lib) {
             fprintf(stderr, "winmac_metal: FG settle: flow: %s\n", e.localizedDescription.UTF8String ?: "not compiled");
             fg_flow_failed = YES;
@@ -185,7 +189,7 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
             [ce setComputePipelineState:fg_flow_differ];
             [at setAddress:fg_flow_bins.gpuAddress atIndex:0];
             [at setAddress:fg_flow_scene.gpuAddress atIndex:1];
-            [ce dispatchThreads:MTLSizeMake(27, 1, 1) threadsPerThreadgroup:one];
+            [ce dispatchThreadgroups:MTLSizeMake(27, 1, 1) threadsPerThreadgroup:fg_flow_parallel ? MTLSizeMake(64, 1, 1) : one];
         }
         if (!which) {
             beside[1]();
