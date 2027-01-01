@@ -104,8 +104,25 @@ fn launch_config(exe: &Path) -> Result<winmac_core::Config> {
             "warning: {error}. Using the directory of the explicit executable {}",
             exe.display()
         );
+    } else if let Some(note) = cfg.game_dir.as_deref().and_then(|dir| other_game_dir(dir, exe)) {
+        eprintln!("{note}");
     }
     Ok(cfg)
+}
+
+/// A note when the configured `game_dir` is another folder than the executable's, which is the one that is used.
+fn other_game_dir(game_dir: &Path, exe: &Path) -> Option<String> {
+    // The parent of a bare `title.exe` is empty: the current directory.
+    let folder = exe.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?;
+    // A folder that cannot be looked up gets no note: the start itself reports it.
+    let (set, used) = (game_dir.canonicalize().ok()?, folder.canonicalize().ok()?);
+    (set != used).then(|| {
+        format!(
+            "warning: game_dir '{}' is not used: the title reads its files from the folder of its executable, '{}'",
+            game_dir.display(),
+            folder.display()
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -1440,6 +1457,20 @@ mod tests {
         assert_eq!(super::missing_archive(&archive), None);
         std::fs::write(dir.join("MicrosoftGame.Config"), b"<Game/>").unwrap();
         assert!(super::missing_archive(&archive).unwrap().contains("appdata0.rpf is missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_dir_that_is_not_used_is_noted() {
+        let dir = std::env::temp_dir().join(format!("winmac-gamedir-{}", std::process::id()));
+        let game = dir.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let exe = game.join("title.exe");
+        assert_eq!(super::other_game_dir(&game, &exe), None);
+        assert_eq!(super::other_game_dir(&dir.join("game").join("..").join("game"), &exe), None);
+        assert_eq!(super::other_game_dir(&dir.join("gone"), &exe), None);
+        assert!(super::other_game_dir(&dir, &exe).unwrap().contains("is not used"));
+        assert!(super::other_game_dir(&dir, std::path::Path::new("title.exe")).unwrap().contains("is not used"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
