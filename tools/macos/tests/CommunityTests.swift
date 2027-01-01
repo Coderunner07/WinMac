@@ -160,7 +160,13 @@ struct CommunityTests {
         precondition(order(.match).prefix(2) == ["pro", "air"], "\(order(.match))")
         precondition(order(.new) == ["late", "max", "any", "air", "pro"] && order(.old) == order(.new).reversed())
         precondition(order(.preferred) == ["any", "air", "pro", "late", "max"])
-        precondition(order(.fps) == ["max", "air", "late", "any", "pro"], "no frame rate comes last: \(order(.fps))")
+        precondition(order(.typed) == ["max", "air", "late", "any", "pro"], "no frame rate comes last: \(order(.typed))")
+        var mixed = list
+        mixed[0].fpsSource = "measured"
+        let measured = CommunitySort.measured.sorted(mixed, chip: "M5 Pro", family: 10, ram: 24).map(\.id)
+        let typed = CommunitySort.typed.sorted(mixed, chip: "M5 Pro", family: 10, ram: 24).map(\.id)
+        precondition(measured == ["air", "max", "late", "any", "pro"], "measured first: \(measured)")
+        precondition(typed == ["max", "late", "air", "any", "pro"], "typed first: \(typed)")
 
         func shown(_ filter: ConfigFilter) -> Set<String> { Set(list.filter(filter.holds).map(\.id)) }
         precondition(shown(ConfigFilter()).count == 5)
