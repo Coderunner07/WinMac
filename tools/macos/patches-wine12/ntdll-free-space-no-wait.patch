@@ -1,0 +1,150 @@
+ntdll: on macOS, do not wait long for the free space of a disk.
+
+Wine asks macOS how much space is free with purgeable files counted in. A
+system service (deleted) answers, and while it works the sum out anew it can
+keep every caller waiting for more than a minute. A title that asks as its
+world loads then draws no frame, and its own hang check ends it.
+
+With WINMAC_FREE_SPACE_FIX=1 (set by play-main-mac.sh) the question is asked on
+another thread and waited for 250 ms at most.
+Without an answer by then the last one for that volume is used, or else what
+statvfs says, which leaves purgeable space out. Unset or 0 waits for as
+long as it takes, as Wine does.
+
+Like Wine, this patch is under the LGPL 2.1 or later.
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -104,6 +104,7 @@
+ #include <sys/extattr.h>
+ #endif
+ #ifdef __APPLE__
++#include <dispatch/dispatch.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ #endif
+ #include <time.h>
+@@ -1866,18 +1867,17 @@
+ 
+ 
+ #ifdef __APPLE__
+-static LONGLONG get_free_bytes_for_important_data(int fd)
++/* What macOS says is free for things the user asked for, purgeable space
++ * included, or -1. */
++static LONGLONG query_free_bytes_for_important_data( const char *path )
+ {
+-    CFURLRef url = NULL;
++    CFURLRef url;
+     CFNumberRef num = NULL;
+-    char *path = NULL;
+     LONGLONG space = -1;
+ 
+-    if (!(path = malloc( MAXPATHLEN ))) goto done;
+-    if (fcntl( fd, F_GETPATH, path ) == -1) goto done;
+-    if (!(url = CFURLCreateFromFileSystemRepresentation( NULL, (UInt8 *)path, strlen(path), false ))) goto done;
+-    if (!CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL )) goto done;
+-    CFNumberGetValue( num, kCFNumberLongLongType, &space );
++    if (!(url = CFURLCreateFromFileSystemRepresentation( NULL, (const UInt8 *)path, strlen(path), false ))) return -1;
++    if (CFURLCopyResourcePropertyForKey( url, kCFURLVolumeAvailableCapacityForImportantUsageKey, &num, NULL ) && num)
++        CFNumberGetValue( num, kCFNumberLongLongType, &space );
+     if (space == 0)
+     {
+         /* It's unlikely that a writeable disk has exactly 0 free bytes. This
+@@ -1885,13 +1885,86 @@
+          * statfs. */
+         space = -1;
+     }
+-
+-done:
+-    free( path );
+-    if (url) CFRelease( url );
+     if (num) CFRelease( num );
++    CFRelease( url );
+     return space;
+ }
++
++/* The answer comes from a macOS service (deleted), which can keep its caller
++ * waiting for half a minute while a backup or low disk space keeps it busy. So
++ * the question is asked on another thread and waited for only briefly. With no
++ * answer in time the last one for that volume is used, or else statfs. One
++ * question is open at a time. Only with WINMAC_FREE_SPACE_FIX=1. */
++static LONGLONG get_free_bytes_for_important_data( int fd, dev_t dev )
++{
++    static const int64_t patience = 250 * NSEC_PER_MSEC;
++    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
++    static BOOL asking;
++    static dev_t last_dev;
++    static LONGLONG last_space = -1;
++    const char *fix = getenv( "WINMAC_FREE_SPACE_FIX" );
++    __block LONGLONG answer = -1;
++    dispatch_semaphore_t answered;
++    LONGLONG space;
++    char *path;
++    BOOL ask;
++
++    if (!(path = malloc( MAXPATHLEN ))) return -1;
++    if (fcntl( fd, F_GETPATH, path ) == -1)
++    {
++        free( path );
++        return -1;
++    }
++
++    if (!fix || strcmp( fix, "1" ))
++    {
++        space = query_free_bytes_for_important_data( path );
++        free( path );
++        return space;
++    }
++
++    pthread_mutex_lock( &mutex );
++    if ((ask = !asking)) asking = TRUE;
++    pthread_mutex_unlock( &mutex );
++
++    if (ask && (answered = dispatch_semaphore_create( 0 )))
++    {
++        dispatch_retain( answered );
++        dispatch_async( dispatch_get_global_queue( QOS_CLASS_USER_INITIATED, 0 ), ^{
++            answer = query_free_bytes_for_important_data( path );
++            free( path );
++            pthread_mutex_lock( &mutex );
++            last_dev = dev;
++            last_space = answer;
++            asking = FALSE;
++            pthread_mutex_unlock( &mutex );
++            dispatch_semaphore_signal( answered );
++            dispatch_release( answered );
++        } );
++        if (!dispatch_semaphore_wait( answered, dispatch_time( DISPATCH_TIME_NOW, patience ) ))
++        {
++            dispatch_release( answered );
++            return answer;
++        }
++        fprintf( stderr, "winmac_ntdll: macOS has not said how much disk space is free yet, going on without it\n" );
++        dispatch_release( answered );
++    }
++    else
++    {
++        if (ask)
++        {
++            pthread_mutex_lock( &mutex );
++            asking = FALSE;
++            pthread_mutex_unlock( &mutex );
++        }
++        free( path );
++    }
++
++    pthread_mutex_lock( &mutex );
++    space = last_dev == dev ? last_space : -1;
++    pthread_mutex_unlock( &mutex );
++    return space;
++}
+ #endif
+ 
+ static NTSTATUS get_full_size_info(int fd, FILE_FS_FULL_SIZE_INFORMATION *info) {
+@@ -1921,7 +1994,7 @@
+ #endif
+ 
+ #ifdef __APPLE__
+-    important_free_bytes = get_free_bytes_for_important_data( fd );
++    important_free_bytes = get_free_bytes_for_important_data( fd, st.st_dev );
+     if (important_free_bytes != -1) stfs.f_bavail = stfs.f_bfree = important_free_bytes / bsize;
+ #endif
+ 
