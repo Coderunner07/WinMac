@@ -713,6 +713,7 @@ for hides in 0 1; do run TEST_FAILS=1 WINMAC_FG_LATE=0 WINMAC_HIDE_FAILED_PICTUR
 for late in 0 1; do run TEST_LOST=1 WINMAC_FG_LATE=$late; done
 run WINMAC_FG_LATE=0
 for pictures in 2 3 4; do for neural in 0 1; do run WINMAC_FG_PICTURES=$pictures WINMAC_REDSTONE_NEURAL=$neural; done; done
+run WINMAC_FG_AT_ONCE=1 WINMAC_REDSTONE_NEURAL=1
 run WINMAC_FG_LATE=0 WINMAC_REDSTONE_NEURAL=1
 grep -q 'computes on the graphics chip again, for 5 s' "$TMP/log" || { echo "late networks kept the pictures"; exit 1; }
 grep -q 'for good: the Neural Engine says: the test wants it' "$TMP/log" || { echo "a network that failed kept the pictures"; exit 1; }

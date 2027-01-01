@@ -118,6 +118,7 @@ typedef struct {
     double early, soon; int quick;
     // When the window had something to draw to for each of them, and behind those for the real one (fg-late.h; 0: nobody says). While pictures queue up that is later than when they were done, and it is no part of the way.
     double got[PLAN_MOST + 1];
+    double half;                // what the plan had between the two of a pair (0: there is none, or a row)
 } FGPair;
 enum { PLAN_COARSE = 90, PLAN_AGAIN = 12, PLAN_LOOKS = 20 };
 // It does not do fine steps after all, for now. Tried again after a while, and each time in vain costs a few late pictures: so after twice as long the next time, up to 15 to 30 seconds.
@@ -448,6 +449,7 @@ static int plan_pair(FGPlan *s, FGPair *p, double called, double held, int alone
     p->shift = s->shift;
     p->alone = alone;
     p->planned = p->row = 0;
+    p->half = 0;
     if (alone) { s->due = 0; s->full = 0; s->bare++; return 0; }
     s->pace = s->full ? s->pace + 0.2 * (between - s->pace) : between;
     s->full = over > 0.001 && s->n > 1 ? s->full + 1 : 0;
@@ -511,7 +513,27 @@ static int plan_pair(FGPlan *s, FGPair *p, double called, double held, int alone
     s->before = 1;
     s->end = s->due + half;
     s->real = p->real;
+    p->half = half;
     return p->planned = 1;
+}
+// WINMAC_FG_AT_ONCE: the plan is made when the title hands its picture over, and by then it is a guess when the made one will be done. So it has reserves, and a picture that is done lay there for some 10 ms, where one
+// of MetalFX's shows after 3 (read in the logs of drives on an M5 Pro, over the whole screen). Here the two get their times anew once the made one is done and the window has something to draw to for it, at `got`. It shows
+// at the next step of the screen it can reach, and the real one half a picture behind it. `before`: when the real one ahead of it is to show. Right behind that it would be too soon, so most of a half is kept between the
+// two, but not all: else what is late once would stay late for good. Neither is ever later than in the plan, but for a made one that is done behind its time.
+// (redstone-pacing.sh, 256 titles of 20 to 34 a second over the whole screen: 3 ms sooner on average, and as even or more so in nine of ten.)
+#define PLAN_KEEPS 0.8          // so much of a half the made one stands behind the real one ahead of it, if it could show sooner
+static double plan_next(const FGPlan *s, double from, double step)
+{
+    return s->seen && step > 0 ? s->seen + ceil((from - s->seen) / step - 0.1) * step : from;
+}
+static int plan_at_once(const FGPlan *s, FGPair *p, double got, double before)
+{
+    if (!p->planned || p->row || !(p->half > 0) || !(got > 0)) return 0;
+    const double soonest = got + s->way, keeps = before > 0 ? before + fmax(PLAN_KEEPS * p->half, s->least) : 0;
+    const double made = plan_next(s, fmax(soonest, fmin(p->made, keeps)), p->step), real = made + p->half;
+    p->real = fmax(made + s->least, fmin(p->real, s->seen && p->step > 0 ? s->seen + round((real - s->seen) / p->step) * p->step : real));
+    p->made = made;
+    return 1;
 }
 // Until when a made one has to be done with to show ahead of the one that shows at `next`: from there to the screen, and a picture of the screen's for itself. The one behind it never waits for one that is later.
 static double plan_last(const FGPlan *s, double next) { return next - s->least - s->way; }

@@ -100,6 +100,19 @@ static int rp_pair(FGPair *pair, u64 frame, u64 called, u64 held, int alone, int
     return planned;
 }
 
+// WINMAC_FG_AT_ONCE=1: a pair made on the Neural Engine gets its times once the made one is done, and not when the title hands its picture over (plan_at_once).
+static int rp_at_once(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_FG_AT_ONCE");
+        on = e && strcmp(e, "1") == 0;
+        if (on) fprintf(stderr, "winmac_metal: AMD Redstone's pictures show as soon as they are done (WINMAC_FG_AT_ONCE)\n");
+    }
+    return on;
+}
+static double rp_named;                             // when the last real one of such a pair is to show. Under rp_lock
+
 // What the window really showed, every 30 s: the only place where it can be seen whether made pictures are spread evenly. Under rp_lock.
 static struct { double since, real, before, after, uneven, off, asks, goes, due, way; int desk, turns, side, made, drawn, lost, alone, planned, pairs, both, ways; } rp_told;
 static void rp_tell(const FGPair *p, int made, int alone)
@@ -156,7 +169,8 @@ static void rp_tell(const FGPair *p, int made, int alone)
 // the network's order is over: when the GPU began with it (0: never), and when all of the pair was done (0: it was lost, or is too late to say anything about the GPU's pace). `soon`: likewise for the
 // first one of a row that does without the networks; nil without one.
 typedef void (^rp_end)(double begun, double ready);
-static rp_end rp_follow(NSArray *made, id real, const FGPair *plan, void (^__strong *soon)(double done))
+// `at_once`: the two get their times from plan_at_once, when the window's thread asks for them.
+static rp_end rp_follow(NSArray *made, id real, const FGPair *plan, int at_once, void (^__strong *soon)(double done))
 {
     const int row = plan->planned && plan->row, count = (int)made.count, alone = !count && !row, quick = row && plan->quick;
     __block FGPair pair = *plan;
@@ -185,6 +199,23 @@ static rp_end rp_follow(NSArray *made, id real, const FGPair *plan, void (^__str
     };
     for (int i = 0; i < count; i++) [made[(NSUInteger)i] addPresentedHandler:^(id<MTLDrawable> d) { here(i, d.presentedTime, fl_got(d)); }];
     [real addPresentedHandler:^(id<MTLDrawable> d) { here(REAL, d.presentedTime, fl_got(d)); }];
+    if (at_once && count == 1 && plan->planned && !row && fl_is(made[0]) && fl_is(real)) {
+        // The thread asks for one after the other, so the real one's time is there when its turn comes. Where the made one was left out it is that of the plan.
+        ((WinMacLate *)made[0])->when = ^(double got) {
+            os_unfair_lock_lock(&rp_lock);
+            plan_at_once(&rp_plan, &pair, got, rp_named);
+            const double at = plan_ask(&pair, pair.made);
+            os_unfair_lock_unlock(&rp_lock);
+            return at;
+        };
+        ((WinMacLate *)real)->when = ^(double got) {
+            (void)got;
+            os_unfair_lock_lock(&rp_lock);
+            const double at = plan_ask(&pair, rp_named = pair.real);
+            os_unfair_lock_unlock(&rp_lock);
+            return at;
+        };
+    }
     if (soon) *soon = quick ? ^(double done) { here(SOON, done, 0); } : nil;
     return ^(double begun, double ready) {
         os_unfair_lock_lock(&rp_lock);
