@@ -248,6 +248,38 @@ struct Launcher: View {
                      : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Heading("Shader cache")
+            Panel {
+                let legacyCache = s.settings.cacheDir.isEmpty ? s.settings.extra["WINMAC_CACHE_DIR"] : nil
+                let display = !s.settings.cacheDir.isEmpty ? s.settings.cacheDir : (legacyCache ?? "Default (Wine prefix)")
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Shader cache folder").bold()
+                        Text(display)
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            .help(display)
+                    }
+                    Spacer()
+                    if let cacheURL = s.cacheFolderURL {
+                        Button("Show in Finder") { NSWorkspace.shared.open(cacheURL) }
+                    }
+                    if !s.settings.cacheDir.isEmpty || legacyCache != nil {
+                        Button("Use default") {
+                            s.settings.cacheDir = ""
+                            s.settings.extra["WINMAC_CACHE_DIR"] = nil
+                        }.disabled(s.running)
+                    }
+                    Button("Change…") { s.chooseCacheFolder() }.disabled(s.running)
+                }
+                if let issue = s.settings.cacheProblem(root: root, savesFolder: s.activeSavesFolder) {
+                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
+                }
+                Text(
+                    "Optional. Keep the cache outside the WinMac folder and separate from your saves folder. "
+                    + "Stores translated shaders, pipelines and Metal caches; both Rosetta 2 and Native ARM64 Wine can share one folder."
+                )
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -270,13 +302,17 @@ struct Launcher: View {
             } else {
                 Heading("Next launch from the WinMac folder")
                 Panel {
+                    let cacheIssue = s.settings.cacheProblem(root: root, savesFolder: s.activeSavesFolder)
                     Text(s.settings.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    if let cacheIssue {
+                        Label(cacheIssue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
+                    }
                     Button(copied ? "Copied" : "Copy command") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(s.settings.command, forType: .string)
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
-                    }.disabled(s.settings.exe.isEmpty)
+                    }.disabled(s.settings.exe.isEmpty || cacheIssue != nil)
                 }
             }
         }
