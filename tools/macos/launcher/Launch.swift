@@ -2,6 +2,30 @@
 import Foundation
 import Metal
 
+/// Passive Setup checks must not launch Apple's developer-tool shims before a toolchain is selected.
+struct SetupDeveloperTools {
+    let available: Bool
+
+    init(output: (String, [String]) -> String?, isDirectory: (String) -> Bool = { path in
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+    }) {
+        // xcode-select can report the active directory without asking to install the tools.
+        let path = output("/usr/bin/xcode-select", ["-p"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        available = path.map { $0.hasPrefix("/") && isDirectory($0) } ?? false
+    }
+
+    func signingMatch(script: String, udid: String?, output: (String, [String]) -> String?) -> String? {
+        guard available, let result = output("/usr/bin/python3", ["-c", script, udid ?? ""]) else { return nil }
+        let match = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return match.isEmpty ? nil : match
+    }
+
+    func metalAvailable(succeeds: (String, [String]) -> Bool) -> Bool {
+        available && succeeds("/usr/bin/xcrun", ["metal", "--version"])
+    }
+}
+
 struct Option: Identifiable {
     let id: String
     let name: String
