@@ -260,6 +260,12 @@ An M4 Max with many fast cores gained nothing clear. On an M1 Pro the game froze
 
 ### Uneven motion with MetalFX frame generation at low frame rates
 
+With the rebuilt audio driver, `WINMAC_AUDIO_SHARED_CLOCK=1` keeps shared playback
+from changing the hardware buffer size when the client and device sample rates
+differ. This leaves the timer and cushion unchanged, so an overloaded device
+can still underrun. Leave it unset for the original behavior. Playback and impact on frame times
+still need in-game verification.
+**Applies to:** native ARM64 Wine on Apple family 9. Tested offline on M4 Pro only.
 **Applies to Apple family 7, measured on M1 Max only.** On the built-in 120 Hz screen at about 16 rendered FPS, try `WINMAC_METALFX_FG_SPACING=1` (#197). In a stationary scene the generated image appeared closer to halfway between the rendered images. Rendered FPS stayed near 16. The longer hold can increase input latency and make interpolation artifacts easier to see. Set it back to `0` if that happens. See [frame pacing diagnostics](docs/tuning.md#metal-frame-pacing-diagnostics) to check both display gaps.
 
 ### Rippling controller speaker over Bluetooth
@@ -286,6 +292,7 @@ With frame generation on, `WINMAC_METALFX_FG_SETTLE=1` is the default. In SDR th
 
 Lane markings can still break up, especially at speed. Overlapping icons may still move at the game's rate. The extra HUD buffers use about 65 MiB at 3840×2160. Use `WINMAC_METALFX_FG_SETTLE=0` to turn off these checks and return to the older projection path. See [Projected frames](docs/tuning.md#projected-frames) for the startup messages, GPU cost and test commands.
 
+### Audio breaks up when playback restarts
 ### Coloured speckles on water, and fringes on edges in dark scenes
 
 **Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.
