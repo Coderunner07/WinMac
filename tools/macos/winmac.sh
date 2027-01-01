@@ -514,6 +514,8 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
                     exit 2
                 fi
                 mkdir -p "$ROOT/target"
+                # Every start writes a log here: those older than two days go.
+                find "$ROOT/target" -maxdepth 1 -type f -name 'prebuild.????????' -mtime +1 -delete 2>/dev/null || :
                 prebuild_log=$(mktemp "$ROOT/target/prebuild.XXXXXXXX")
                 echo "Metal pipeline preparation log: $prebuild_log" >&2
                 if [ "$mode" = recent ]; then
