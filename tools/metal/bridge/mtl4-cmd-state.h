@@ -12,7 +12,9 @@ enum {
     MTL4_CMD_RING = 32,
     MTL4_COMP_RING = 64,
     MTL4_FAULT_RING = 16,
-    GT4_POOL_MAX = 20,
+    GT4_LEGACY_MAX = 20,
+    // Timing only. On M5 Pro Metal refuses a 33rd timestamp heap.
+    GT4_POOL_MAX = 32,
     GT4_HEAVY_RESERVE = 8,
 };
 
@@ -958,19 +960,25 @@ static __strong id gt4_pool[GT4_POOL_MAX];
 static int gt4_pool_n = 0;
 static int gt4_live_n = 0;
 static _Atomic int gt4_cap_hit = 0;
+static _Atomic int gt4_miss_noted = 0;
 
 static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
 {
     if (gt_env_level() <= 0) return nil;
-    int heavy = (words >= 1500ull);
+    // Apple family 10, measured on M5 Pro only. A burst of short submissions
+    // can occupy all 32 slots. Reserving eight of twenty heaps for long ones
+    // loses the temporal upscale marker when the upscale is in a short tail.
+    int full_ring = gpu_family == 1010;
+    int limit = full_ring ? GT4_POOL_MAX : GT4_LEGACY_MAX;
+    int heavy = full_ring || words >= 1500ull;
     id h = nil;
     os_unfair_lock_lock(&gt4_pool_lock);
     if (gt4_pool_n > 0) {
-        if (heavy || gt4_pool_n > GT4_HEAVY_RESERVE || gt4_live_n < GT4_POOL_MAX - GT4_HEAVY_RESERVE) {
+        if (heavy || gt4_pool_n > GT4_HEAVY_RESERVE || gt4_live_n < limit - GT4_HEAVY_RESERVE) {
             h = gt4_pool[--gt4_pool_n];
             gt4_pool[gt4_pool_n] = nil;
         }
-    } else if (!atomic_load(&gt4_cap_hit) && gt4_live_n < (heavy ? GT4_POOL_MAX : (GT4_POOL_MAX - GT4_HEAVY_RESERVE))) {
+    } else if (!atomic_load(&gt4_cap_hit) && gt4_live_n < (heavy ? limit : limit - GT4_HEAVY_RESERVE)) {
         gt4_live_n++;
         os_unfair_lock_unlock(&gt4_pool_lock);
         MTL4CounterHeapDescriptor *cd = [MTL4CounterHeapDescriptor new];
@@ -983,6 +991,8 @@ static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
             os_unfair_lock_lock(&gt4_pool_lock);
             gt4_live_n--;
             os_unfair_lock_unlock(&gt4_pool_lock);
+            if (!atomic_exchange(&gt4_miss_noted, 1))
+                fprintf(stderr, "winmac_metal: incomplete GPU timings: counter heap allocation failed\n");
             return nil;
         }
         [created invalidateCounterRange:NSMakeRange(0, 2 * GT_MAX)];
@@ -991,6 +1001,8 @@ static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
     os_unfair_lock_unlock(&gt4_pool_lock);
     if (h) {
         [(id<MTL4CounterHeap>)h invalidateCounterRange:NSMakeRange(0, 2 * GT_MAX)];
+    } else if (!atomic_exchange(&gt4_miss_noted, 1)) {
+        fprintf(stderr, "winmac_metal: incomplete GPU timings: no free counter heap\n");
     }
     return h;
 }

@@ -130,6 +130,9 @@ pub(crate) const RT_BOTTOM_HEAD: usize = 5;
 pub(crate) const RT_POSITIONS_HEAD: usize = 6;
 /// [`Stream::build_bottom`]'s usage bit for a refit where the structure stands (the library's `RT_REFIT`).
 pub(crate) const RT_REFIT: u64 = 0x100;
+/// Timing label for a bottom level rebuilt from streamed inputs. The descriptor uses only bits 0–7.
+/// Bit 9 already marks size queries in the bridge.
+pub(crate) const RT_REHYDRATE: u64 = 0x400;
 /// Words of a geometry.
 pub(crate) const RT_GEOMETRY: usize = 13;
 

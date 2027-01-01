@@ -383,6 +383,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   elif [ "${WINMAC_REDSTONE_FG:-0}" = 1 ]; then
     echo "AMD Redstone was asked for and is not set up: MetalFX makes the generated frames. Setup: sh tools/macos/redstone/install.sh" >&2
   fi
+  # With 3x, 4x or a target: one made picture is left out when pictures have queued up at the display. Measured on Apple
+  # family 10 (M5 Pro) only, so on there. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_CATCH_UP 1; else d WINMAC_METALFX_FG_CATCH_UP 0; fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
   # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved
@@ -408,13 +411,15 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_PATH_TABLE 1;        d WINMAC_MIXER_FILTER 1
   d WINMAC_DETAIL_WITH_INPUT 1
   # Copies between depth textures and their twins run as one group, a scratch buffer is not cleared before it is written
-  # whole, and the estimated light uses cheaper maths and wider groups. Apple family 10 only: not tried on 7 to 9 here,
+  # whole, the title's own copies of shadow maps run as texture copies, and the estimated light uses cheaper maths and
+  # wider groups. Apple family 10 only: not tried on 7 to 9 here,
   # where a default for the Metal 4 queue taken from family 10 has hung the GPU before (#663). 0 turns each off.
   # The cheaper maths is on for family 7 (M1) as well, where its author tried it; it changes no order of the GPU's work.
   if [ "$fg_family" = 1007 ]; then d WINMAC_METAL_AMBIENT_FAST_TRIG 1; fi
   if [ "$fg_family" = 1010 ]; then
     d WINMAC_METAL_TWIN_JOIN 1;           d WINMAC_METAL_BLIT_SCRATCH 1
     d WINMAC_METAL_AMBIENT_FAST_TRIG 1;   d WINMAC_METAL_AMBIENT_CACHED_GROUPS 1
+    d WINMAC_METAL_DEPTH_COPY 1
   fi
   # The picture's depth without the GPU's compression: no black squares that blink around leaves and edges on Apple
   # family 9 (M3, M4). Tried on an M3 Max only. 0 turns it off.

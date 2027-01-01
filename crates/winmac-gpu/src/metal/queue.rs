@@ -598,6 +598,9 @@ fn pump(s: &mut State) -> u32 {
                 // Depth/stencil textures with compute-writable twins: bring the side
                 // this segment's first use needs up to date in submission order.
                 let mut prelude = super::Stream::default();
+                for &(at, words) in &segment.depth_copies {
+                    crate::list::depth_copy::recheck(at, words);
+                }
                 for u in &segment.twin_uses {
                     let Some(newer) = u.depth.twin_newer() else { continue };
                     let (to_depth, after) =

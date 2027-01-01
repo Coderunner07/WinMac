@@ -23,6 +23,10 @@ pub enum Live {
     FrameGenerationClean = 3,
     /// Anti-lag ([`crate::anti_lag`]): 0 off, 1 on.
     AntiLag = 4,
+    /// Pictures shown for each of the title's with MetalFX: 2, 3 or 4.
+    FrameGenerationFactor = 5,
+    /// Pictures shown a second with MetalFX, however many the title makes: 0 off, 40 to 240.
+    FrameGenerationTarget = 6,
 }
 
 /// Who really makes the pictures in between, as the bridge says (tools/metal/bridge/fg-maker.h has the same
@@ -78,7 +82,7 @@ pub(crate) fn maker_answered(value: u64, ok: bool) {
     MAKER.store(if ok { value as u32 } else { NONE }, Ordering::Release);
 }
 
-const OPTIONS: usize = 5;
+const OPTIONS: usize = 7;
 /// Nothing asked, or nothing answered yet.
 const NONE: u32 = u32::MAX;
 
@@ -96,6 +100,8 @@ impl Live {
         match self {
             Live::FrameGeneration | Live::FrameCounter | Live::FrameGenerationClean | Live::AntiLag => 2,
             Live::PresentFilter => 3,
+            Live::FrameGenerationFactor => 0,
+            Live::FrameGenerationTarget => 1,
         }
     }
 }
@@ -172,9 +178,11 @@ mod tests {
         assert!(!pending());
         ask(Live::FrameGeneration, Some(1));
         ask(Live::PresentFilter, None);
+        ask(Live::FrameGenerationFactor, None);
+        ask(Live::FrameGenerationTarget, None);
         ask(Live::FrameGeneration, Some(0));
         assert!(pending());
-        assert_eq!(take(), vec![(0, 0), (2, 3)]);
+        assert_eq!(take(), vec![(0, 0), (2, 3), (5, 0), (6, 1)]);
         assert!(!pending());
         assert!(take().is_empty());
         assert_eq!(state(Live::FrameGeneration), None);
