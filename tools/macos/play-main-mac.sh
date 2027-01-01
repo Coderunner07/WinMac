@@ -353,6 +353,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     fg_family=0
   done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # Passes over the screen make their pipelines when the title creates them, during loading, so that no frame of a first
+  # drive waits for one. Applies to: Apple family 10, tried on an M5 Pro only. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_SCREEN_PASS_EARLY 1; fi
   # AMD Redstone, a second maker of generated frames beside MetalFX (WINMAC_REDSTONE_FG=1; tools/macos/redstone/README.md).
   # It is the default where the Neural Engine does its work: Apple family 9 and later under native ARM64 Wine, once Setup has
   # made and tested its networks for this output size. Everywhere else MetalFX is. A choice of the caller's or one saved with
@@ -399,6 +402,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Copies between depth textures and their twins run as one group, a scratch buffer is not cleared before it is written
   # whole, and the estimated light uses cheaper maths and wider groups. Apple family 10 only: not tried on 7 to 9 here,
   # where a default for the Metal 4 queue taken from family 10 has hung the GPU before (#663). 0 turns each off.
+  # The cheaper maths is on for family 7 (M1) as well, where its author tried it; it changes no order of the GPU's work.
+  if [ "$fg_family" = 1007 ]; then d WINMAC_METAL_AMBIENT_FAST_TRIG 1; fi
   if [ "$fg_family" = 1010 ]; then
     d WINMAC_METAL_TWIN_JOIN 1;           d WINMAC_METAL_BLIT_SCRATCH 1
     d WINMAC_METAL_AMBIENT_FAST_TRIG 1;   d WINMAC_METAL_AMBIENT_CACHED_GROUPS 1
