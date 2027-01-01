@@ -75,11 +75,31 @@ impl Wrap {
                 m.make_resident(self.handle);
             }
             if self.lazy.swap(false, Ordering::AcqRel) {
+                WAITING.fetch_sub(self.len as u64, Ordering::Relaxed);
                 LAZY[1].fetch_add(1, Ordering::Relaxed);
                 LAZY[2].fetch_add(self.len as u64, Ordering::Relaxed);
             }
         }
     }
+}
+
+impl Drop for Wrap {
+    /// A step that goes before anything used it is no longer waiting.
+    fn drop(&mut self) {
+        if self.owned && *self.lazy.get_mut() {
+            WAITING.fetch_sub(self.len as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The bytes of the steps wrapped without residency that nothing has handed
+/// to GPU work so far (`Wrap::lazy` of the wraps that own their buffer).
+static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// [`WAITING`]: the device counts them as allocated, and the GPU wires none
+/// of them.
+pub(crate) fn waiting_bytes() -> u64 {
+    WAITING.load(Ordering::Relaxed)
 }
 
 /// mac: `WINMAC_METAL_LAZY_RESIDENCY=1` (off unless set): a commit of the
@@ -1815,6 +1835,7 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
                 if lazy {
                     LAZY[0].fetch_add(1, Ordering::Relaxed);
                     LAZY[3].fetch_add(len as u64, Ordering::Relaxed);
+                    WAITING.fetch_add(len as u64, Ordering::Relaxed);
                 }
                 let id = super::pages::added(at as u64, len as u64, w.gpu, lazy.then_some(w.handle));
                 map.insert(
@@ -3232,6 +3253,38 @@ mod tests {
     }
 
     /// The views of one unmap are joined into runs.
+    #[test]
+    fn a_step_waits_until_it_is_used_or_goes() {
+        let step = |lazy| {
+            if lazy {
+                WAITING.fetch_add(4096, Ordering::Relaxed);
+            }
+            Wrap {
+                len: 4096,
+                handle: 0,
+                base_offset: 0,
+                gpu: 0,
+                id: None,
+                wrap_id: 0,
+                owned: true,
+                touched: AtomicBool::new(false),
+                lazy: AtomicBool::new(lazy),
+                last_used: AtomicU64::new(0),
+            }
+        };
+        let before = waiting_bytes();
+        let (used, unused, resident) = (step(true), step(true), step(false));
+        assert_eq!(waiting_bytes(), before + 8192);
+        used.used();
+        used.used();
+        assert_eq!(waiting_bytes(), before + 4096, "counted off once, at its first use");
+        drop(used);
+        drop(resident);
+        assert_eq!(waiting_bytes(), before + 4096, "one in use is not counted off again");
+        drop(unused);
+        assert_eq!(waiting_bytes(), before);
+    }
+
     #[test]
     fn ranges_that_touch_or_overlap_are_joined() {
         let out = coalesce_ranges(&[
