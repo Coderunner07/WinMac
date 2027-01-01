@@ -930,6 +930,105 @@ impl Module {
         out
     }
 
+    /// Tests: `(t_min, t_max, guard)` of each live `dx.op.rayQuery_TraceRayInline`
+    /// call in the written module, where `guard` is `Some(false)` if any
+    /// dominating branch guard statically rejects the trace (e.g. `TMin > cap`),
+    /// `Some(true)` if statically taken, or `None` if lane-dependent.
+    #[cfg(test)]
+    pub fn trace_ray_bounds(&self) -> Vec<(Option<f32>, Option<f32>, Option<bool>)> {
+        let plan = self.plan();
+        let mut out = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.rayQuery_TraceRayInline"
+                {
+                    // Find any predecessor CondBr targeting `b` on its true arm
+                    // (how `begin_guarded` guards `TraceRayInline`).
+                    let mut guard = Some(true);
+                    for &p in &plan.layout {
+                        if let Some(Term::CondBr(cond, t_bb, f_bb)) = self.blocks[p].term {
+                            if t_bb == b {
+                                guard = match (guard, self.eval_i1_guard(cond)) {
+                                    (Some(false), _) | (_, Some(false)) => Some(false),
+                                    (Some(true), Some(true)) => Some(true),
+                                    _ => None,
+                                };
+                            } else if f_bb == b {
+                                guard = match (guard, self.eval_i1_guard(cond).map(|v| !v)) {
+                                    (Some(false), _) | (_, Some(false)) => Some(false),
+                                    (Some(true), Some(true)) => Some(true),
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
+                    out.push((self.eval_f32_bound(args[8]), self.eval_f32_bound(args[12]), guard));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn eval_i1_guard(&self, v: V) -> Option<bool> {
+        match v {
+            V::Const(c) => match self.consts[c as usize].1 {
+                Const::Int(n) => Some(n != 0),
+                _ => None,
+            },
+            V::Inst(k) => match &self.insts[k as usize].op {
+                Op::Bin(Bin::And, a, b) => match (self.eval_i1_guard(*a), self.eval_i1_guard(*b)) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                },
+                Op::Bin(Bin::Or, a, b) => match (self.eval_i1_guard(*a), self.eval_i1_guard(*b)) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                },
+                Op::Bin(Bin::Xor, a, b) => match (self.eval_i1_guard(*a), self.eval_i1_guard(*b)) {
+                    (Some(x), Some(y)) => Some(x ^ y),
+                    _ => None,
+                },
+                Op::Cmp(p, a, b) if *p == pred::OLE => {
+                    let (x, y) = (self.eval_f32_bound(*a)?, self.eval_f32_bound(*b)?);
+                    Some(x <= y)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn eval_f32_bound(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(c) => match self.consts[c as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            V::Inst(k) => match &self.insts[k as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => self.int_value(*inner).map(|bits| f32::from_bits(bits as u32)),
+                // dx.op.binary.f32(36 /* FMin */, a, b)
+                Op::Call(bf, bargs)
+                    if self.funcs[*bf as usize].name == "dx.op.binary.f32"
+                        && self.int_value(bargs[0]) == Some(36) =>
+                {
+                    match (self.eval_f32_bound(bargs[1]), self.eval_f32_bound(bargs[2])) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (_, Some(cap)) | (Some(cap), _) => Some(cap),
+                        (None, None) => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Mac: what `v` is made from, as far as integer and select arithmetic
     /// goes (a phi: the most of its incoming values; a loop's phi: other).
     /// `user` is the constant-buffer handle of the program's user data:

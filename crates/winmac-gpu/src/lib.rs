@@ -236,6 +236,9 @@ mod ranges;
 #[cfg(any(windows, target_os = "macos", test))]
 mod ray_skip;
 // Plain std, so its tests run everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+mod rt_throttle;
+// Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod wind_steps;
 #[cfg(any(windows, test))]

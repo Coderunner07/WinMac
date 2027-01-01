@@ -284,12 +284,23 @@ thread_local! {
     /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
     /// other kinds shown so far on this thread.
     pub(crate) static MARK_SHOWN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: `(t_min, t_max, guard)` of each live `dx.op.rayQuery_TraceRayInline`
+    /// call in the last lowered module on this thread.
+    pub(crate) static LAST_TRACE_BOUNDS: std::cell::RefCell<Vec<(Option<f32>, Option<f32>, Option<bool>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Tests (mac): [`MARK_SITES`] since the last call, cleared.
 #[cfg(test)]
 pub(crate) fn take_mark_sites() -> [u32; 7] {
     MARK_SITES.with(|m| m.replace([0; 7]))
+}
+
+/// Tests: `(t_min, t_max, guard)` of each live `dx.op.rayQuery_TraceRayInline`
+/// call in the last lowered module on this thread, taken.
+#[cfg(test)]
+pub(crate) fn last_trace_bounds() -> Vec<(Option<f32>, Option<f32>, Option<bool>)> {
+    LAST_TRACE_BOUNDS.with(|b| std::mem::take(&mut *b.borrow_mut()))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2030,6 +2041,8 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        #[cfg(test)]
+        LAST_TRACE_BOUNDS.with(|b| *b.borrow_mut() = self.s.m.trace_ray_bounds());
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,
