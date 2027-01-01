@@ -438,6 +438,7 @@ static void m4q_restart_main(int abandon) API_AVAILABLE(macos(26.0))
         rq_main_given_up(); // before memory is freed
         m4q_raise(event, last_serial);
         m4q_raise(mtl4_xev, atomic_load(&mtl4_xval));
+        mtl4_drain_wake_all();
         for (u64 s = atomic_load(&mtl4_comp_head) + 1; s <= last_serial; s++) mtl4_comp_mark(s);
         m4q_renew_slots(&m4q_rings[M4Q_MAIN]);
         m4q_renew_slots(&m4q_rings[M4Q_SCREEN]); // frame generation's work for the main queue is in there

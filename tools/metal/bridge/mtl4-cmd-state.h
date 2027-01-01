@@ -254,6 +254,37 @@ static void mtl4_release_residency_on_halt(void)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// Opt-in GPU-only inter-CB sync on Metal 4 K_DRAIN without a CPU wait (WINMAC_DRAIN_GPU=shared).
+// Off by default. Metal 3 K_DRAIN already orders split command buffers on its single queue
+// without a CPU wait when o[0] == 0, so this switch applies to the Metal 4 command path only.
+static id<MTLSharedEvent> mtl4_drain_ev;
+static _Atomic u64 mtl4_drain_ev_seq;
+static os_unfair_lock mtl4_drain_ev_lock = OS_UNFAIR_LOCK_INIT;
+static void mtl4_drain_wake_all(void)
+{
+    if (!mtl4_drain_ev) return;
+    u64 seq = atomic_load_explicit(&mtl4_drain_ev_seq, memory_order_acquire);
+    if (!seq) return;
+    os_unfair_lock_lock(&mtl4_drain_ev_lock);
+    if (mtl4_drain_ev.signaledValue < seq) mtl4_drain_ev.signaledValue = seq;
+    os_unfair_lock_unlock(&mtl4_drain_ev_lock);
+}
+static int drain_gpu_shared_env(const char *v)
+{
+    return v && (strcmp(v, "shared") == 0 || strcmp(v, "1") == 0);
+}
+static int drain_gpu_shared_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("WINMAC_DRAIN_GPU");
+        cached = drain_gpu_shared_env(v);
+        if (cached)
+            fprintf(stderr, "winmac_metal: Metal 4 K_DRAIN GPU-only MTLSharedEvent sync active (WINMAC_DRAIN_GPU=%s)\n", v);
+    }
+    return cached;
+}
+
 static void mtl4_wake_all_waiters(void)
 {
     u64 serial = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
@@ -262,6 +293,7 @@ static void mtl4_wake_all_waiters(void)
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
     u64 shown = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
     if (mtl4_disp_ev && shown > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = shown;
+    mtl4_drain_wake_all();
     if (completion_word && serial > 0) {
         u64 seen = atomic_load(completion_word);
         while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -1020,9 +1052,10 @@ static void mtl4_cmd_init(void)
         if (residency && !detach_on()) [q4 addResidencySet:residency];
 
         id<MTLSharedEvent> xev = [device newSharedEvent];
+        id<MTLSharedEvent> drain_ev = [device newSharedEvent];
         id<MTLFence> f4 = [device newFence];
         id<MTLFence> rf4 = [device newFence];
-        if (!xev || !f4 || !rf4) {
+        if (!xev || !drain_ev || !f4 || !rf4) {
             fprintf(stderr, "winmac_metal: mtl4 sync object creation failed; using Metal 3\n");
             return;
         }
@@ -1070,6 +1103,7 @@ static void mtl4_cmd_init(void)
 
         mtl4_queue = q4;
         mtl4_xev = xev;
+        mtl4_drain_ev = drain_ev;
         mtl4_fence = f4;
         mtl4_rfence = rf4;
         mtl4_bootstrap_fence(q4, f4);
