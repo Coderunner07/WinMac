@@ -1098,7 +1098,7 @@ pub(crate) fn host_shader_with(
     // The programs of the kept indirect light, with the console's number limits (`WINMAC_LIGHT_LIMITS`).
     options = crate::light_limits::options_for(options, container);
     // The programs whose lanes go round what they do not need (`WINMAC_LANE_BRANCHES`).
-    options = crate::lane_branches::options_for(options, || *blake3::hash(container).as_bytes());
+    options = crate::lane_branches::options_for(options, container, || *blake3::hash(container).as_bytes());
     // Opt-in quality-gated RT ray distance cap (`WINMAC_RT_MAX_DIST`), only on matching RT trace shaders.
     options = crate::rt_throttle::options_for(options, container);
     // The screen effects left out at the switches' request (`crate::postfx`): only a program
