@@ -196,4 +196,6 @@ MM
 [ "$(uname -m)" != arm64 ] || sh "$tools/macos/redstone/engine.sh" "$work/redstone-engine.dylib"
 [ "${REDSTONE_BUILD_ONLY:-0}" = 0 ] || { echo "redstone-glue-gpu: built"; exit 0; }
 # Once as it is, and once with the look at both real pictures behind the networks (redstone-agree.h). That one is made in the background while the first pictures go on without it.
-for agree in 0 1; do WINMAC_REDSTONE_AGREE=$agree WINMAC_REDSTONE_FG=1 WINMAC_REDSTONE_NEURAL="${WINMAC_REDSTONE_NEURAL:-1}" "$work/test" "$@"; done
+bad=0
+for agree in 0 1; do WINMAC_REDSTONE_AGREE=$agree WINMAC_REDSTONE_FG=1 WINMAC_REDSTONE_NEURAL="${WINMAC_REDSTONE_NEURAL:-1}" "$work/test" "$@" || bad=1; done
+exit $bad
