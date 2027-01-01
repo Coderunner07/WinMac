@@ -1,6 +1,6 @@
 #!/bin/sh
 # The shorter processor work is on for every Apple family; the GPU's joined depth copies, uncleared scratch buffer and
-# cheaper estimated light on family 10 only, as are direct indirect dispatches (5). A value set by hand wins. Runs the launcher without Wine, with a stand-in GPU probe.
+# cheaper estimated light on family 10 only, as are direct indirect dispatches (5); of these family 7 has the light's cheaper maths. A value set by hand wins. Runs the launcher without Wine, with a stand-in GPU probe.
 set -eu
 cd "$(dirname "$0")/../../.."
 dir=$(mktemp -d)
@@ -26,6 +26,7 @@ launch() {
         sh "$dir/tools/macos/play-main-mac.sh" test.exe --console series-s
 }
 test "$(launch 1010)" = "1111111 1111 5"
-for family in 1007 1008 1009 ''; do test "$(launch "$family")" = "1111111 uuuu 0"; done
+test "$(launch 1007)" = "1111111 uu1u 0"
+for family in 1008 1009 ''; do test "$(launch "$family")" = "1111111 uuuu 0"; done
 test "$(launch 1010 WINMAC_HIDDEN_CHECK=0 WINMAC_METAL_TWIN_JOIN=0)" = "1101111 0111 5"
 echo "light-work-defaults: ok"

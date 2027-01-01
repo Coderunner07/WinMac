@@ -17,33 +17,56 @@ static int spacing_active(int active, double interval)
 }
 
 // Holding the real frame back lengthens the interval spacing_active looks at,
-// so once on it could keep itself on: frames of 32 to 40 ms of GPU work stayed
-// at 50 ms (20 FPS, #250, #453). When the GPU needs clearly less than the
-// interval, spacing is left out for a moment. If the frames then come faster
-// it stays off, else something other than spacing is slow and it returns.
-enum { SPACING_SETTLE = 30, SPACING_TRIAL = 30, SPACING_AGAIN = 1200 };
+// so once on it could keep itself on: frames that need less time stayed at 50
+// or 66.7 ms (#250, #453). So spacing is left out for a moment now and then. If
+// the frames then come clearly faster it stays off for a few minutes, else
+// something other than spacing is slow and it returns. Soon and often where the
+// GPU needs clearly less than the interval. Seldom where it seems to need it
+// all: it clocks down while frames are held back, and looks busy then.
+enum { SPACING_SETTLE = 30, SPACING_TRIAL = 30, SPACING_AGAIN = 1200, SPACING_BUSY = 300, SPACING_FREE = 4800 };
 typedef struct {
     int on, trial, wait;
+    int busy;      // frames until spacing is left out although the GPU seems to need the interval
+    int fruitless; // such looks in a row that changed nothing: each doubles the time to the next, up to 8 times
+    int free;      // frames it still stays off
+    double before; // the interval when it was left out
 } SpacingGate;
 
 static int spacing_gate(SpacingGate *g, double interval, double gpu)
 {
+    if (g->free) {
+        --g->free;
+        return 0;
+    }
     if (g->trial) {
         if (!spacing_active(1, interval)) g->trial = 0;
         else if (!--g->trial) {
+            if (interval < 0.92 * g->before) {
+                g->free = SPACING_FREE;
+                g->fruitless = 0;
+                return 0;
+            }
             g->on = 1;
             g->wait = SPACING_AGAIN;
+            g->busy = SPACING_AGAIN << g->fruitless;
+            if (g->fruitless < 3) ++g->fruitless;
         }
         return g->on;
     }
     int was = g->on;
     g->on = spacing_active(was, interval);
     if (!g->on) return 0;
-    if (!was) g->wait = SPACING_SETTLE;
+    if (!was) {
+        g->wait = SPACING_SETTLE;
+        g->busy = SPACING_BUSY;
+        g->fruitless = 0;
+    }
+    if (g->busy) --g->busy;
     if (g->wait) --g->wait;
-    else if (gpu > 0 && gpu < 0.85 * interval) {
+    else if ((gpu > 0 && gpu < 0.85 * interval) || !g->busy) {
         g->on = 0;
         g->trial = SPACING_TRIAL;
+        g->before = interval;
     }
     return g->on;
 }

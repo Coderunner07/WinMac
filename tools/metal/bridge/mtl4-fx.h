@@ -181,6 +181,13 @@ static void mtl4_fx_others(NSMutableArray *things, NSMutableArray *names)
         fm_theirs(layer.residencySet, "the window's own pictures", things, names);
     }
 }
+
+static void mtl4_tend_display(void)
+{
+    if (@available(macOS 26.0, *))
+        m4q_tend_screen(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
+}
+
 static void mtl4_fx_init(void)
 {
     if (!device) return;
@@ -232,6 +239,7 @@ static void mtl4_fx_init(void)
         mtl4_disp_done_val = 0;
         m4q_rings[M4Q_SCREEN] = (struct m4q_ring){
             MTL4_PRES_RING, mtl4_pres_alloc, mtl4_pres_cb, mtl4_pres_sem, mtl4_pres_ubuf, MTL4_PRES_UBUF_BYTES };
+        m4q_tend_display = mtl4_tend_display;
         mtl4_fx_is_ready = 1;
     }
 }
@@ -646,7 +654,7 @@ static BOOL fg_project_encode_mtl4(
     fg_project_ready = NO;
     NSUInteger w = depth.width, h = depth.height, outW = dst.width, outH = dst.height;
     MTLPixelFormat fmt = dst ? dst.pixelFormat : MTLPixelFormatInvalid;
-    if (!fg_project_color_format(fmt)) return NO;
+    if (!fg_project_color_format(fmt)) { fg_flow_invalidate(); return NO; }
     MTLTextureUsage read = MTLTextureUsageShaderRead;
     if (!cb_fg4 || !at_c || !ubuf || !isfinite(fov) || fov < 5.0f || fov > 150.0f
         || !fg_project_size(w, h, outW, outH)
@@ -661,9 +669,9 @@ static BOOL fg_project_encode_mtl4(
         || !fg_project_match(mv, mv.pixelFormat, w, h, read)
         || (dst2 && (!settle || !fg_project_thirds() || dst2 == dst || dst2 == current || dst2 == previous || dst2 == ui
                      || !fg_project_match(dst2, fmt, outW, outH, read | MTLTextureUsageShaderWrite))))
-        return NO;
-    if (!fg_project_init(device, depth, mv) || (settle && !fg_flow_init(outW, outH, w * h))) return NO;
-    if (dst2 && !fg_settle_third_pso[layered]) return NO;
+        { fg_flow_invalidate(); return NO; }
+    if (!fg_project_init(device, depth, mv) || (settle && !fg_flow_init(outW, outH, w * h))) { fg_flow_invalidate(); return NO; }
+    if (dst2 && !fg_settle_third_pso[layered]) { fg_flow_invalidate(); return NO; }
     mtl4_fg_project_sync_residency();
 
     valid = valid && fg_project_previous.w == w && fg_project_previous.h == h
@@ -680,10 +688,11 @@ static BOOL fg_project_encode_mtl4(
     };
 
     id<MTL4ComputeCommandEncoder> ce = [cb_fg4 computeCommandEncoder];
-    if (!ce) return NO;
+    if (!ce) { fg_flow_invalidate(); return NO; }
     [ce waitForFence:mtl4_fence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
     if (mtl4_rfence_armed) [ce waitForFence:mtl4_rfence beforeEncoderStages:(MTLStageBlit | MTLStageDispatch)];
-    if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) {
+    BOOL post_fault = atomic_exchange(&mtl4_post_fault_bar, 0) != 0;
+    if (mtl4_need_queue_bar || post_fault) {
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageBlit | MTLStageDispatch)
                   visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
         mtl4_need_queue_bar = 0;
@@ -724,10 +733,12 @@ static BOOL fg_project_encode_mtl4(
         const float to[2] = { sx, sy };
         const float back = 0.5f + args.shift;
         fg_flow_encode(ce, at_c, current, previous, mv, mtl4_pres_push(ubuf, uused, to, sizeof(to), fg_retain, NULL),
-                       mtl4_pres_push(ubuf, uused, &back, sizeof(back), fg_retain, NULL), layered, beside);
+                       mtl4_pres_push(ubuf, uused, &back, sizeof(back), fg_retain, NULL), layered,
+                       valid && !post_fault, beside);
         bind();
         [at_c setAddress:fg_flow_around.gpuAddress atIndex:0];
     } else {
+        fg_flow_invalidate();
         camera();
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                     visibilityOptions:MTL4VisibilityOptionDevice];
@@ -816,7 +827,7 @@ static BOOL fg_project_encode_mtl4(
     return YES;
 }
 
-enum { PICK_PAIRS = 10, PICK_SKIP = 3, PICK_SOON = 20, PICK_REST = 900, PICK_SLOW = 15, PICK_AGAIN = 1500 };
+enum { PICK_PAIRS = 10, PICK_SKIP = 3, PICK_SOON = 20, PICK_REST = 900, PICK_SLOW = 15, PICK_AGAIN = 1500, PICK_LATE = 45, PICK_LONG = 3600 };
 typedef struct {
     int half;
     unsigned turn;
@@ -825,7 +836,7 @@ typedef struct {
     double fixed, kept;
     double interval;
     int soon;
-    int slow, looks, look;
+    int slow, late, looks, look, vain;
     unsigned long w, h;
 } SpacingPick;
 
@@ -835,7 +846,7 @@ static void spacing_turn(SpacingPick *h, int half, int rest)
     h->turn++;
     h->seen = h->n = 0;
     h->sum = h->kept = 0;
-    h->look = h->slow = 0;
+    h->look = h->slow = h->late = 0;
     if (rest) h->rest = rest;
 }
 
@@ -864,9 +875,16 @@ static int spacing_pick(SpacingPick *h, double interval, double gpu)
     h->sum = 0;
     h->n = 0;
     if (h->look) {
+        int late = h->look == 2;
         h->look = 0;
-        if (interval < 0.94 * h->interval) h->rest = PICK_REST;
-        else {
+        if (interval < (late ? 0.92 : 0.94) * h->interval) {
+            h->rest = late ? PICK_LONG : PICK_REST;
+            h->vain = 0;
+        } else {
+            if (late) {
+                h->looks = PICK_AGAIN << h->vain;
+                if (h->vain < 3) h->vain++;
+            }
             double kept = h->kept;
             spacing_turn(h, 1, 0);
             h->kept = kept;
@@ -884,14 +902,16 @@ static int spacing_pick(SpacingPick *h, double interval, double gpu)
     } else {
         h->soon = 0;
         h->slow = gpu > 0 && gpu < 0.85 * interval ? h->slow + 1 : 0;
-        if (h->slow >= PICK_SLOW && !h->looks) {
+        h->late = interval >= 0.046 ? h->late + 1 : 0;
+        if ((h->slow >= PICK_SLOW || h->late >= PICK_LATE) && !h->looks) {
+            int look = h->slow >= PICK_SLOW ? 1 : 2;
             double kept = h->kept;
             h->interval = interval;
             h->slow = 0;
             h->looks = PICK_AGAIN;
             spacing_turn(h, 0, 0);
             h->kept = kept;
-            h->look = 1;
+            h->look = look;
         }
     }
     return h->half;
@@ -1133,6 +1153,7 @@ static BOOL present_mtl4_body_impl(
                 fg_prev_split = split;
                 if (!prev_matches || !itex) {
                     fg_project_ready = fg_was_projected = NO;
+                    fg_flow_invalidate();
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                         out_w, out_h, src.pixelFormat, col_u, nil);
@@ -1164,6 +1185,7 @@ static BOOL present_mtl4_body_impl(
                     int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
                     int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                     if (skip_interp) {
+                        fg_flow_invalidate();
                         fg_seed_dst = fg_prev_color;
                         fg_seeded_this_frame = 1;
                         fg_need_reset = 1;
@@ -1273,11 +1295,13 @@ static BOOL present_mtl4_body_impl(
                                 os_unfair_lock_unlock(&residency_lock);
                             }
                             fg_project_second = out_c2;
+                            fg_flow_begin_frame(frame_id, atomic_load_explicit(&mtl4_fault_logged, memory_order_acquire), m4q_epoch(M4Q_MAIN));
                             BOOL projected = project && !risky && fg_project_encode_mtl4(
                                 cb_fg4, (id<MTL4ArgumentTable>)mtl4_at_pres_c, fgubuf, &fguused,
                                 cur_c, prev_c, src, out_c, fg_depth_r32f, fg_motion_snap,
                                 mv_sx, mv_sy, fov_d, fg_snap_depth_rev != 0, reset_fg, fg_retain, settle, layered);
                             fg_project_second = nil;
+                            if (!projected || !settle) fg_flow_invalidate();
                             BOOL repeated = !projected && split && !mfx_split;
                             fg_split_refused((split && !mfx_split) && !reset_fg && !risky, projected);
                             fg_made_note(projected ? FG_MADE_HERE : repeated ? FG_MADE_REPEATED : FG_MADE_METALFX);
@@ -1389,6 +1413,7 @@ static BOOL present_mtl4_body_impl(
                                 al_pair_over(1, frame_id, fb.GPUStartTime, fb.GPUEndTime, !fb.error);
                                 mtl4_slow_note("frame generation", fg_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
                                 if (fb.error) {
+                                    fg_flow_note_fault();
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     mtl4_note_fault_gen("present_fg", frame_id, fg_qgen, fb.error);
                                 } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
@@ -1470,6 +1495,7 @@ static BOOL present_mtl4_body_impl(
     // Not after WINMAC_METALFX_FG_HITCH_SKIP's shorter hold: that frame was made and the history is the picture shown.
     if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold && !rs.ours) {
         fg_drop_projection();
+        fg_flow_invalidate();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;
     }

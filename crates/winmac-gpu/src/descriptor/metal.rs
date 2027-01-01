@@ -1010,8 +1010,8 @@ impl MetalHeap {
     /// after any queued RTAS `K_COPY` in `LATE`. Call only with no descriptor-
     /// heap locks held because `rt::empty_header` may submit the one-time
     /// empty TLAS build.
-    pub(crate) fn refresh_structures(&self, kept: &mut Vec<crate::metal::rt::Kept>) {
-        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return };
+    pub(crate) fn refresh_structures(&self, kept: &mut Vec<crate::metal::rt::Kept>) -> bool {
+        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return false };
         let null_slot = winmac_shader::emit::NULL_STRUCTURE_VIEW;
         if self.null_structure_gpu.load(Ordering::Acquire) != empty_gpu {
             let cap = self.bytes / size_of::<Entry>();
@@ -1031,7 +1031,7 @@ impl MetalHeap {
             map.iter().map(|(&slot, &(va, last_gpu))| (slot, va, last_gpu)).collect()
         };
         if snapshot.is_empty() {
-            return;
+            return true;
         }
         let mut resolved: HashMap<u64, u64> = HashMap::new();
         let mut updates: Vec<(u32, u64, u64)> = Vec::new();
@@ -1052,7 +1052,7 @@ impl MetalHeap {
             }
         }
         if updates.is_empty() {
-            return;
+            return true;
         }
         let mut grouped: std::collections::BTreeMap<usize, Vec<(u32, u64, u64)>> = std::collections::BTreeMap::new();
         for item in updates {
@@ -1078,6 +1078,7 @@ impl MetalHeap {
                 self.set_slot(slot, Entry { gpu: desired_gpu, view: 0, metadata: 0 }, None, true, None);
             }
         }
+        true
     }
 
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
@@ -5772,7 +5773,11 @@ mod tests {
         let mut s = crate::metal::Stream::default();
         s.dispatch(pipeline.handle, pipeline.threads, (heap_wrap.handle, 0), &arguments, [1, 1, 1]);
         let serial = m.submit(&mut s).expect("submit");
-        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        if m.wait(serial, std::time::Duration::from_secs(5)) < serial {
+            // It may still read and write them.
+            std::mem::forget([data, out]);
+            panic!("the GPU did not finish");
+        }
         let errors = m.errors();
         // SAFETY: inside `out`; the GPU is done.
         let [got, wrote] = [0, past].map(|at| unsafe { std::slice::from_raw_parts((out.at as usize + at) as *const u32, 32) }.to_vec());
@@ -5785,8 +5790,10 @@ mod tests {
         assert_eq!(typed, [0; 16], "typed reads past the end give 0");
         let bounded = raw == [0; 16] && wrote[..16] == [0; 16];
         let unbounded = raw == [0x1234_5678; 16] && wrote[..16] == [0xdead_beef; 16];
-        // (The layer is told no GPU family: Apple 10 has the samplers' bias in them by default as well.)
-        let may = std::env::var("WINMAC_METAL_BOUNDS").map_or(m.native_lod_bias(), |v| v == "0");
+        // The layer is told no GPU family. Apple 10 also has the samplers' bias in them by default, which says nothing
+        // where that was set by hand: either is right then, unless `WINMAC_METAL_BOUNDS` is set too.
+        let may_be_10 = std::env::var_os("WINMAC_METAL_NATIVE_LOD_BIAS").is_some() || m.native_lod_bias();
+        let may = std::env::var("WINMAC_METAL_BOUNDS").map_or(may_be_10, |v| v == "0");
         assert!(bounded || may && unbounded, "raw accesses past the end read {raw:x?} and wrote {wrote:x?}");
     }
 

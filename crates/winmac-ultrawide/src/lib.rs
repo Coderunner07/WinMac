@@ -15,7 +15,8 @@ use std::path::PathBuf;
 
 pub use options::{DisableUpscaling, Options};
 #[cfg(windows)]
-pub use patches::series_x_pages;
+pub use patches::raise_pages;
+pub use patches::{PAGE_BLOCK, page_counts};
 
 /// Result of applying ultrawide / arbitrary-resolution patches to the title image.
 #[derive(Debug, Clone, PartialEq, Eq)]

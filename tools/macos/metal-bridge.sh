@@ -219,7 +219,7 @@ static id<MTLSharedEvent> event;
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
-static int mfx_fg_enabled;
+static _Atomic int mfx_fg_enabled; // also read by a late look at the window (refit_layer)
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
@@ -839,7 +839,7 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
-static CGSize hud_window_points;
+static _Atomic CGSize hud_window_points; // written on the main thread, read by the presenting one
 static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
@@ -886,6 +886,23 @@ static CGSize fit_layer(void)
         size = fit_layer_main();
     });
     return size;
+}
+
+// The look at the window's size every 30 pictures waits 100 ms for the main thread at most. With no end to the wait the
+// title stood still for good after a return to its full-screen window (M5 Pro, ARM64 Wine): its presenting thread was in
+// `present` with `refit` set. One look at a time is asked for; a late one is done when the main thread gets to it.
+static void refit_layer(void)
+{
+    static _Atomic int asked;
+    if (atomic_exchange(&asked, 1)) return;
+    dispatch_semaphore_t fitted = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        fit_layer_main();
+        atomic_store(&asked, 0);
+        dispatch_semaphore_signal(fitted);
+    });
+    if (dispatch_semaphore_wait(fitted, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)))
+        fprintf(stderr, "winmac_metal: the main thread did not look at the window's size within 100 ms; going on without it\n");
 }
 
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
@@ -2204,7 +2221,7 @@ static NTSTATUS present(void *p)
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        if (a->refit) refit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
@@ -4691,6 +4708,7 @@ static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
 static id<MTLTexture> mfx_unit_exp;
 #include "mfx-calm.h"
+#include "mfx-undither.h"
 static id<MTLTexture> mfx_clamp_tex;
 static u64 mfx_clamp_w, mfx_clamp_h, mfx_clamp_fmt, mfx_clamp_usage;
 

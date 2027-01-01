@@ -100,6 +100,8 @@ shaders and runtime variants may still need work during play.
 | Automatic | `WINMAC_PREWARM=auto` | Prepare when needed, then launch |
 | Rescan before launch | `WINMAC_PREWARM=1` | Recheck the pack even if already prepared |
 | Prepare only | `WINMAC_PREWARM=only` | Recheck the pack and exit before gameplay |
+| Prepare all | `WINMAC_PREWARM=pipelines` | Also make every Metal pipeline of the pack, then exit |
+| All pipelines before launch | `WINMAC_PREWARM=full` | The same, then launch |
 | Off | `WINMAC_PREWARM=0` | Skip preparation and use existing cache entries |
 
 To prepare shaders separately, use the same graphics settings as for play.
@@ -109,8 +111,12 @@ WINMAC_PREWARM=only tools/macos/repro-native.sh "/path/to/game.exe"
 ```
 
 Closing the progress window leaves preparation running. `WINMAC_PREWARM_WINDOW=0`
-hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4). The launcher
-leaves Metal pipeline creation to gameplay.
+hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4).
+
+Automatic preparation makes the compute pipelines and leaves the graphics ones to
+gameplay, so the first drive through a new place stutters. **Prepare all**
+(WinMac.app: **Settings → Speed and memory**) makes those too. It takes a few
+minutes and about 1.7 GB of disk; `docs/tuning.md` has the numbers.
 
 When updating an existing build, rebuild the bridge before running.
 
@@ -253,7 +259,7 @@ The [Skip intro](docs/tuning.md#1-pick-a-launcher) option can also skip the open
 
 ### Shadows that jump, square edges and HUD movement with frame generation
 
-These corrections apply to Apple family 10 with Metal 4. They were measured on the base M5 only.
+These corrections apply to Apple families 9 and 10 (M3, M4, M5) with Metal 4. They were measured on the base M5 only.
 
 With frame generation on, `WINMAC_METALFX_FG_SETTLE=1` is the default. In SDR the bridge checks both real frames for the narrow shadow under a car, even when the road moves much faster than the car on screen. It also checks which surfaces are visible around a character and how to fill the screen edges during a turn. On a separate RGBA8 HUD, the bridge moves matched icons halfway between their two positions and keeps fixed text in place.
 
@@ -267,6 +273,14 @@ Two different things look alike here:
 
 - **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
 - **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
+
+### Dots in trees and other things that fade in and out
+
+**Applies to:** every Apple family with MetalFX temporal on the Metal 4 path. Measured on an M5 Pro (family 10) only.
+
+The title fades trees and other things in and out as a pattern of dots and counts on its own temporal filter to blend them. MetalFX leaves the dots visible, most of all while driving or in fast turns. Set `WINMAC_METALFX_UNDITHER=1` (**WinMac.app:** **All switches**, *Blend fading dots*; **command line:** in front of the launcher). It costs under 0.2 ms a frame at 1728x972. Off by default.
+
+If fast motion still looks grainy, add `WINMAC_METALFX_FAST=1` (*Less grain in fast motion*; needs `WINMAC_METALFX_CALM` and `WINMAC_METALFX_RIM` above 0). It leaves what moves fast unsharpened and a little softer.
 
 ### White haze from the top of the picture in indoor cutscenes (v0.1.15 and older)
 
@@ -309,6 +323,10 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
+
+### Full-width 16:10 output on a 16-inch MacBook Pro
+
+**Measured on Apple family 10 (M5 Max) only.** In **Settings → Picture**, choose **Series X** to unlock **3456 × 2160**. [Render quality](docs/tuning.md#output-size-winmac_output) stays at your chosen setting.
 
 ### Capturing consecutive freezes (#535)
 
@@ -392,9 +410,15 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
   ```
 
 - **v0.1.8 and older**, which do not have that switch: use `WINMAC_DRAIN_BEFORE=4fb41636` in the same place. It does the same thing.
-- **To try instead, without the wait for the GPU:** `WINMAC_MTL4_ALIAS_VISIBILITY=0 WINMAC_MTL4_ALIAS_BEFORE=1` in the same place. Measured on one M3 and one M5 Max only ([what it does](docs/tuning.md)).
+- **To try instead, without the wait for the GPU:** `WINMAC_MTL4_ALIAS_VISIBILITY=0 WINMAC_MTL4_ALIAS_BEFORE=1` in the same place. Measured on one M3 and one M5 Max only ([what it does](docs/tuning.md)). On M3 and M4 (Apple family 9) it can freeze the GPU: see the next entry.
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
+
+### GPU freezes on M3 and M4 with the alias switches
+
+**Applies to:** Apple family 9 (M3, M4).
+
+`WINMAC_MTL4_ALIAS_VISIBILITY=1`, `WINMAC_MTL4_ALIAS_VISIBILITY=encoder` and `WINMAC_MTL4_ALIAS_BEFORE=1` stop far scenery from blinking, but each of them was followed by GPU errors or a freeze on some of these Macs (#241, #663). They ran well on others. All are off there by default. If you set one of them yourself and the game freezes or the log shows GPU errors, take it out again and use the **Scenery flicker fix** above.
 
 ### Sustained GPU load below 30 rendered fps
 

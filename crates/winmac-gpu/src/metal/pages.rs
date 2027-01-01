@@ -317,6 +317,61 @@ fn is_page_covered(address: u64) -> bool {
     (bits[page >> 6].load(Ordering::Acquire) & (1u64 << (page & 63))) != 0
 }
 
+/// Lock-free check for whether every 64 KiB page in `[start, start + len)` below
+/// `TOP` is currently covered in [`COVERED`]. Reduces to a single atomic load
+/// when the range lies within one 64 KiB page.
+#[inline]
+fn all_pages_covered(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len.max(1)).min(TOP);
+    if start >= end {
+        return true;
+    }
+    let first = (start >> PAGE_SHIFT) as usize;
+    let last = ((end - 1) >> PAGE_SHIFT) as usize;
+    if first == last {
+        return is_page_covered(start);
+    }
+    let Some(bits) = COVERED.get() else { return false };
+    let mut w = first >> 6;
+    let last_w = last >> 6;
+    while w <= last_w {
+        let lo_bit = if w == first >> 6 { first & 63 } else { 0 };
+        let hi_bit = if w == last_w { last & 63 } else { 63 };
+        let mask = (!0u64 >> (63 - (hi_bit - lo_bit))) << lo_bit;
+        if (bits[w].load(Ordering::Acquire) & mask) != mask {
+            return false;
+        }
+        w += 1;
+    }
+    true
+}
+
+/// Lock-free check for whether any 64 KiB page in `[start, start + len)` below
+/// `TOP` is currently covered in [`COVERED`].
+pub(crate) fn any_page_covered(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len).min(TOP);
+    if len == 0 || start >= end {
+        return false;
+    }
+    let Some(bits) = COVERED.get() else {
+        return false;
+    };
+    let first = (start >> PAGE_SHIFT) as usize;
+    let last = ((end - 1) >> PAGE_SHIFT) as usize;
+    let mut w = first >> 6;
+    let last_w = last >> 6;
+    while w <= last_w {
+        let lo_bit = if w == first >> 6 { first & 63 } else { 0 };
+        let hi_bit = if w == last_w { last & 63 } else { 63 };
+        let mask = (!0u64 >> (63 - (hi_bit - lo_bit))) << lo_bit;
+        if (bits[w].load(Ordering::Acquire) & mask) != 0 {
+            return true;
+        }
+        w += 1;
+    }
+    false
+}
+
 static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     level1: Vec::new(),
     blocks: Vec::new(),
@@ -674,9 +729,31 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
-    let mut o = owners();
-    if o.named.insert((start, len)) {
-        o.cover(start, len, 1);
+    // Materialize any deferred/unwired wraps intersecting this buffer before
+    // locking `OWNERS` (lock order: `WRAPS` -> `OWNERS`). Publish coverage even
+    // if a step fails restoration so successfully wrapped steps stay usable and
+    // any subsequent `translate` restore patches the page table; record a
+    // covered-page retry whenever restoration was incomplete.
+    let pre_ok = super::memory::ensure_unwired_for_pages(start, len);
+    // Record any failed pre-cover restore BEFORE exposing coverage so a
+    // concurrent lookup cannot see `covered == true` without seeing the retry.
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed(start, len);
+    }
+    let newly_covered = {
+        let mut o = owners();
+        if o.named.insert((start, len)) {
+            o.cover(start, len, 1);
+            true
+        } else {
+            false
+        }
+    };
+    if pre_ok && newly_covered {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !super::memory::ensure_unwired_for_pages(start, len) {
+            super::memory::note_covered_unwired_retry_needed(start, len);
+        }
     }
 }
 
@@ -693,20 +770,57 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 /// copies it on first use: the title buffer holding it, else a window of
 /// [`WINDOW`] bytes around it, kept for the run.
 pub(crate) fn name_holding(address: u64, len: u64) {
+    name_holding_with_defer(address, len, super::memory::defer_lazy_on());
+}
+
+fn name_holding_with_defer(address: u64, len: u64, multi_window: bool) {
     if address < 0x10000 || address >= TOP {
         return;
     }
-    if is_page_covered(address) {
+    let covered = if multi_window {
+        all_pages_covered(address, len)
+    } else {
+        is_page_covered(address)
+    };
+    if covered {
+        // Lock-free on the common path; retries if a prior post-cover
+        // restoration failed under transient memory pressure.
+        super::memory::retry_covered_unwired_if_needed(address, len.max(1));
         return;
     }
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
         name_buffer(start, len);
         return;
     }
-    let mut o = owners();
-    let start = address & !(WINDOW - 1);
-    if o.windows.insert(start) {
-        o.cover(start, WINDOW, 1);
+    let first = address & !(WINDOW - 1);
+    let (end, span) = if multi_window {
+        let end = address.saturating_add(len.max(1)).min(TOP);
+        (end, end.saturating_sub(first).next_multiple_of(WINDOW))
+    } else {
+        (first.saturating_add(WINDOW).min(TOP), WINDOW)
+    };
+    let pre_ok = super::memory::ensure_unwired_for_pages(first, span);
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed(first, span);
+    }
+    let newly_covered = {
+        let mut o = owners();
+        let mut any = false;
+        let mut win = first;
+        while win < end {
+            if o.windows.insert(win) {
+                o.cover(win, WINDOW, 1);
+                any = true;
+            }
+            win = win.saturating_add(WINDOW);
+        }
+        any
+    };
+    if pre_ok && newly_covered {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !super::memory::ensure_unwired_for_pages(first, span) {
+            super::memory::note_covered_unwired_retry_needed(first, span);
+        }
     }
 }
 
@@ -1160,11 +1274,32 @@ mod tests {
         let named = |a: u64| owners().covered_at(a);
         assert!(named(at) && named(0x77_1200_0000) && named(0x77_123f_0000), "the 4 MiB window around it");
         assert!(!named(0x77_1240_0000), "not past the window");
+        assert!(any_page_covered(0x77_1200_0000, 8 << 20));
+        assert!(all_pages_covered(0x77_1200_0000, WINDOW));
+        assert!(!all_pages_covered(0x77_1200_0000, 8 << 20), "second 4 MiB is uncovered");
         name_buffer(0x77_5000_8000, 0x1_0000);
         assert!(named(0x77_5000_0000) && named(0x77_5001_0000), "both pages the buffer touches");
         assert!(!named(0x77_5002_0000));
+        assert!(any_page_covered(0x77_5000_0000, 0x3_0000));
+        assert!(all_pages_covered(0x77_5000_0000, 0x2_0000));
+        assert!(!all_pages_covered(0x77_5000_0000, 0x3_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+        assert!(!any_page_covered(0x77_5000_0000, 0x2_0000));
+        assert!(!any_page_covered(TOP, 0x1_0000));
+        assert!(!any_page_covered(0x77_1200_0000, 0));
+
+        // Default (WINMAC_METAL_DEFER_LAZY off) preserves single-window behavior.
+        let single_base = 0x78_0000_0000u64;
+        name_holding(single_base, 10 << 20);
+        assert!(named(single_base) && !named(single_base + (4 << 20)), "single 4 MiB window by default");
+
+        // With deferred lazy wraps enabled, covers every 4 MiB window intersecting `[base, base + 10 MiB)`.
+        let span_base = 0x79_0000_0000u64;
+        name_holding_with_defer(span_base, 10 << 20, true);
+        assert!(all_pages_covered(span_base, 10 << 20));
+        assert!(named(span_base) && named(span_base + (4 << 20)) && named(span_base + (8 << 20)));
+        assert!(!named(span_base + (12 << 20)));
     }
 
     #[test]

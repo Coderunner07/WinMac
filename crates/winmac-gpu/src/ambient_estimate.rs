@@ -294,7 +294,9 @@ fn stage(pass: &str, name: PCSTR) -> windows::core::Result<Stage> {
         Param::Uav { register: 3 },
         Param::Uav { register: 4 },
     ];
-    let (root, pso) = crate::compute::pipeline(&set::part(pass), name, 0, &params)?;
+    // Each buffer is bound twice, and a pass can read through one view what it wrote through the other.
+    let flags = windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_RESOURCES_MAY_ALIAS;
+    let (root, pso) = crate::compute::pipeline(&set::part(pass), name, flags, &params)?;
     Ok(Stage { root, pso })
 }
 

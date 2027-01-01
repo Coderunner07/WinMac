@@ -1044,9 +1044,9 @@ impl Recording {
     }
 
     /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
-    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
+    /// bound view heap's twin before a program that may read them runs.
     fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
-        if !p.heap_ray_queries {
+        if !p.heap_structures {
             return;
         }
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
@@ -1062,8 +1062,10 @@ impl Recording {
         if self.current.heap_structures_epoch == Some(epoch) {
             return;
         }
-        twin.refresh_structures(&mut self.current.structures);
-        self.current.heap_structures_epoch = Some(epoch);
+        // (Not done: the next one tries again.)
+        if twin.refresh_structures(&mut self.current.structures) {
+            self.current.heap_structures_epoch = Some(epoch);
+        }
     }
 
     /// The view and sampler heaps' Metal twins; with no view heap bound,
@@ -1808,6 +1810,7 @@ impl Recording {
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>, quad: bool) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
         self.pending_twin_uses.clear();
+        self.refresh_heap_structures(p);
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);

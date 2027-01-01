@@ -146,6 +146,18 @@ static int mtl4_mesh_war_mode(void)
     return on;
 }
 
+// WINMAC_MTL4_CLAMP_BARRIER=1: a barrier in the open compute encoder orders a batch of clamped arguments before the
+// indirect dispatches that run from them. Without it the encoder ends after every batch and another begins.
+static int mtl4_clamp_barrier_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MTL4_CLAMP_BARRIER");
+        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return on;
+}
+
 static int mtl4_rt_split_n(void)
 {
     static int n = -1;
@@ -254,6 +266,37 @@ static void mtl4_release_residency_on_halt(void)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// Opt-in GPU-only inter-CB sync on Metal 4 K_DRAIN without a CPU wait (WINMAC_DRAIN_GPU=shared).
+// Off by default. Metal 3 K_DRAIN already orders split command buffers on its single queue
+// without a CPU wait when o[0] == 0, so this switch applies to the Metal 4 command path only.
+static id<MTLSharedEvent> mtl4_drain_ev;
+static _Atomic u64 mtl4_drain_ev_seq;
+static os_unfair_lock mtl4_drain_ev_lock = OS_UNFAIR_LOCK_INIT;
+static void mtl4_drain_wake_all(void)
+{
+    if (!mtl4_drain_ev) return;
+    u64 seq = atomic_load_explicit(&mtl4_drain_ev_seq, memory_order_acquire);
+    if (!seq) return;
+    os_unfair_lock_lock(&mtl4_drain_ev_lock);
+    if (mtl4_drain_ev.signaledValue < seq) mtl4_drain_ev.signaledValue = seq;
+    os_unfair_lock_unlock(&mtl4_drain_ev_lock);
+}
+static int drain_gpu_shared_env(const char *v)
+{
+    return v && (strcmp(v, "shared") == 0 || strcmp(v, "1") == 0);
+}
+static int drain_gpu_shared_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("WINMAC_DRAIN_GPU");
+        cached = drain_gpu_shared_env(v);
+        if (cached)
+            fprintf(stderr, "winmac_metal: Metal 4 K_DRAIN GPU-only MTLSharedEvent sync active (WINMAC_DRAIN_GPU=%s)\n", v);
+    }
+    return cached;
+}
+
 static void mtl4_wake_all_waiters(void)
 {
     u64 serial = atomic_load_explicit(&mtl4_last_serial_pub, memory_order_acquire);
@@ -262,6 +305,7 @@ static void mtl4_wake_all_waiters(void)
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
     u64 shown = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
     if (mtl4_disp_ev && shown > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = shown;
+    mtl4_drain_wake_all();
     if (completion_word && serial > 0) {
         u64 seen = atomic_load(completion_word);
         while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
@@ -394,6 +438,7 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     if (halt_now) {
         if (m4q_lost(is_disp ? M4Q_SCREEN : M4Q_MAIN, arm_gen, fatal)) {
             atomic_store(&mtl4_post_fault_bar, 1);
+            m4q_nudge(0);
             return 0;
         }
         if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
@@ -408,23 +453,57 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     return 0;
 }
 
+// submit_lock is held. 0 without a halt: a queue is to be looked after first (m4q_tend_all), which only the holder of the
+// lock can do. A frame that finds no slot for its present is dropped then.
 static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
 {
-    int limit_s = mtl4_wait_secs();
-    int waited = 0;
-    while (waited < limit_s) {
+    const u64 began = now_ns();
+    u64 limit = (u64)mtl4_wait_secs() * NSEC_PER_SEC;
+    if (m4q_revive_on() && limit > M4Q_STALL_NS) limit = M4Q_STALL_NS;
+    do {
         if (atomic_load(&mtl4_gpu_halted)) return 0;
-        int slice = (limit_s - waited < 5) ? (limit_s - waited) : 5;
-        dispatch_time_t dl = dispatch_time(DISPATCH_TIME_NOW, (int64_t)slice * NSEC_PER_SEC);
-        if (dispatch_semaphore_wait(sem, dl) == 0) { qg_settled(); return 1; }
-        waited += slice;
+        if (!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC))) { qg_settled(); return 1; }
+        if (m4q_due(M4Q_MAIN) || m4q_due(M4Q_SCREEN)) return 0;
+    } while (now_ns() - began < limit);
+    // No error came. The main queue goes first: the display queue may only be waiting for it.
+    if (m4q_lost(M4Q_MAIN, m4q_epoch(M4Q_MAIN), 0)) {
+        m4q_lost(M4Q_SCREEN, m4q_epoch(M4Q_SCREEN), 0);
+        fprintf(stderr, "winmac_metal: mtl4 no slot for %.0f s in %s; testing the queues\n", (double)limit / 1e9, where ?: "?");
+        m4q_nudge(0);
+        return 0;
     }
     if (!atomic_exchange(&mtl4_gpu_halted, 1)) {
-        fprintf(stderr, "winmac_metal: mtl4 semaphore timeout (%ds) in %s; halting submissions\n",
-                limit_s, where ?: "?");
+        fprintf(stderr, "winmac_metal: mtl4 semaphore timeout (%.0fs) in %s; halting submissions\n",
+                (double)limit / 1e9, where ?: "?");
     }
     mtl4_wake_all_waiters();
     return 0;
+}
+
+// For the main queue's ring, with no command buffer open: tends a lost queue and goes on waiting. `q4` is the queue after.
+static int mtl4_wait_slot(int slot, id<MTL4CommandQueue> __strong *q4, const char *where) API_AVAILABLE(macos(26.0))
+{
+    const u64 began = now_ns();
+    while (!mtl4_wait_sem(mtl4_sem[slot], where)) {
+        // A queue that answers and still hands no slot back is not helped by asking for ever.
+        if (now_ns() - began > 3 * M4Q_STALL_NS && !atomic_exchange(&mtl4_gpu_halted, 1))
+            fprintf(stderr, "winmac_metal: mtl4 slot lost in %s; halting submissions\n", where);
+        if (atomic_load(&mtl4_gpu_halted)) { mtl4_wake_all_waiters(); return 0; }
+        m4q_tend_all();
+        *q4 = (id<MTL4CommandQueue>)mtl4_queue;
+    }
+    return 1;
+}
+
+// The processor's wait for work it has just sent. Without a lost queue it ends after WINMAC_MTL4_WAIT_SECS, as before.
+static void mtl4_wait_sent(u64 value, id<MTL4CommandQueue> __strong *q4) API_AVAILABLE(macos(26.0))
+{
+    const u64 until = now_ns() + (u64)mtl4_wait_secs() * NSEC_PER_SEC;
+    while (![mtl4_xev waitUntilSignaledValue:value timeoutMS:100] && now_ns() < until && !atomic_load(&mtl4_gpu_halted)) {
+        if (!m4q_due(M4Q_MAIN) && !m4q_due(M4Q_SCREEN)) continue;
+        m4q_tend_all();
+        *q4 = (id<MTL4CommandQueue>)mtl4_queue;
+    }
 }
 
 // --- TLAB bump allocator (replaces Metal 3 setBytes) ---
@@ -985,9 +1064,10 @@ static void mtl4_cmd_init(void)
         if (residency && !detach_on()) [q4 addResidencySet:residency];
 
         id<MTLSharedEvent> xev = [device newSharedEvent];
+        id<MTLSharedEvent> drain_ev = [device newSharedEvent];
         id<MTLFence> f4 = [device newFence];
         id<MTLFence> rf4 = [device newFence];
-        if (!xev || !f4 || !rf4) {
+        if (!xev || !drain_ev || !f4 || !rf4) {
             fprintf(stderr, "winmac_metal: mtl4 sync object creation failed; using Metal 3\n");
             return;
         }
@@ -1035,6 +1115,7 @@ static void mtl4_cmd_init(void)
 
         mtl4_queue = q4;
         mtl4_xev = xev;
+        mtl4_drain_ev = drain_ev;
         mtl4_fence = f4;
         mtl4_rfence = rf4;
         mtl4_bootstrap_fence(q4, f4);
