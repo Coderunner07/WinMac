@@ -1,5 +1,5 @@
-//! `WINMAC_METAL_DEPTH_COPY=1` (off unless set; for every Apple GPU family, run on family 10, M5, only): the title's
-//! own copy of a shadow map, run as a copy of the texture.
+//! `WINMAC_METAL_DEPTH_COPY=1` (off unless set; the launcher sets it on Apple family 10, M5, the only one it has run on):
+//! the title's own copy of a shadow map, run as a copy of the texture.
 //!
 //! The title keeps each lamp's shadow map without what moves, and every frame copies it and draws the moving things into
 //! the copy. It copies with a compute program that gathers each texel and stores it. Shaders cannot write a depth
