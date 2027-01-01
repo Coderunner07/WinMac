@@ -954,7 +954,7 @@ pub(crate) fn unmap_deferred(
     (true, was.exposed, true)
 }
 
-fn try_unmap_if_uncovered(
+pub(crate) fn try_unmap_if_uncovered(
     id: Option<u32>,
     va: u64,
     len: u64,
