@@ -301,6 +301,59 @@ static int settle(id<MTLDevice> d, id<MTLLibrary> lib, enum Cases test)
     if (gone) fprintf(stderr, "the road shows through a car that stays still: %d pixels\n", gone);
     return gone != 0;
 }
+// kernel dim, for 8-bit pictures or for HDR10 codes
+static id<MTLComputePipelineState> dim_step(id<MTLDevice> d, bool codes)
+{
+    NSError *e = nil;
+    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+    const int reach = 8; const bool no = false;
+    [v setConstantValue:&reach type:MTLDataTypeInt atIndex:0]; [v setConstantValue:&codes type:MTLDataTypeBool atIndex:1]; [v setConstantValue:&no type:MTLDataTypeBool atIndex:2];
+    id<MTLFunction> f = [[d newLibraryWithSource:FG_FLOW_SOURCE options:nil error:&e] newFunctionWithName:@"dim" constantValues:v error:&e];
+    id<MTLComputePipelineState> run = f ? [d newComputePipelineStateWithFunction:f error:&e] : nil;
+    if (!run) fprintf(stderr, "dim: %s\n", e.localizedDescription.UTF8String);
+    return run;
+}
+// HDR10 codes, dark ground on the left and something bright on the right: on foot only the dark gets darker towards the edges,
+// in a car both do. What is found must fit both, else the strip of sky that one picture shows is a dark rectangle.
+static int edges_dark_hdr(id<MTLDevice> d)
+{
+    enum { W = 1024, H = 640 };
+    static uint32_t pic[2][W * H]; static float mv[W * H * 2];
+    static const float law[2][2] = { { 0, -0.9f }, { -0.9f, -0.4f } };
+    id<MTLComputePipelineState> run = dim_step(d, true);
+    if (!run) return 1;
+    for (int n = 0; n < 2; n++) {
+        for (int k = 0; k < 2; k++) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            float u = 2.0f * (x + 0.5f) / W - 1, w = 2.0f * (y + 0.5f) / H - 1, r = 0.5f * (u * u + w * w);
+            int road = y + (k ? 90 : 0);
+            float l = (x < W / 2 ? 0.18f : 0.6f) * (1 + 0.1f * sinf(x * 0.05f) * cosf(road * 0.04f));
+            l *= expf(r * (law[n][0] + law[n][1] * 0.04f / (l * l + 0.01f)));
+            uint32_t c = (uint32_t)(l * 1023 + 0.5f);
+            pic[k][y * W + x] = c | c << 10 | c << 20 | 3u << 30;
+            mv[(y * W + x) * 2 + 1] = -90;
+        }
+        id<MTLTexture> t[3];
+        for (int i = 0; i < 3; i++) {
+            t[i] = [d newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGB10A2Unorm width:W height:H mipmapped:NO]];
+            [t[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:i == 2 ? (void *)mv : (void *)pic[i] bytesPerRow:W * (i == 2 ? 8 : 4)];
+        }
+        id<MTLBuffer> scene = [d newBufferWithLength:256 options:0];
+        float one[2] = { 1, 1 };
+        id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:run]; [ce setTextures:t withRange:NSMakeRange(0, 3)]; [ce setBuffer:scene offset:0 atIndex:0]; [ce setBytes:one length:8 atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.error) { fprintf(stderr, "dim: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
+        const float *f = (const float *)scene.contents + 48;
+        for (int i = 0; i < 2; i++) { // what a pixel gets that comes from r = 0.4 to r = 0.55, as at a side edge in a turn: by its code there, as in wmSettle
+            float l = i ? 0.6f : 0.18f, by = law[n][0] + law[n][1] * 0.04f / (l * l + 0.01f), c = l * expf(0.4f * by), real = 0.15f * by, got = 0.15f * (f[0] + f[1] * 0.04f / (c * c + 0.01f));
+            printf("%s, code %.2f: darker by %.3f, found %.3f\n", n ? "in a car" : "on foot", c, -real, -got);
+            if (!(fabsf(got - real) < 0.02f)) { fprintf(stderr, "dim, HDR10 codes: %.3f %.3f, not %.3f %.3f\n", f[0], f[1], law[n][0], law[n][1]); return 1; }
+        }
+    }
+    return 0;
+}
 // One road in two pictures that darken towards their edges by a known amount: kernel dim must find out how much.
 static int edges_dark(id<MTLDevice> d)
 {
@@ -320,9 +373,8 @@ static int edges_dark(id<MTLDevice> d)
         t[i] = [d newTextureWithDescriptor:q];
         [t[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:i == 2 ? (void *)mv : (void *)pic[i] bytesPerRow:W * (i == 2 ? 8 : 4)];
     }
-    NSError *e = nil;
-    id<MTLComputePipelineState> run = [d newComputePipelineStateWithFunction:[[d newLibraryWithSource:FG_FLOW_SOURCE options:nil error:nil] newFunctionWithName:@"dim"] error:&e];
-    if (!run) { fprintf(stderr, "dim: %s\n", e.localizedDescription.UTF8String); return 1; }
+    id<MTLComputePipelineState> run = dim_step(d, false);
+    if (!run) return 1;
     id<MTLBuffer> scene = [d newBufferWithLength:256 options:0];
     float one[2] = { 1, 1 };
     id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
@@ -753,7 +805,7 @@ int main(void)
                 return 1;
             }
         }
-        if (edges_dark(d) || scene_check(d, NO) || scene_check(d, YES)) return 1;
+        if (edges_dark(d) || edges_dark_hdr(d) || scene_check(d, NO) || scene_check(d, YES)) return 1;
         id<MTLLibrary> lib = [d newLibraryWithSource:projection() options:nil error:nil];
         if (shadow_check(0.5f, d, lib) || shadow_check(1.0f, d, lib)) return 1;
         if (settle(d, lib, CAR) || settle(d, lib, ROAD) || settle(d, lib, OUTLINE) || unified_borders_check(d, lib)) return 1;

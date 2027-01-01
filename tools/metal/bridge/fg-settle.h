@@ -3,7 +3,7 @@
 // pictures, encoded before the projection it helps. Included by mtl4-fx.h; its caller holds submit_lock.
 enum { FG_FLOW_LEVELS = 6, FG_FLOW_WIDE = 8, FG_FLOW_FINE = 4 };
 enum { FG_BESIDE = 3 }; // steps of the projection that run beside the flow's
-static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_histo_plain, fg_flow_differ, fg_flow_verdict, fg_flow_light, fg_flow_dim;
+static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_histo_plain, fg_flow_differ, fg_flow_verdict, fg_flow_light, fg_flow_dim[2];
 static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_vec[2][FG_FLOW_LEVELS];
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins, fg_flow_around;
 static NSUInteger fg_flow_w, fg_flow_h, fg_flow_ow, fg_flow_oh, fg_flow_cells;
@@ -84,7 +84,7 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
         fg_flow_differ = fg_flow_kernel(lib, @"differ", 8, false, false);
         fg_flow_verdict = fg_flow_kernel(lib, @"verdict", 8, false, false);
         fg_flow_light = fg_flow_kernel(lib, @"light", 8, false, false);
-        fg_flow_dim = fg_flow_kernel(lib, @"dim", 8, false, false);
+        for (int i = 0; i < 2; i++) fg_flow_dim[i] = fg_flow_kernel(lib, @"dim", 8, i, false);
         fg_flow_luma = fg_flow_kernel(lib, @"luma", 8, false, false);
         if (fg_flow_failed) return NO;
     }
@@ -160,7 +160,7 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setTexture:previous.gpuResourceID atIndex:1];
     [at setAddress:fg_flow_scene.gpuAddress atIndex:0];
     [ce dispatchThreads:MTLSizeMake((current.width + 7) / 8, (current.height + 7) / 8, 1) threadsPerThreadgroup:eight];
-    [ce setComputePipelineState:fg_flow_dim]; // the pictures as for the light
+    [ce setComputePipelineState:fg_flow_dim[layered]]; // the pictures as for the light
     [at setTexture:motion.gpuResourceID atIndex:2];
     [at setAddress:scale atIndex:1];
     [ce dispatchThreadgroups:one threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
