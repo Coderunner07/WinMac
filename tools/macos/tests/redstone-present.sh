@@ -24,7 +24,10 @@ int main(void) { return 77; }
 #define CHECK(x, ...) do { if (!(x)) { printf("redstone-present: line %d, %s: ", __LINE__, #x); printf("" __VA_ARGS__); printf("\n"); fflush(NULL); _exit(1); } } while (0)
 extern const void *__wine_unix_call_funcs[];
 static void call(int n, void *a) { ((NTSTATUS (*)(void *))__wine_unix_call_funcs[n])(a); }
-enum { IW = 128, IH = 72, W = 256, H = 144, MOST = 8192, AT = 256 };
+#ifndef TIMES
+#define TIMES 1                 // 5: pictures of 1280x720, the least that MetalFX's own steps for more than one made picture take
+#endif
+enum { IW = 128 * TIMES, IH = 72 * TIMES, W = 256 * TIMES, H = 144 * TIMES, ROOM = 65536 * TIMES * TIMES, MOST = 8192, AT = 256 };
 
 // What goes to the window: read instead of shown. `kind` 0 the drawable is presented at once, 1 at a time, 2 a while behind the one before.
 static struct { double at, shows; } seen[MOST];
@@ -112,11 +115,11 @@ static void picture_(int with_hud)
 {
     @autoreleasepool {
         const int n = ++nr;
-        const u64 at = (u64)(n % 8) * 65536 * 4;
+        const u64 at = (u64)(n % 8) * ROOM * 4;
         uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at);
         const uint32_t v = (uint32_t)level(n);
         for (int i = 0; i < W * H; i++) c[i] = v | v << 8 | v << 16 | 0xff000000u;
-        const u64 whole = at + 65536 * 4 * 8;
+        const u64 whole = at + ROOM * 4 * 8;
         uint32_t *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
         if (with_hud == IN_PICTURE) for (int i = 0; i < W * H; i++) l[i] = i % W < 32 && i / W < 32 ? 0xfffa140au : c[i];
         const u64 to = pictures[n % 3];
@@ -228,7 +231,7 @@ static void panel_picture(void)
 {
     @autoreleasepool {
         const int n = ++nr;
-        const u64 at = (u64)(n % 8) * 65536 * 4, whole = at + 65536 * 4 * 8, to = pictures[n % 3];
+        const u64 at = (u64)(n % 8) * ROOM * 4, whole = at + ROOM * 4 * 8, to = pictures[n % 3];
         struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
         call(8, &before);
         uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at), *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
@@ -296,6 +299,7 @@ static void panels_hold(void)
 // ---- HDR10: the title's picture has 10 bits a channel, PQ codes. A picture of the window is told by its red code of 10 bits.
 static u64 ten[3], film[3];
 static int ten_format;
+static BOOL no_hdr;                       // the title's picture has 10 bits all the same, and no HDR in them, as when F10 turned HDR off
 enum { LEVELS = 7 };
 static const int codes_[LEVELS] = { 200, 460, 300, 620, 380, 700, 540 };       // PQ codes: from a nit to several hundred
 static int ten_level(int n) { return codes_[n % LEVELS]; }
@@ -309,7 +313,7 @@ static void picture10(int code, int with_hud, BOOL is_film)
 {
     @autoreleasepool {
         const int n = ++nr;
-        const u64 at = (u64)(n % 8) * 65536 * 4, whole = at + 65536 * 4 * 8, covers = 65536 * 4 * 16, to = (is_film ? film : ten)[n % 3];
+        const u64 at = (u64)(n % 8) * ROOM * 4, whole = at + ROOM * 4 * 8, covers = (u64)ROOM * 4 * 16, to = (is_film ? film : ten)[n % 3];
         struct wait_args before = { .serial = last_serials[n % 3], .timeout_ms = 2000 };
         call(8, &before);
         uint32_t *c = (uint32_t *)((char *)(uintptr_t)up.cpu + at), *l = (uint32_t *)((char *)(uintptr_t)up.cpu + whole);
@@ -337,7 +341,7 @@ static void picture10(int code, int with_hud, BOOL is_film)
         CHECK(s.ok, "stopped at word %llu", s.bad);
         last_serials[n % 3] = s.serial;
         if (with_hud == IN_PICTURE) { fg_composite_target = OBJ(to); fg_scene_shown = YES; }
-        struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0, .pq = !is_film };
+        struct present_args p = { .frame = (u64)n, .texture = to, .overlay = with_hud == OWN_PLANE ? hud : 0, .pq = !is_film && !no_hdr };
         present(&p);
         CHECK(p.ok, "picture %d was not presented", n);
         usleep((useconds_t)title_us);
@@ -447,6 +451,43 @@ static void hdr10(void)
     _exit(0);
 }
 
+// A steady rate (WINMAC_METALFX_FG_TARGET) goes on whoever makes the pictures: HDR turned off in F10, where the title's picture still has 10 bits, which AMD Redstone does not take, and on again. The title makes 25 a second.
+static double at_rate(const char *name, BOOL hdr)
+{
+    no_hdr = !hdr;
+    for (int i = 0; i < 25; i++) picture10(200, IN_PICTURE, NO);    // whoever makes them now takes over
+    const int from = through();
+    const double began = now_ns() * 1e-9;
+    for (int i = 0; i < 75; i++) picture10(200 + 6 * i, IN_PICTURE, NO);   // MetalFX makes more than one only where it has the scene without its HUD
+    const double took = now_ns() * 1e-9 - began;
+    const int all = through();
+    // It only gets lighter, so none may be darker than the one before it.
+    for (int i = from + 1; i < all; i++) CHECK(window10(i, 0, 0) >= window10(i - 1, 0, 0) - 1, "%s: picture %d has %d behind %d", name, i, window10(i, 0, 0), window10(i - 1, 0, 0));
+    printf("redstone-present: a steady rate, %s: %d pictures for 75 of the title's, %.1f a second\n", name, all - from, (all - from) / took);
+    return (all - from) / took;
+}
+static void steady_rate(void)
+{
+    layer.pixelFormat = hdr_present_format();
+    ten_format = MTLPixelFormatRGB10A2Unorm;
+    for (int i = 0; i < 3; i++) ten[i] = texture_((MTLPixelFormat)ten_format, W, H);
+    atomic_store(&rp_least_ns, 8333333);
+    atomic_store(&rp_step_ns, 8333333);
+    stub.ready = stub.times = 1;
+    title_us = 38000;
+    for (int turn = 0; turn < 2; turn++) {
+        const double with = at_rate("HDR10, by AMD Redstone", YES);
+        CHECK(rs_makes(&rs_choice) && with > 54 && with < 66);
+        const double without = at_rate("no HDR, by MetalFX in its place", NO);
+        CHECK(!rs_makes(&rs_choice) && rs_choice.wanted && without > 54 && without < 66);
+    }
+    const double again = at_rate("HDR10 again", YES);
+    CHECK(rs_makes(&rs_choice) && again > 54 && again < 66 && !atomic_load(&stub.wrong) && !atomic_load(error_word));
+    puts("redstone-present: PASS, a steady rate with HDR off and on");
+    fflush(NULL);
+    _exit(0);
+}
+
 // Orders for the window that fail (failed-pictures.h): every `fails_each`th, 0: none. What the bridge is told of every one of them comes through here.
 static _Atomic int fails_each, told_n, failed_n;
 static NSError *test_error(id<MTL4CommitFeedback> told)
@@ -508,7 +549,7 @@ int main(void)
             { @selector(addPresentedHandler:), (IMP)hears_ }, { @selector(presentedTime), (IMP)time_ } };
         for (int i = 0; i < 5; i++) class_replaceMethod(k, with[i].s, with[i].f, method_getTypeEncoding(class_getInstanceMethod(k, with[i].s)));
         one = nil;
-        up.len = 65536 * 4 * 17;
+        up.len = (u64)ROOM * 4 * 17;
         call(16, &up);
         CHECK(up.ok);
         color = texture_(MTLPixelFormatRGBA16Float, IW, IH);
@@ -535,6 +576,10 @@ int main(void)
         if (ten_format) {
             if (!hdr_on()) { puts("redstone-present: SKIPPED, HDR10: no screen of this Mac shows HDR now"); fflush(NULL); _exit(0); }
             hdr10();
+        }
+        if (getenv("TEST_RATE")) {
+            if (!hdr_on()) { puts("redstone-present: SKIPPED, a steady rate: no screen of this Mac shows HDR now"); fflush(NULL); _exit(0); }
+            steady_rate();
         }
 
         // The GPU lost an order of the network's (fg-redstone.h, rs_spent), three times: each time another queue comes, a history begins there, and Redstone goes on.
@@ -699,14 +744,21 @@ int main(void)
 OBJC
 } > "$TMP/test.m"
 printf '#import <Metal/Metal.h>\nstatic NSError *test_error(id<MTL4CommitFeedback> told) API_AVAILABLE(macos(26.0));\n#define FP_ERROR(told) test_error(told)\n' > "$TMP/errors.h"
-/usr/bin/clang -include "$TMP/winmac-family.h" -include "$TMP/errors.h" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
-    -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$TMP" -I"$ROOT" \
-    -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
-    -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/test"
+build() {       # TIMES, and what it is called
+    /usr/bin/clang -include "$TMP/winmac-family.h" -include "$TMP/errors.h" -DTIMES="$1" -arch arm64 -mmacosx-version-min=15.0 -O1 -g -fobjc-arc -Wall -Wno-unused-function -Wno-unguarded-availability-new \
+        -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" -iquote "$TMP" -I"$ROOT" \
+        -x objective-c "$TMP/test.m" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit \
+        -framework CoreAudio -framework GameController -framework CoreHaptics -framework IOKit -o "$TMP/$2"
+}
+build 5 large
 run() {
-    env TEST_TIMES="$TMP/times" TEST_RUN="$(echo "$*" | sed 's/WINMAC_//g')" WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_REDSTONE_FG=1 WINMAC_METAL_FPS_OVERLAY=0 WINMAC_METAL_PRESENT_FILTER=metalfx WINMAC_METALFX_FG_UI_SPLIT=1 WINMAC_METAL_NO_APP_NAP=0 "$@" "$TMP/test" 2> "$TMP/log" || { tail -40 "$TMP/log"; exit 1; }
+    env TEST_TIMES="$TMP/times" TEST_RUN="$(echo "$*" | sed 's/WINMAC_//g')" WINMAC_METAL4_CMD=1 WINMAC_MTL4_FX=1 WINMAC_REDSTONE_FG=1 WINMAC_METAL_FPS_OVERLAY=0 WINMAC_METAL_PRESENT_FILTER=metalfx WINMAC_METALFX_FG_UI_SPLIT=1 WINMAC_METAL_NO_APP_NAP=0 "$@" "$TMP/${TEST:-test}" 2> "$TMP/log" || { tail -40 "$TMP/log"; exit 1; }
     [ -z "${SHOW_LOG:-}" ] || grep -E 'Redstone|MetalFX makes|Validation' "$TMP/log" || true
 }
+# `redstone-present.sh rate` runs the steady rate alone.
+( TEST=large; run TEST_RATE=1 WINMAC_HDR=1 WINMAC_FG_LATE=1 WINMAC_METALFX_FG_TARGET=60 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_PROJECT=1 WINMAC_METALFX_FG_SCENE=1 )        # in a shell of its own: the runs behind it take the small one
+[ "${1:-}" != rate ] || exit 0
+build 1 test
 # The title's HDR10 pictures first: RGB10A2 and BGR10A2. Where no screen shows HDR now the test says SKIPPED.
 for ten in 90 94; do for late in 0 1; do run TEST_TEN=$ten WINMAC_HDR=1 WINMAC_FG_LATE=$late; run TEST_TEN=$ten TEST_LARGER=1 WINMAC_HDR=1 WINMAC_FG_LATE=$late; done; done
 for hides in 0 1; do run TEST_FAILS=1 WINMAC_FG_LATE=0 WINMAC_HIDE_FAILED_PICTURES=$hides; done

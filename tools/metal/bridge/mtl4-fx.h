@@ -2127,6 +2127,7 @@ static int mtl4_fx_enabled(void) { return 0; }
 static id mtl4_make_temporal_scaler(struct mfx_temporal_key key) { (void)key; return nil; }
 static void mtl4_fx_init(void) {}
 static int rs_presenting(int mine, int want) { (void)mine; return want; }
+static BOOL rs_stood_in(void) { return NO; }
 static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real) { (void)asked; (void)want; (void)real; return NO; }
 static void rs_got_drawables(id<CAMetalDrawable> made, u64 held) { (void)made; (void)held; }
 static void mtl4_fg_project_release(void) {}
