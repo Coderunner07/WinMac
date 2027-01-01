@@ -118,7 +118,7 @@ struct ConfigsPage: View {
             GeometryReader { space in
                 VStack(spacing: 0) {
                     // The filters side by side need more room than the page has beside its details in a middling window.
-                    bar(wide: space.size.width > 1020, count: shown.count)
+                    bar(wide: space.size.width > 1055, count: shown.count)
                     Divider()
                     notices
                     if tab == "community" { community(shown, wide: space.size.width > 560) } else { mine }
@@ -206,7 +206,7 @@ struct ConfigsPage: View {
                     sortPicker.fixedSize()
                     filters
                 } else {
-                    sortPicker.labelsHidden().frame(maxWidth: 205)
+                    sortPicker.labelsHidden().frame(maxWidth: 220)
                     Menu(filter == ConfigFilter() ? "Filter" : "Filter (on)") { filters }.fixedSize()
                 }
                 Spacer(minLength: 4)
