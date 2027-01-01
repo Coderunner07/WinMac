@@ -550,8 +550,21 @@ mod mimalloc_start_tests {
         .unwrap();
     }
 
+    /// In a program of its own: the other tests' threads use the allocator already, and starting it under them
+    /// breaks their memory now and then.
     #[test]
     fn mimalloc_starts_and_reclaims_exited_threads() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mimalloc_start_tests::alone", "--ignored", "--test-threads=1"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+    }
+
+    #[test]
+    #[ignore = "started by mimalloc_starts_and_reclaims_exited_threads, alone in its process"]
+    fn alone() {
         // Under gnullvm the loader never invokes mimalloc's MSVC-only TLS init.
         assert!(unsafe { _mi_preloading() }, "loader already started mimalloc");
         super::start_mimalloc();
