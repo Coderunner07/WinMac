@@ -698,6 +698,7 @@ They need the Metal 4 queue and presenter, which the launcher turns on from macO
 - Settings that only ray tracing reads are left alone without ray tracing (`RAYS=0`).
 - What you set yourself wins: `WINMAC_TITLE_SET` over a setting of the look, `WINMAC_CONSOLE` over the profile, `WINMAC_FULL_REFLECTIONS=0` over the reflections, `WINMAC_FULL_SUN_SHADOWS=0` over the sun's shadow.
 - Nothing is kept: the next start without it has the settings from before.
+- Its larger render targets need larger pools than Series X's own at 2560x1440, 3440x1440, 3456x2160, 4K and every other size above 2304x1440: 3072 MB for 2199, and 1024 MB of pages for 710, so about 1.2 GB more memory there. Up to 2304x1440 and 2560x1080 the pools stay as they are. A Series S asked for by hand gets Series X's pools with it. Without this the title stops itself at the start (`0x80000003`). The same on every Apple family; seen on an M5 Pro only.
 
 Seen on an M5 Pro only (Apple family 10): on a bay by day, drawn at 1552x970 without frame generation, a frame took 39.2 ms of GPU time against 38.2 for plain Series X, one run each. The difference in the picture is small there.
 

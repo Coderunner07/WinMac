@@ -484,6 +484,8 @@ pub fn run(
     let mut output_size: Option<(u32, u32)> = None;
     // The ultrawide and 16:10 patches are in, at a size they change the upscaler for.
     let mut over_ultrawide = false;
+    // The size `uw-options.ini` gave (`WINMAC_ULTRAWIDE=1`).
+    let mut ini_size: Option<(u32, u32)> = None;
     if let Some(asked) = output_env {
         let standard = if ultrawide_env {
             None
@@ -559,6 +561,7 @@ pub fn run(
         ) {
             Ok(applied) => {
                 over_ultrawide = applied.res.is_some_and(|res| res != (1920, 1080));
+                ini_size = applied.res;
                 println!(
                     "ultrawide      on: {:?} ({} patches, {})",
                     applied.res,
@@ -719,8 +722,7 @@ pub fn run(
             image.base(),
             image.info().size_of_image as usize,
             series_s,
-            output_size,
-            over_ultrawide || ultrawide_env,
+            output_size.or(ini_size),
         )?;
         println!(
             "pro look       on: the title's picture settings turned up (WINMAC_PRO_LOOK=1), {}{}",

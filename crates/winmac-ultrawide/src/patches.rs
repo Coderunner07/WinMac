@@ -516,51 +516,84 @@ fn page_references(at: usize) -> [Patch; 4] {
         .map(|d| (d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()))
 }
 
-// Standard Series X display modes keep the original 32-bit shift and Series S/X
-// selection; only the X page count is raised, after all four array users move.
-fn standard_pages(at: usize, count: u32) -> Option<Vec<Patch>> {
-    if count <= 0x2c60 || count > u32::MAX >> 16 || count as usize > PAGES_MEM / 8 {
+/// The title's block with the page counts of Series S (`mov eax`) and Series X (`mov esi`).
+pub const PAGE_BLOCK: usize = 0x1d488ac;
+const PAGE_BLOCK_REST: &str = "480f45f089f1c1e110e8bc9e1604";
+
+/// The two page counts (Series S, Series X) of `block`, the 24 bytes at [`PAGE_BLOCK`]. `None`: not the title's own
+/// instructions, as when the patches for a size past 4K wrote the block anew with a count of theirs.
+pub fn page_counts(block: &[u8]) -> Option<(u32, u32)> {
+    let count = |at: usize| Some(u32::from_le_bytes(block.get(at..at + 4)?.try_into().ok()?));
+    (block.len() == 24 && block[0] == 0xb8 && block[5] == 0xbe && block[10..] == hex(PAGE_BLOCK_REST)[..])
+        .then(|| count(1).zip(count(6)))?
+}
+
+/// The edits that raise one console's page count to `count`, its original 32-bit shift and the choice between the
+/// consoles kept. `at`: the page array's new place, whose four users move first; `None` leaves the title's array, which
+/// holds Series X's own count. `None` for a count that is no raise or that the array or the shift cannot take.
+#[cfg(any(windows, test))]
+fn more_pages(at: Option<usize>, block: &[u8], series_s: bool, count: u32) -> Option<Vec<Patch>> {
+    let (s, x) = page_counts(block)?;
+    let most = if at.is_some() { (PAGES_MEM as u32 / 8).min(u32::MAX >> 16) } else { 0x2c60 };
+    if count <= if series_s { s } else { x } || count > most {
         return None;
     }
-    let mut list = page_references(at).to_vec();
-    let old = hex("b890120000be602c0000480f45f089f1c1e110e8bc9e1604");
-    let mut new = old.clone();
-    new[6..10].copy_from_slice(&count.to_le_bytes());
-    list.push((0x1d488ac, old, new));
+    let mut list = at.map(|at| page_references(at).to_vec()).unwrap_or_default();
+    let mut new = block.to_vec();
+    let from = if series_s { 1 } else { 6 };
+    new[from..from + 4].copy_from_slice(&count.to_le_bytes());
+    list.push((PAGE_BLOCK, block.to_vec(), new));
     Some(list)
 }
 
-/// Allocate a process-lifetime read/write page table near the mapped image for
-/// raising the Series X page-pool count in standard 16:9 modes.
-/// The caller verifies every original site before applying the returned edits.
+/// Raises a console's page pool to `count` pages of 64 KB, before the title runs: `block` is what the image mapped at
+/// `base` has at [`PAGE_BLOCK`] now. Past the title's own array a process-lifetime read/write one is allocated near the
+/// image. The caller verifies every original site before applying the returned edits.
 #[cfg(windows)]
-pub fn series_x_pages(base: usize, size: usize, count: u32) -> Option<Vec<Patch>> {
+pub fn raise_pages(base: usize, size: usize, block: &[u8], series_s: bool, count: u32) -> Option<Vec<Patch>> {
+    if count <= 0x2c60 {
+        return more_pages(None, block, series_s, count);
+    }
     let bytes = (count as usize).checked_mul(8)?;
-    standard_pages(0, count)?;
+    more_pages(Some(0), block, series_s, count)?;
     let table = near_addresses(base, size, bytes).find_map(|a| {
         // SAFETY: reserve and commit new data pages only, never replace a mapping.
         let p = unsafe { VirtualAlloc(a as *mut c_void, bytes, 0x3000, 0x04) };
         (!p.is_null()).then_some(p as usize)
     })?;
-    standard_pages(table.wrapping_sub(base), count)
+    more_pages(Some(table.wrapping_sub(base)), block, series_s, count)
 }
 
 #[test]
-fn standard_page_array_moves_before_count() {
-    for at in [0x10000000, 0usize.wrapping_sub(0x100000)] {
-        let edits = standard_pages(at, 16384).unwrap();
-        assert_eq!(edits.len(), 5);
-        for (rva, _, new) in &edits[..4] {
-            let disp = i32::from_le_bytes(new[..].try_into().unwrap());
-            assert_eq!((rva + 4).wrapping_add_signed(disp as isize), at);
+fn page_array_moves_before_count() {
+    let block = |s: u32| [&[0xb8][..], &s.to_le_bytes(), &[0xbe], &0x2c60u32.to_le_bytes(), &hex(PAGE_BLOCK_REST)].concat();
+    // The title's block, and as the 16:10 and ultrawide sizes leave it: Series S with Series X's count.
+    for s in [0x1290, 0x2c60] {
+        let stock = block(s);
+        for series_s in [false, true] {
+            for at in [0x10000000, 0usize.wrapping_sub(0x100000)] {
+                let edits = more_pages(Some(at), &stock, series_s, 16384).unwrap();
+                assert_eq!(edits.len(), 5);
+                for (rva, _, new) in &edits[..4] {
+                    let disp = i32::from_le_bytes(new[..].try_into().unwrap());
+                    assert_eq!((rva + 4).wrapping_add_signed(disp as isize), at);
+                }
+                let (_, old, new) = &edits[4];
+                assert_eq!(old, &stock);
+                assert_eq!(page_counts(new), Some(if series_s { (16384, 0x2c60) } else { (s, 16384) }));
+            }
         }
-        let (_, old, new) = &edits[4];
-        assert_eq!(&old[..6], &new[..6]);
-        assert_eq!(&new[6..10], &16384u32.to_le_bytes());
-        assert_eq!(&old[10..], &new[10..]);
+        assert!(more_pages(Some(0), &stock, false, 0x2c60).is_none() && more_pages(Some(0), &stock, false, 65536).is_none());
     }
-    assert!(standard_pages(0, 0x2c60).is_none());
-    assert!(standard_pages(0, 65536).is_none());
+    // Series S up to Series X's count needs no new array, and not one page more without it.
+    let edits = more_pages(None, &block(0x1290), true, 0x2c60).unwrap();
+    assert_eq!((edits.len(), page_counts(&edits[0].2)), (1, Some((0x2c60, 0x2c60))));
+    assert!(more_pages(None, &block(0x1290), true, 0x2c61).is_none());
+    // The block the patches for a size past 4K write is left to them.
+    let o = Options { res: Some((7680, 4320)), ..Default::default() };
+    let past = memory_only(&o, None, Some(0x10000000)).into_iter().find(|p| p.0 == PAGE_BLOCK).unwrap();
+    assert_eq!(page_counts(&past.1), Some((0x1290, 0x2c60)));
+    assert_eq!(page_counts(&past.2), None);
 }
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
 const HUD_SITES: [(usize, &str); 66] = [(0x323910E, "4c8d350fe80906"), (0x323911C, "4c8d2505e80906"), (0x5B6D756, "488d15cba17603"), (0x5B6D7BF, "488d0d5ea17603"),(0x1204CA, "c5fa2a0552741b09"), (0x1204E1, "c5f22a0d3f741b09"), (0x20B464, "c5f96e05bcc40c09"), (0x20B46C, "c4e3792205aec40c0901"), (0x73C7C0, "c5fa2a055cb1b908"), (0x73C7C8, "c5f22a0d58b1b908"), (0x961776, "8b05ac619708"), (0x96177C, "448b0da1619708"), (0xCAB820, "8b05fec06208"), (0xCAB828, "8b05fac06208"), (0x156B7A7, "c5fa2a0575c1d607"), (0x156B7D7, "c5f22a0d49c1d607"), (0x17C0BFA, "3b05246db107"), (0x17C0C08, "3b051a6db107"), (0x1833FE3, "c5f22a0d3d39aa07"), (0x1833FED, "c5fa2a052f39aa07"), (0x1A4B883, "c5f96e0599c08807"), (0x1A4B88F, "c4e37922058fc0880701"), (0x1EDB02D, "8b0df5c83f07"), (0x1EDB046, "8b05d8c83f07"), (0x1EDC2B4, "448b0d6db63f07"), (0x1EDC2BB, "448b0562b63f07"), (0x1FB4E38, "8b35e62a3207"), (0x1FB4E3E, "8b2de42a3207"), (0x23402DD, "c5f96e053f76f906"), (0x23402F3, "c4e37922352b76f90601"), (0x25D3945, "8b05dd3fd006"), (0x25D394B, "448b0dd23fd006"), (0x25EFAD0, "8b054e7ece06"), (0x25EFAE0, "8b05427ece06"), (0x2627EEF, "8b052ffaca06"), (0x2627EF5, "8b0d2dfaca06"), (0x27F6BC7, "8b35570dae06"), (0x27F6BCD, "8b3d550dae06"), (0x28C0794, "c5f22a058871a106"), (0x28C07B1, "c5f22a0d6f71a106"), (0x28EDCBB, "c5f96e05619c9e06"), (0x28EDD00, "c4e37922051e9c9e0601"), (0x28FDE4A, "8b1dd89a9d06"), (0x28FDE50, "8b2dce9a9d06"), (0x32BCF46, "c5fa2a05d6a90106"), (0x32BCF56, "c5f22a0dcaa90106"), (0x32BE26D, "c5f22a05af960106"), (0x32BE275, "c5f22a0dab960106"), (0x3A00051, "c5f96e05cb788d05"), (0x3A00086, "c4e379220598788d0501"), (0x3C2DD60, "c5fa2a05bc9b6a05"), (0x3C2DD68, "c5f22a0db89b6a05"), (0x4F21F00, "8b05225a3b04"), (0x4F21F10, "8b050e5a3b04"), (0x5B67ADC, "448b0d45fe7603"), (0x5B67AE3, "448b053afe7603"), (0x5B67BBA, "448b0d67fd7603"), (0x5B67BC1, "448b055cfd7603"), (0x5B6D9CA, "c5fa2a35529f7603"), (0x5B6D9D2, "c5fa2a3d4e9f7603"), (0x5BC2A2C, "8b1df24e7103"), (0x5BC2A32, "8b2df04e7103"), (0x5BFA640, "8b05ded26d03"), (0x5BFA648, "448b05d9d26d03"), (0x5EFBD20, "8b05febb3d03"), (0x5EFBD28, "8b05fabb3d03")];
