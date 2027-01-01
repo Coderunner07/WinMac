@@ -241,6 +241,15 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 On Apple family 9 (M3, M4) three more guards are on with `RAYS=1`: `WINMAC_MTL4_TURNS=2`, `WINMAC_MTL4_RAY_START=6` and `WINMAC_MTL4_RAY_START_AFTER_ERROR=8`. They only make the GPU wait, and nobody has yet shown on these chips that they help. Set the first two to `0` if you never see a GPU error and want the time back.
 
+### Deep shadows at low sun with ray tracing off
+
+Applies to Apple family 7, measured on M1 Max only. With Metal, `RAYS=0` and
+`WINMAC_AMBIENT=estimate`, try `WINMAC_AMBIENT_ADAPTIVE=1` to lift daylight
+shadows. This experiment uses distant surfaces in the upper half of the view
+to limit extra sky light in rooms. Looking at a nearby wall can reduce the
+effect outdoors. Large windows can admit too much light. Unset it to restore
+the usual lighting.
+
 ### Uneven motion with MetalFX frame generation at low frame rates
 
 **Applies to Apple family 7, measured on M1 Max only.** On the built-in 120 Hz screen at about 16 rendered FPS, try `WINMAC_METALFX_FG_SPACING=1` (#197). In a stationary scene the generated image appeared closer to halfway between the rendered images. Rendered FPS stayed near 16. The longer hold can increase input latency and make interpolation artifacts easier to see. Set it back to `0` if that happens. See [frame pacing diagnostics](docs/tuning.md#metal-frame-pacing-diagnostics) to check both display gaps.
