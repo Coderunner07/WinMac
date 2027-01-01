@@ -2,7 +2,8 @@
 //! offer (`crate::settings`): the native Metal backend's picture options
 //! and input controls. Each left at default is as its environment variable
 //! says, which the launcher sets (`WINMAC_FIDELITYFX_METALFX`,
-//! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN`,
+//! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_FACTOR`, `WINMAC_METALFX_FG_TARGET`,
+//! `WINMAC_METALFX_FG_CLEAN`,
 //! `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_FPS_OVERLAY`,
 //! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
 
@@ -24,6 +25,10 @@ pub enum Target {
     FrameGenerationClean,
     /// Anti-lag (`winmac_gpu::anti_lag`): 0 off, 1 on.
     AntiLag,
+    /// Pictures shown for each of the title's with frame generation (`winmac_gpu::live`): 2, 3 or 4.
+    FrameGenerationFactor,
+    /// Pictures shown a second with frame generation, whatever the title makes (`winmac_gpu::live`): 0 off.
+    FrameGenerationTarget,
     /// How the title's output is scaled to the window (`winmac_gpu::live`):
     /// 0 nearest, 1 linear, 2 MetalFX spatial.
     PresentFilter,
@@ -181,6 +186,24 @@ pub const SETTINGS: &[Setting] = &[
         about: "A picture made between every two of the title's, so the window shows twice its rate: by MetalFX, or by AMD's Redstone network where its files are set up. Needs the temporal upscaler.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("MetalFX", 1.0), c("Redstone", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_generation_factor",
+        page: Page::Picture,
+        label: "FG multiplier",
+        about: "How many pictures are shown for each one the title makes: 2x, 3x or 4x (30 becomes 60, 90 or 120). More look smoother, cost GPU time and show the title's own picture later. Use 4x on a 120 Hz screen. Measured on M5 only.",
+        target: Target::FrameGenerationFactor,
+        choices: &[c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "frame_generation_target",
+        page: Page::Picture,
+        label: "FG target (adaptive)",
+        about: "Frame generation makes as many pictures as it takes to show this many a second, evenly, while the title's own rate goes up and down. It decides in place of the multiplier. Measured on M5 only.",
+        target: Target::FrameGenerationTarget,
+        choices: &[c("off", 0.0), c("60", 60.0), c("80", 80.0), c("120", 120.0)],
         when: When::Now,
     },
     Setting {

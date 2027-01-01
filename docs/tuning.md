@@ -4,7 +4,7 @@ How to set WinMac up for your Mac before the first start, and what to change whi
 
 For general settings, the higher source wins. [DualSense launch defaults](#dualsense-launch-defaults) have separate live overrides.
 
-1. **The F10 menu** and its file, **`settings.ini`**, beside your saves: an option set there (not `default`). The exceptions are `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN` and the screen effect switches (`WINMAC_VIGNETTE`, `WINMAC_DARK_EDGES`, `WINMAC_DEPTH_OF_FIELD`, `WINMAC_HEAT_HAZE`, `WINMAC_AIM_VIGNETTE`), which win when you set them.
+1. **The F10 menu** and its file, **`settings.ini`**, beside your saves: an option set there (not `default`). The exceptions are `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_FACTOR`, `WINMAC_METALFX_FG_TARGET`, `WINMAC_METALFX_FG_CLEAN` and the screen effect switches (`WINMAC_VIGNETTE`, `WINMAC_DARK_EDGES`, `WINMAC_DEPTH_OF_FIELD`, `WINMAC_HEAT_HAZE`, `WINMAC_AIM_VIGNETTE`), which win when you set them.
 2. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`).
 3. **The launcher's defaults** (`tools/macos/play-main-mac.sh`, `tools/macos/rays.sh`, `tools/macos/repro-native.sh`).
 
@@ -446,7 +446,9 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_FG_LATE` | `1` | With AMD Redstone only: each frame is drawn first and the window asked for one of its own then, and every frame gets the time at which it is to show, worked out from the screen's steps and the game's pace. `0`: frames go to the window as with MetalFX. MetalFX's own frames never go this way. Every Apple family; not measured on any with WinMac yet. |
 | `WINMAC_FG_SOONER` | `1` | With AMD Redstone, `WINMAC_FG_LATE=1` and one made frame for each rendered one: how long a frame takes from the GPU to the screen is learned from when frames show. `1` tries within seconds whether it is less by now, as when the game goes from a window to full screen, and not a hundredth of a millisecond with each frame. Where the screen has steps of half a frame it also keeps what it learned for frames that go straight to the screen apart from those that go by way of the desktop, as while a notification lies over the game; the log says how often that changed. Meant to shorten the wait for the player; a made frame may show late a little more often. Every Apple family; not measured on any with WinMac yet. |
 | `WINMAC_FG_PICTURES` | `2`; `3` and `4` are experimental | With AMD Redstone and `WINMAC_FG_LATE=1`: `3` or `4` shows up to that many frames for each rendered one, as many as the screen has room for. At 60 Hz it changes little. Two to four more window-sized textures. The frames beside the middle come out of the network's one and the two rendered ones on the GPU. Every Apple family; not measured on any with WinMac yet. |
-| `WINMAC_METALFX_FG_FACTOR` | `2` | `3` makes two frames between every two rendered ones: 90 shown from 30 rendered. With `WINMAC_METALFX_FG_SETTLE=1` on the Metal 4 presenter; without them, and for a frame after a cut, one frame is made as with `2`. Measured on Apple family 10 (M5 Pro) only. It shows the rendered frame about 10 ms later than `2`. See [Two generated frames](#two-generated-frames-3x). |
+| `WINMAC_METALFX_FG_FACTOR` | `2` | `3` makes two frames between every two rendered ones: 90 shown from 30 rendered; `4` makes three: 120 from 30. With `WINMAC_METALFX_FG_SETTLE=1` on the Metal 4 presenter; without them, and for a frame after a cut, one frame is made as with `2`. Measured on Apple family 10 (M5 Pro) only. `3` shows the rendered frame about 10 ms later than `2`, and `4` later still. See [Two or three generated frames](#two-or-three-generated-frames-3x-and-4x). |
+| `WINMAC_METALFX_FG_TARGET` | off | `40` to `240`: that many pictures a second are shown, evenly, while the title's own rate goes up and down. Decides in place of `WINMAC_METALFX_FG_FACTOR`. Also in F10 (**FG target**). Same needs as `3` and `4`. Measured on Apple family 10 (M5 Pro) only. See [A target instead of a multiplier](#a-target-instead-of-a-multiplier). |
+| `WINMAC_METALFX_FG_CATCH_UP` | `1` on Apple family 10, else `0` (launcher) | With 3x, 4x or a target: when the rendered frame has reached the screen late for 15 frames in a row, one made picture is left out, so what has queued up at the display goes down by one refresh. `0` keeps the queue. Measured on Apple family 10 (M5 Pro) only, outside the game. See [Two or three generated frames](#two-or-three-generated-frames-3x-and-4x). |
 | `WINMAC_METALFX_FG_SPACING` | `1` on Apple family 10 (M5), `0` on other GPUs | Targets half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Its own delay can hold frames at 50 or 66.7 ms that would come faster without it, so it is left out for 30 frames now and then: about once a minute while the GPU needs less than 85% of the interval, more seldom while the GPU looks busy, as it clocks down when frames are held back (#453). If the frames then come at least 8% faster, it stays off for 4,800 frames. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. `0` goes back to the fixed delay. On an M4 Max (#250) it held pacing at 50 ms / 20 fps, so other GPUs keep it off unless it is set to `1`. |
 | `WINMAC_METALFX_FG_ON_STEP` | off | `1`, with `WINMAC_FRAME_RATE` at a rate whose frames are whole steps of 120 Hz (30, 40, 60) and `WINMAC_MTL4_PRESENT_WHEN_DONE=1`: made pictures keep their step of the screen. The limit and the screen run alike, so frames that are ready close to a step stay close to it, and pictures stand 8 and 25 ms in place of 16.7 for as long as that lasts; which drive gets it is chance. A made picture then goes up a whole frame after the last one though it was ready sooner, and moves a step forward again when four frames in a row had that step and a millisecond to spare. `ab`: on and off by turns of eight seconds, to compare. Measured on Apple family 10 (M5 Pro) only, at 30 fps with made frames, on and off within one drive downtown: pairs 33.3 ms apart 71 -> 96 % by night and 83 -> 91 % by day, from ready to the screen 20.0 -> 24.8 and 21.7 -> 23.3 ms. |
 | `WINMAC_METAL_DRAWABLE` | the window's size | `game`: the window's drawable has no more pixels than the game's picture, and macOS scales it to the window. For full screen on a 4K display with a smaller output size (#453, reported on Apple family 10; not measured here). The picture and the frame-rate display may look softer. `<W>x<H>` forces a size. |
@@ -743,7 +745,9 @@ region fell from 90.6 to 41.5 on a scale of 1023 compared with scene separation 
 This measures a drawn pattern, not gameplay or FPS. `sh tools/macos/tests/fg-settle.sh`
 also checks a receding plane, drifting reflections and repeating lane marks.
 
-### Two generated frames (3X)
+### Two or three generated frames (3X and 4X)
+
+Choose it in the game (**F10 → FG multiplier**: 2x, 3x or 4x, changed at once) or in **WinMac.app → Settings → Picture → Frame generation multiplier**. The first time 3x or 4x is chosen during play, two more programs are built in the background and 2x is shown until they are ready.
 
 `WINMAC_METALFX_FG_FACTOR=3 WINMAC_FRAME_RATE=30` in front of a launcher shows 90 frames a second from 30 rendered ones. Applies to: Apple family 10, measured on a 24 GB M5 Pro only. Off unless set. A frame-rate limit saved in F10 wins over the variable. Frame generation can still be switched off and on during play.
 
@@ -762,10 +766,52 @@ A layer has three drawables at most, one of them on the screen, so the three pic
 
 - **The steps are not even.** The built-in display moves in steps of 1/240 s and cannot show 90 a second evenly: frames stand 8.3 and 16.7 ms, or 8.3 and 12.5 ms.
 - **Use a limit the Mac holds.** On battery the same scene fell to 27 to 29 rendered frames in two runs.
-- HDR10 ran without GPU errors; its pictures were not compared. `RAYS=compute` and `RAYS=1`, external displays and other chips were not tried.
+- **`4` leaves no refresh over.** 120 a second fills every refresh of a 120 Hz display, so pictures that have queued up there stay queued.
+- **The queue is taken down again.** One made picture is left out when pictures have queued up (`WINMAC_METALFX_FG_CATCH_UP`), one at a time. Not compared in the game with and without.
+- **For the least delay use `2`, or a higher limit with fewer made pictures.** The rendered frame waits for the made ones before it: 3/4 of a frame with `4` and 2/3 with `3`. By that sum `4` from 30 waits 25 ms, and `3` from 40, which also fills a 120 Hz display, waits 17 ms, if the Mac holds 40.
+- HDR10 ran without GPU errors with `3`; its pictures were not compared. `RAYS=compute` and `RAYS=1`, external displays and other chips were not tried.
 
 `WINMAC_PACE_32=1` logs when each frame reached the display, and `python3 tools/macos/fg-cadence.py <log>` reads it.
 **The title's own quality levels.** `WINMAC_GAMMA` to `WINMAC_TREE_TESSELLATION` set single fields of the settings block the title applies. Each start names the switches it took (`title settings ... set in the title's own settings`), and the log gives each field's value beside the title's own. Run together on a base M6 (16 GB, Series S, hardware rays, FSR 4) at tree quality 1, see-through shadows 1, grass shadows 1, far stand-ins 1, waves 2, water tessellation 1, lighting 2, time-of-day 1, parallax occlusion 2, long shadows and tree tessellation on, gamma 17; none measured on its own, and higher levels are untried. The sun's and the lamps' shadow maps and ray-traced sun shadows have no switch: raised above Series S's values they stopped the start at the title's check of its render-target pool.
+
+### A target instead of a multiplier
+
+**F10 → FG target** (`WINMAC_METALFX_FG_TARGET`) shows a fixed number of pictures a second. Each is made for its own time between two rendered frames, not at thirds or quarters, so the motion stays even while the title draws 25 or 40 a second. Applies to: Apple family 10, measured on an M5 Pro only. Off unless set.
+
+- **How it waits.** The presenter keeps the wait that the latest frame of the last 150 needed, and gives it back slowly when none needs it. Uneven frame times are then not seen, and an even game does not pay for them.
+- **It follows the screen.** At a target that divides the refresh rate each picture is asked for in the middle between two refreshes. Asked for close to the edge, one lands on either by chance. A game that fills a screen of variable refresh is shown when it is asked for, and there this steps aside.
+- **Its limits.** At most five pictures a rendered frame: 120 holds down to 24 rendered, 60 down to 12. A single long hitch is still seen: the next frame does not exist yet. What was missed is then gone through in the time of an ordinary frame, so the hitch leaves no lasting delay. The controls answer at the title's own rate.
+- **Take a target that divides the display's rate.** On a 120 Hz display 60 and 120 are even. 80 is not: its pictures stand 8.3 and 16.7 ms.
+- Up to three frames are under way instead of two, with up to six textures each of the window's size.
+
+In the game, on an M5 Pro (24 GB, macOS 27.3, mains power, built-in display): the short Rush Hour scene (60 s), full screen, 1920x1080 output, Series X with `WINMAC_PRO_LOOK=1`, `RAYS=1`, render 66 %, MetalFX temporal, `WINMAC_FRAME_RATE=30`, one after the other with 40 s between them, read with `WINMAC_PACE_32=1`:
+
+| In the order run | rendered / shown a second | pictures that stood over 25 ms, a minute | 95 % of the steps within | change from one step to the next, mean | from ready to the screen, median / 95 % |
+|---|---|---|---|---|---|
+| `TARGET=60` | 26.4 / 60.0 | 6 | 16.7 ms | 0.5 ms | 76 / 99 ms |
+| `FACTOR=3` | 25.8 / 77.9 | 62 | 25.0 ms | 7.1 ms | 65 / 81 ms |
+| `TARGET=60` | 26.0 / 60.0 | 4 | 16.7 ms | 0.3 ms | 82 / 99 ms |
+| `TARGET=60` | 24.8 / 60.0 | 13 | 16.7 ms | 0.6 ms | 82 / 99 ms |
+| `FACTOR=3` | 24.3 / 73.2 | 62 | 16.7 ms | 6.7 ms | 57 / 75 ms |
+
+With the target 96 to 98 % of the pictures stood within 3 ms of 16.7 ms. Making pictures took 3.5 to 3.7 ms of GPU time a rendered frame in the middle in both. One more run with `FACTOR=3`, ahead of these, is left out: two frames took the GPU about half a second each. `4` and other targets were not run in the game this way.
+
+With the real presenter in a test window: M5 Pro (24 GB, macOS 27.3), mains power, 1920x1080 output on the built-in 120 Hz display, 8 bits, display sync on, a made-up title of 22 to 45 ms a frame with GPU time to spare. The runs of 9 s took turns with `WINMAC_METALFX_FG_FACTOR=3`, two rounds, each read from 2.5 s on. No picture is made there: this is when pictures are shown, not what making them costs. Error: how far the motion shown between two pictures is from the time between them.
+
+| Round, in the order run | shown a second | mean error | median from drawn to shown |
+|---|---|---|---|
+| 1, `FACTOR=3` | 95.1 | 2.4 ms | 55 ms |
+| 1, `FACTOR=4` | 111.4 | 1.3 ms | 82 ms |
+| 1, `FACTOR=3` | 94.8 | 2.3 ms | 56 ms |
+| 1, `TARGET=60` | 60.0 | 0.4 ms | 68 ms |
+| 1, `FACTOR=3` | 95.1 | 2.4 ms | 54 ms |
+| 1, `TARGET=120` | 118.3 | 0.3 ms | 68 ms |
+| 2, `FACTOR=3` | 95.1 | 2.3 ms | 54 ms |
+| 2, `FACTOR=4` | 111.4 | 1.3 ms | 81 ms |
+| 2, `FACTOR=3` | 95.1 | 2.3 ms | 54 ms |
+| 2, `TARGET=60` | 60.0 | 0.4 ms | 72 ms |
+| 2, `FACTOR=3` | 95.1 | 2.3 ms | 55 ms |
+| 2, `TARGET=120` | 118.3 | 0.3 ms | 65 ms |
 
 ### Switching frame generation during play
 
@@ -915,6 +961,8 @@ Every Wine prefix shares that folder (`tools/macos/saves-folder.sh path` prints 
 [picture]
 upscaler = temporal
 frame_generation = on
+frame_generation_factor = 2x
+frame_generation_target = off
 frame_generation_cleanup = on
 present_filter = metalfx
 frame_counter = on
@@ -938,9 +986,11 @@ dualsense_touchpad = map
 
 With the native Metal launcher, an explicit `WINMAC_METALFX_FG=0` or
 `WINMAC_METALFX_FG=1` overrides `frame_generation` for that launch.
-`WINMAC_METALFX_FG_CLEAN` works the same way for `frame_generation_cleanup`.
-Omit either switch to use its saved setting. Launching leaves the file
-unchanged. You can still change and save either option in F10.
+`WINMAC_METALFX_FG_CLEAN` works the same way for `frame_generation_cleanup`,
+`WINMAC_METALFX_FG_FACTOR` for `frame_generation_factor`,
+and `WINMAC_METALFX_FG_TARGET` for `frame_generation_target`.
+Omit a switch to use its saved setting. Launching leaves the file
+unchanged. You can still change and save each option in F10.
 
 A value the option does not take is reported in the log and ignored. Keys from older versions are left in the file and not used.
 

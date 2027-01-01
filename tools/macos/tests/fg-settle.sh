@@ -930,49 +930,58 @@ static float cut_seen(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MT
     go(q, cb, done);
     return *(const float *)b.contents;
 }
-// WINMAC_METALFX_FG_FACTOR=3: two pictures a call, at one and two thirds, by the bridge's own encoder.
+// WINMAC_METALFX_FG_FACTOR=3 or 4: two or three pictures a call, evenly spread, by the bridge's own encoder.
+enum { OUTS = 1 + FG_PROJECT_MORE };
 typedef struct { __unsafe_unretained id<MTLTexture> cur, prev, ui, depth, motion; BOOL reset, layered; } Pair;
 static void pair(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
-                 dispatch_semaphore_t done, Pair p, id<MTLTexture> first, id<MTLTexture> second)
+                 dispatch_semaphore_t done, Pair p, id<MTLTexture> const out[OUTS])
 {
     [al reset];
     [cb beginCommandBufferWithAllocator:al];
     size_t used = 0;
-    fg_project_second = second;
-    BOOL ok = fg_project_encode_mtl4(cb, at, numbers, &used, p.cur, p.prev, p.ui, first, p.depth, p.motion, 1.0f, 1.0f, 60.0f, YES, p.reset, [NSMutableArray new], YES, p.layered);
-    assert(ok && !fg_project_second);
+    for (int i = 1; i < fg_project_factor() - 1; i++) fg_project_more[i - 1] = out[i];
+    if (fg_project_target()) { fg_project_at[0] = .125f; fg_project_at[1] = .375f; fg_project_at[2] = .875f; }
+    BOOL ok = fg_project_encode_mtl4(cb, at, numbers, &used, p.cur, p.prev, p.ui, out[0], p.depth, p.motion, 1.0f, 1.0f, 60.0f, YES, p.reset, [NSMutableArray new], YES, p.layered);
+    assert(ok && !fg_project_more[0] && !fg_project_more[1]);
     [cb endCommandBuffer];
     go(q, cb, done);
 }
 static void dressed(uint32_t *px) { for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) px[y * OW + x] = pixel(0.9f); }
-static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
+static void parts(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
                    dispatch_semaphore_t done, id<MTLTexture> const pic[3], id<MTLTexture> const depth[3], id<MTLTexture> const motion[3], id<MTLTexture> ui, int was)
 {
     const NSUInteger row = OW * 4;
+    const int of = fg_project_factor(), made = of - 1;
+    // (with a target: four eighths that are not evenly spread)
+    static const float TIMES[OUTS] = { .125f, .375f, .875f };
+    const BOOL timed = fg_project_target() > 0;
+#define WAY(I) (timed ? (int)(TIMES[I] * STEP) : ((I) + 1) * STEP / of)
     const MTLRegion all = MTLRegionMake2D(0, 0, OW, OH), drawn = MTLRegionMake2D(0, 0, W, H);
-    id<MTLTexture> out[2] = { picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH) }, twin = picture(ui.pixelFormat, OW, OH), bare = picture(ui.pixelFormat, OW, OH);
+    id<MTLTexture> out[OUTS] = { picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH) }, twin = picture(ui.pixelFormat, OW, OH), bare = picture(ui.pixelFormat, OW, OH);
     uint32_t *px = malloc(row * OH), *want = malloc(row * OH);
     float *m = malloc(W * H * 8);
 #define READ(T, TO) [(T) getBytes:(TO) bytesPerRow:row fromRegion:all mipmapLevel:0]
 #define HUD(T) (READ(T, want), dressed(want), [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row])
 #define BOX(LEFT) off(px, (LEFT) + 12, (LEFT) + BOX_W - 12, (LEFT))
-    // Forward, without and with a history before it: the box a third and two thirds of the way, the HUD in its place.
+    // Forward, without and with a history before it: the box so far on its way, the HUD in its place.
     const u64 reuse_before = fg_flow_luma_reuse_hits;
     for (int part = 0; part < 2; part++) {
         HUD(pic[part + 1]);
         fg_flow_begin_frame((u64)(100 + part), 0, 0);
-        pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out[0], out[1]);
-        for (int i = 0; i < 2; i++) {
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out);
+        for (int i = 0; i < made; i++) {
             READ(out[i], px);
-            const int left = was + (part - 1) * STEP + (i + 1) * STEP / 3;
-            const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / 3);
-            printf("fg-settle: %d/3%s: off by %.4f in the box, %.4f if it were the other third\n", i + 1, part ? "" : " without a history", here, other);
-            assert(here < 0.01 && other > 0.05);
+            const int left = was + (part - 1) * STEP + WAY(i);
+            const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / of);
+            printf("fg-settle: %d/%d%s: off by %.4f in the box, %.4f if it were the one beside it\n", i + 1, of, part ? "" : " without a history", here, other);
+            assert(here < 0.01 && other > (timed ? 0.02 : 0.05));
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
         }
     }
     assert(fg_flow_luma_reuse_hits == reuse_before + (fg_flow_luma_reuse_on() ? 1 : 0));
-    // Backward: what was at one third is at two thirds.
+    // Backward: what was first is last.
+    // (without a history the last STEP of the box behind its edge is in doubt, at the middle too, and more so towards the new
+    // picture: three made ones get a little more room there, and the rest of the box has to be right)
     id<MTLTexture> back = picture(MTLPixelFormatRG32Float, W, H);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         const int in = 2 * x >= was && 2 * x < was + BOX_W && 2 * y >= BOX_Y && 2 * y < BOX_Y + BOX_H;
@@ -980,8 +989,9 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
     }
     [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
     HUD(pic[1]);
-    pair(q, al, cb, at, numbers, done, (Pair){ pic[1], pic[2], bare, depth[1], back, YES, NO }, out[0], out[1]);
-    for (int i = 0; i < 2; i++) { READ(out[i], px); const double e = BOX(was + (2 - i) * STEP / 3); assert(e < 0.01); }
+    pair(q, al, cb, at, numbers, done, (Pair){ pic[1], pic[2], bare, depth[1], back, YES, NO }, out);
+    for (int i = 0; i < made; i++) { READ(out[i], px); const double e = BOX(was + STEP - WAY(i)); const int left = was + STEP - WAY(i); const double sure = off(px, left + 12, left + BOX_W - STEP - 12, left);
+        printf("fg-settle: backward %d/%d: off by %.4f, %.4f without the edge it leaves\n", i + 1, of, e, sure); assert(e < (of == 3 ? 0.01 : 0.012) && sure < 0.003); }
     // Two pictures alike and motion that is no number, or off the screen: the same picture, untouched.
     READ(pic[1], want);
     [twin replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
@@ -990,23 +1000,30 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
     for (int k = 0; k < 4; k++) {
         for (int i = 0; i < W * H * 2; i++) m[i] = bad[k];
         [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
-        pair(q, al, cb, at, numbers, done, (Pair){ pic[1], twin, bare, depth[1], back, !k, NO }, out[0], out[1]);
-        for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[1], twin, bare, depth[1], back, !k, NO }, out);
+        for (int i = 0; i < made; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
     }
-    // A hard cut: both are the new picture.
+    // A hard cut: all are the new picture.
     for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) want[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
     [twin replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
     [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
-    pair(q, al, cb, at, numbers, done, (Pair){ twin, pic[2], bare, depth[0], motion[0], NO, NO }, out[0], out[1]);
-    for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
+    pair(q, al, cb, at, numbers, done, (Pair){ twin, pic[2], bare, depth[0], motion[0], NO, NO }, out);
+    for (int i = 0; i < made; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
     // Nothing is kept: 200 calls more leave the GPU's memory as it was.
     const NSUInteger held = device.currentAllocatedSize;
-    for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out[0], out[1]); }
+    for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out); }
     printf("fg-settle: 200 pairs: %lld KiB more\n", ((long long)device.currentAllocatedSize - (long long)held) / 1024);
     assert(device.currentAllocatedSize <= held + (1 << 20));
-    // Without the pipelines for the thirds the middle one stays.
+    // Without the pipelines for the thirds the middle one stays. 2x may have been chosen again by the time they are built:
+    // the failure is noticed all the same.
+    const int asked = atomic_exchange(&fg_factor_asked, 2), goal = atomic_exchange(&fg_target_asked, 0);
+    assert(fg_project_factor() == 2);
     fg_settle_third_pso[1] = nil;
     fg_settle_check_thirds();
+    atomic_store(&fg_factor_asked, 3);
+    assert(!fg_settle_thirds_ready(device));
+    atomic_store(&fg_factor_asked, asked);
+    atomic_store(&fg_target_asked, goal);
     assert(fg_settle_third_failed && !fg_settle_third_pso[0] && fg_settle_pso && fg_settle_layered_pso);
 #undef READ
 #undef BOX
@@ -1112,7 +1129,7 @@ int main(void)
             box_cells += key != AT(0, 0) || thin != key;
         }
         assert(box_cells > 100); // the picture has places where it matters
-        if (fg_project_thirds()) { thirds(q, al, cb, at, numbers, done, pic, depth, motion, ui, was); return 0; }
+        if (fg_project_factor() > 2) { parts(q, al, cb, at, numbers, done, pic, depth, motion, ui, was); return 0; }
         // A hard cut, to a brighter place: no mix of the two, the new picture as it is. Without one it was not taken for one.
         const float calm = cut_seen(q, al, cb, done);
         for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
@@ -1165,7 +1182,9 @@ clang -Wall -Wno-unused-function -Wno-unused-variable -fobjc-arc -mmacosx-versio
 for div in 2 4; do
     WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div FG_SETTLE_DUMP="$root/off-$div.bin" "$root/step"
     WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=1 FG_SETTLE_CMP="$root/off-$div.bin" "$root/step"
-    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=3 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
-    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=3 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=1 "$root/step"
+    for factor in 3 4; do for reuse in 0 1; do
+        MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=$factor WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=$reuse "$root/step"
+    done; done
+    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_TARGET=80 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
 done
 echo 'FG settle checks passed'

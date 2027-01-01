@@ -523,11 +523,24 @@ static uint8_t hud_char_code(char ch)
 
 // When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
 // presents at beside the title's). Written and read on the presenting thread.
-static u64 fg_shown_ts[64];
+enum { FG_SHOWN_TS = 256 };
+static u64 fg_shown_ts[FG_SHOWN_TS];
+static signed char fg_shown_more[FG_SHOWN_TS]; // 1: a picture beside the title's; -1: a frame of the title's that is not shown
 static unsigned fg_shown_head;
-static void fg_note_shown(void)
+static void fg_note(int more)
 {
-    fg_shown_ts[fg_shown_head++ & 63] = now_ns();
+    const unsigned i = fg_shown_head++ & (FG_SHOWN_TS - 1);
+    fg_shown_ts[i] = now_ns();
+    fg_shown_more[i] = (signed char)more;
+}
+static void fg_note_shown(void) { fg_note(1); }
+static void fg_note_left_out(void) { fg_note(-1); } // the title is faster than WINMAC_METALFX_FG_TARGET
+// Pictures shown a second from `oldest` to `now`, in which the title made `frames`; -1: frame generation did nothing.
+static double fg_shown_rate(u64 oldest, u64 now, int frames)
+{
+    int noted = 0;
+    for (int i = 0; i < FG_SHOWN_TS; i++) if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) { noted++; frames += fg_shown_more[i]; }
+    return noted ? (double)frames / ((double)(now - oldest) * 1e-9) : -1.0;
 }
 
 // The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
@@ -605,9 +618,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
             disp_fps = (double)(n - 1) / dt;
             disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
             // The pictures shown in the same stretch: the title's and the ones frame generation made between them.
-            int made = 0;
-            for (int i = 0; i < 64; i++) if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) made++;
-            disp_shown = made ? (double)(n - 1 + made) / dt : -1.0;
+            disp_shown = fg_shown_rate(oldest, now, n - 1);
             last_update = now;
         }
     }
