@@ -22,9 +22,10 @@
 #pragma once
 #include "redstone-deadline.h"
 #include "redstone-pacing.h"
+#include "redstone-steady.h"
 #include "window-reuse.h"
 
-enum { FL_PAIRS = 6, FL_MOST = 2 * (PLAN_MOST + 1) + 4 };          // so many textures at the most: two pairs, one that is being copied, and two or more that only the title's own may have
+enum { FL_PAIRS = 6, FL_MOST = 2 * (PLAN_ROOM + 1) + 4 };          // so many textures at the most: two pairs, one that is being copied, and two or more that only the title's own may have
 #define FL_SHARE 0.7                                // of the time from one pair to the next the title is held from when the GPU began with the one before. The window did so for about as much
 #define FL_MOST_HELD 1.25                           // and for so many pictures of its own at the most, whatever the GPU does
 #define FL_HOLD 0.040                               // s of it at the most
@@ -46,6 +47,7 @@ static int fl_asked(void)
 
 @interface WinMacLate : NSObject { @public
     id<MTLTexture> picture;                         // what it is drawn to
+    BOOL unseen;                                    // it only has its place in the line, and never shows (redstone-steady.h)
     int place;                                      // which of the textures that is, -1: it is copied, and somebody else's by now
     double at, after, shown;                        // when it is to show (0: at once), or for how long the one before it does at the least; and when it did (0: never)
     double (^when)(double got);                     // asked in place of `at` once the window has something to copy it to, at `got`: when it is to show (WINMAC_FG_AT_ONCE). nil: nobody knows better. Of the thread once it is named
@@ -326,7 +328,8 @@ static void *fl_thread(void *none)
         }
         [fl_due removeObjectAtIndex:0];
         pthread_mutex_unlock(&fl_lock);
-        if (atomic_load(&l->drawn) > 0) fl_copies(l);
+        if (l->unseen) [l leftOut];
+        else if (atomic_load(&l->drawn) > 0) fl_copies(l);
         pthread_mutex_lock(&fl_lock);
         const int ahead = fl_ahead && !fl_due.count;
         pthread_mutex_unlock(&fl_lock);
@@ -419,7 +422,7 @@ static id<CAMetalDrawable> fl_next(int row, double until, int own)
     const NSUInteger w = (NSUInteger)size.width, h = (NSUInteger)size.height;
     const MTLPixelFormat format = layer.pixelFormat;
     if (!w || !h) return nil;
-    const int usual = fg_pictures() > 2 ? MAX(FL_PAIRS, 2 * row + 2) : FL_PAIRS;
+    const int usual = fg_pictures() > 2 || row > 2 ? MAX(FL_PAIRS, 2 * row + 2) : FL_PAIRS;
     const double lost = fl_clock() + FL_LOST;
     int place = -1;
     pthread_mutex_lock(&fl_lock);

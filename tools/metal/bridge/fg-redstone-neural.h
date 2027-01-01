@@ -32,7 +32,7 @@ static int rn_on(void)
     dispatch_semaphore_t front;         // the first act is over, or never will be: for a made picture that is done with it already
     rp_end ends;                        // tells the plan (fg-redstone-plan.h). nil: there is none
     dispatch_source_t clock;
-    double made_at[PLAN_MOST], real_at; // when they are to show; 0: at once
+    double made_at[PLAN_ROOM], real_at; // when they are to show; 0: at once
     double from[3], to[3];              // of the acts, on the GPU
     _Atomic int back[3], shows, parts;  // back: 1 an act is over, -1 it was lost. parts: who still has to do with it
 }
@@ -263,7 +263,11 @@ static double rn_row(const FGPair *pair, double *made_at, double *last, double *
     os_unfair_lock_lock(&rp_lock);
     const double least = rp_plan.least;
     for (int i = 0; i < pair->n; i++) last[i] = plan_last(&rp_plan, i + 1 < pair->n ? pair->at[i + 1] : pair->real);
-    const double all = plan_last(&rp_plan, pair->real) + (pair->n ? 0 : least);        // with none of them to show the real one has the screen for itself
+    double all = plan_last(&rp_plan, pair->real) + (pair->n ? 0 : least);              // with none of them to show the real one has the screen for itself
+    if (pair->steady) {
+        for (int i = 0; i < pair->n; i++) last[i] = steady_last(pair, i, rp_steady.plan.step);
+        if (pair->n) all = last[pair->n - 1];
+    }
     os_unfair_lock_unlock(&rp_lock);
     double at = 0;
     for (int i = 0; i < pair->n; i++) {

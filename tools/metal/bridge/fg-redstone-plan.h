@@ -6,6 +6,7 @@
 
 static os_unfair_lock rp_lock = OS_UNFAIR_LOCK_INIT;
 static FGPlan rp_plan;                              // under rp_lock
+static FGSteady rp_steady;                          // likewise: a steady rate of pictures (WINMAC_METALFX_FG_TARGET, redstone-steady.h)
 static _Atomic u64 rp_step_ns, rp_least_ns;         // in which steps the window's screen changes its picture, and how soon it can do it again (0 steps: an Adaptive-Sync screen, or not known yet)
 static int rp_between;                              // whether pictures at other times than the middle can be made (redstone_times_ready, as of the last picture), -1: they cannot, for good. submit_lock
 
@@ -64,6 +65,16 @@ static int rp_two(u64 now, int *bare)
     if (new) fprintf(stderr, "winmac_metal: AMD Redstone: even gaps, planned for a screen that shows a picture for %.2f ms at least, in steps of %.2f ms\n", least * 1e3, fine * 1e3);
     return two;
 }
+// As rp_two, with a steady rate of `fps`: for how many made ones. `title`: how long the title's picture lasts as it says itself (s, 0: not known); `whole`: there is one before it. 0: not now, and rp_two is asked.
+static int rp_rate(u64 now, double title, int whole, int fps)
+{
+    const double least = atomic_load(&rp_least_ns) * 1e-9;
+    if (!(fps > 0) || rp_between < 1 || !(least > 0.0005)) return 0;
+    os_unfair_lock_lock(&rp_lock);
+    const int made = steady_next(&rp_steady, title, now * 1e-9, whole, fps, least);
+    os_unfair_lock_unlock(&rp_lock);
+    return made;
+}
 // What anti-lag knows of when the GPU will be done with the made picture of this pair, whose parts are all under way; and what it takes for a pair. 0: nothing.
 static double rp_forecast(u64 frame, u64 now, double *took)
 {
@@ -95,19 +106,20 @@ static int rp_pair(FGPair *pair, u64 frame, u64 called, u64 held, int alone, int
     }
     rp_plan.sure = sure;
     rp_plan.sure_took = took;
-    const int planned = plan_pair(&rp_plan, pair, called * 1e-9, held * 1e-9, alone, fresh);
+    int planned = plan_pair(&rp_plan, pair, called * 1e-9, held * 1e-9, alone, fresh);
+    if (pair->steady && !alone) { steady_pair(&rp_steady, pair, pair->guess); planned = 1; }
     os_unfair_lock_unlock(&rp_lock);
     return planned;
 }
 
-// WINMAC_FG_AT_ONCE=1: a pair made on the Neural Engine gets its times once the made one is done, and not when the title hands its picture over (plan_at_once).
+// A pair made on the Neural Engine gets its times once the made one is done, and not when the title hands its picture over (plan_at_once). WINMAC_FG_AT_ONCE=0: when it does.
 static int rp_at_once(void)
 {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("WINMAC_FG_AT_ONCE");
-        on = e && strcmp(e, "1") == 0;
-        if (on) fprintf(stderr, "winmac_metal: AMD Redstone's pictures show as soon as they are done (WINMAC_FG_AT_ONCE)\n");
+        on = !e || strcmp(e, "0") != 0;
+        if (!on) fprintf(stderr, "winmac_metal: AMD Redstone's pictures keep the times they were planned for (WINMAC_FG_AT_ONCE=0)\n");
     }
     return on;
 }
@@ -128,7 +140,7 @@ static void rp_tell(const FGPair *p, int made, int alone)
         rp_told.turns += rp_plan.desk != rp_told.side;
         rp_told.side = rp_plan.desk;
         if (p->planned) { rp_told.planned++; rp_told.off += real > 0 ? fabs(real - p->real) : 0; }
-        double times[PLAN_MOST + 2] = { last };
+        double times[PLAN_ROOM + 2] = { last };
         int n = 1;
         for (int i = 0; i < made; i++) { const double t = p->row ? p->was[i] : p->shown_made; if (t > 0) times[n++] = t; else rp_told.lost++; }
         rp_told.made += n - 1;
@@ -183,9 +195,18 @@ static rp_end rp_follow(NSArray *made, id real, const FGPair *plan, int at_once,
             told |= 1 << which;
             if (row) pair.was[which] = time; else pair.shown_made = time;
             pair.got[which] = got;
-        } else if (which == REAL) { pair.shown_real = time; pair.got[PLAN_MOST] = got; }
+        } else if (which == REAL) { pair.shown_real = time; pair.got[PLAN_ROOM] = got; }
         else if (which == SOON) pair.soon = time;
         else if ((pair.ready = time) > 0) plan_done(&rp_plan, &pair);
+        if (pair.steady) {
+            if (which == CHIP) steady_done(&rp_steady, &pair, time);
+            else if (which >= 0 || which == REAL) steady_shown(&rp_steady, &pair, which == REAL, time, atomic_load(&rp_least_ns) * 1e-9);
+            char line[400];
+            const int tells = --missing == 0 && steady_tells(&rp_steady, line, sizeof line);
+            os_unfair_lock_unlock(&rp_lock);
+            if (tells) fprintf(stderr, "winmac_metal: AMD Redstone at a steady rate: %s\n", line);
+            return;
+        }
         if (--missing == 0) {
             for (int i = pair.n - 1; row && i >= 0; i--) if (pair.was[i] > 0) { pair.shown_made = pair.was[i]; pair.made = pair.at[i]; }
             const double early = pair.shown_made, late = pair.shown_real;

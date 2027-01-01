@@ -15,6 +15,13 @@
 #define GT_AMBIENT 0xA8B100ull
 #endif
 
+// Detailed Metal 4 timing labels, also read by score-compute.py. Build usage
+// bits 8 and 10 are RT_REFIT and RT_REHYDRATE. Metal receives the low byte.
+enum {
+    GT_BOTTOM_BUILD = GT_ACCEL + 1, GT_BOTTOM_REFIT, GT_BOTTOM_REHYDRATE,
+    GT_TOP_BUILD, GT_TOP_REFIT, GT_STRUCTURE_COPY, GT_COMPACTED_SIZE_BATCH
+};
+
 #define M4_CE_ALL3 (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
@@ -229,6 +236,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        // Split structure timings only on Apple family 10 (measured on M5 Pro).
+        // Keep ordinary timestamps and other families on the aggregate tag.
+        const int gt_split_rt = gt_split && gpu_family == 1010;
         const int chains = barrier_chains_on();
         if (chains && profile_cpu) barrier_chains_report(now_ns());
 
@@ -2456,10 +2466,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 u64 rt_at = rt_scratch_used;
                 rt_scratch_used += rt_need;
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = GT_ACCEL;
+                if (gt_split_rt) {
+                    rt_tag = (o[1] & 0x100) ? GT_BOTTOM_REFIT : (o[1] & 0x400) ? GT_BOTTOM_REHYDRATE : GT_BOTTOM_BUILD;
+                }
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                M4_GT_OWNED(GT_ACCEL);
+                M4_GT_OWNED(rt_tag);
                 int acc_haz = acc_has_tlas;
                 if (!acc_haz) {
                     for (int i = 0; i < acc_n; i++) {
@@ -2501,10 +2515,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 u64 rt_at = rt_scratch_used;
                 rt_scratch_used += rt_need;
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = gt_split_rt ? ((o[1] & 0x100) ? GT_TOP_REFIT : GT_TOP_BUILD) : GT_ACCEL;
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                M4_GT_OWNED(GT_ACCEL);
+                M4_GT_OWNED(rt_tag);
                 // TLAS reads previously built BLASes; barrier after BLAS builds/copies or overlapping TLAS destination/scratch.
                 int top_haz = acc_has_blas;
                 if (!top_haz) {
@@ -2544,10 +2559,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_RT_COPY: {
                 if (len != 4 || !o[0] || !o[1] || o[0] == o[1]) { ok = 0; break; }
                 m4q_note_work(M4Q_RT, 0);
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = gt_split_rt ? GT_STRUCTURE_COPY : GT_ACCEL;
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                M4_GT_OWNED(GT_ACCEL);
+                M4_GT_OWNED(rt_tag);
                 int copy_haz = acc_has_tlas;
                 if (!copy_haz) {
                     for (int i = 0; i < acc_n; i++) {
@@ -2572,7 +2588,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_RT_SIZE: {
                 if (len != 4 || !o[0] || !o[1] || o[2] % 4 || o[2] + 4 > ((id<MTLBuffer>)OBJ(o[1])).length) { ok = 0; break; }
                 if (!mtl4_rt_size_buf) { ok = 0; break; }
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = gt_split_rt ? GT_COMPACTED_SIZE_BATCH : GT_ACCEL;
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
                 if (mtl4_rt_size_off + 8 > MTL4_RT_SIZE_BUF_BYTES) {
@@ -2581,6 +2598,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     M4_PREP_ACCEL();
                     if (!ok) break;
                 }
+                if (gt_split_rt) { M4_GT_OWNED(rt_tag); }
                 // Batch consecutive K_RT_SIZE commands so all compacted-size writes run in parallel
                 // behind one Accel->Accel barrier, followed by one Accel->Blit barrier and parallel 4-byte copies.
                 u64 avail = (MTL4_RT_SIZE_BUF_BYTES - mtl4_rt_size_off) / 8ull;

@@ -346,6 +346,7 @@ struct SavedConfig: Codable, Identifiable, Equatable {
         out.migrateGameApp() // one saved while the switch was a custom value
         out.migrateRedstone()
         out.migrateCacheDirectory()
+        out.migrateFrameFactor()
         return out
     }
 

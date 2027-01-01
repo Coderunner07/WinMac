@@ -644,6 +644,20 @@ static void check_live(void) API_AVAILABLE(macos(26.0))
     ia.errors = (u64)(uintptr_t)&errs;
     ia.gpu_ns = (u64)(uintptr_t)&busy;
     CHECK(!((entry)__wine_unix_call_funcs[0])(&ia) && ia.ok && mtl4_cmd_is_active && mtl4_fx_is_ready);
+    if (gpu_family == 1010 && gt_env_level() > 0) {
+        // Apple family 10, measured on M5 Pro only. Hold a full ring of short
+        // submissions, then repeat with the same heaps returned by callbacks.
+        id heaps[MTL4_CMD_RING];
+        for (int round = 0; round < 2; ++round) {
+            for (int i = 0; i < MTL4_CMD_RING; ++i) {
+                heaps[i] = mtl4_gt_acquire(5);
+                CHECK(heaps[i] != nil);
+                for (int j = 0; j < i; ++j) CHECK(heaps[i] != heaps[j]);
+            }
+            for (int i = 0; i < MTL4_CMD_RING; ++i) mtl4_gt_release(heaps[i]);
+            CHECK(gt4_live_n == MTL4_CMD_RING && gt4_pool_n == gt4_live_n);
+        }
+    }
     CHECK(!((entry)__wine_unix_call_funcs[16])(&shown) && shown.ok);
     CHECK(!((entry)__wine_unix_call_funcs[16])(&hidden) && hidden.ok);
     works(1);
@@ -826,6 +840,6 @@ lifeline notes-on plain WINMAC_MTL4_GPU_TRAIL=1
 lifeline notes-off plain WINMAC_MTL4_GPU_TRAIL=0
 lifeline recovery-off off WINMAC_MTL4_QUEUE_RECOVERY=0
 # 6. On the GPU.
-lifeline live live WINMAC_METAL4_CMD=1 WINMAC_METAL_NO_CACHE=1 WINMAC_MTL4_WAIT_SECS=6
+lifeline live live WINMAC_METAL4_CMD=1 WINMAC_METAL_NO_CACHE=1 WINMAC_MTL4_WAIT_SECS=6 WINMAC_METAL_GPU_TIMES=1
 
 echo "mtl4-cmd.sh: dual-arch build, WINMAC_HAVE_MTL4=0 check, live Metal 4 GPU smoke test and queue replacement passed"

@@ -328,6 +328,13 @@ struct CommunityTests {
         // A config saved while WINMAC_APP was a custom value sets the option, so that its menu can turn it off.
         var byHand = Settings()
         byHand.extra = ["WINMAC_APP": "1"]
+        // So does a config saved while the frame generation multiplier was a custom value.
+        var oldFactor = Settings()
+        oldFactor.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        var factor = SavedConfig(name: "Factor", from: oldFactor).apply(to: Settings())
+        precondition(factor.extra.isEmpty && factor.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        factor.values["WINMAC_METALFX_FG_FACTOR"] = "4"
+        if Settings.frameGeneration { precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == "4") }
         var back = SavedConfig(name: "By hand", from: byHand).apply(to: Settings())
         precondition(back.extra["WINMAC_APP"] == nil && back.environment["WINMAC_APP"] == "1")
         back.values["WINMAC_APP"] = "0"
