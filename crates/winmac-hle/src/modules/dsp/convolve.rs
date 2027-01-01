@@ -84,8 +84,8 @@ impl Fft {
     }
 }
 
-/// Whether the AVX2 loops run: the CPU has them and `WINMAC_AUDIO_AVX2` is not `0`. The launcher sets `0` on M5,
-/// where Rosetta takes 2.3 to 2.6 times as long for them as for the SSE2 loops (not measured on other chips).
+/// Whether the AVX2 loops run: the CPU has them and `WINMAC_AUDIO_AVX2` is not `0`. The launcher sets `0` on M2
+/// (Apple family 8) and M5 (family 10), where Rosetta takes longer for them than for the SSE2 loops.
 #[cfg(target_arch = "x86_64")]
 fn avx2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
