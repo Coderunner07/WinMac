@@ -2805,10 +2805,10 @@ mod tests {
         assert!(gpu_small_64k >= end - STEP8 && gpu_small_64k < end);
         assert!(in_gpu_half(gpu_small_slot) && !in_gpu_half(cpu_small_slot));
 
-        // 12 MiB GPU block crosses one 8 MiB step edge, so within_step leaves that edge open
-        // and clips at the outer 8 MiB step edges.
-        assert_eq!(within_step(half + 100, half - (4 << 20), half + (20 << 20)), (half, half + (20 << 20)));
-        assert_eq!(within_step(half + STEP8 + 100, half - (4 << 20), half + (24 << 20)), (half - (4 << 20), half + 2 * STEP8));
+        // The 12 MiB GPU block lies across one 8 MiB step edge: a window there crosses only that edge and
+        // clips at both outer clean ones.
+        assert_eq!(within_step(half + 100, half - (4 << 20), half + (20 << 20)), (half, half + 2 * STEP8));
+        assert_eq!(within_step(half + STEP8 + 100, half - (4 << 20), half + (24 << 20)), (half, half + 2 * STEP8));
 
         // 2 steps for 10 MiB CPU + 1 top CPU step + 2 steps for 12 MiB GPU + 1 top GPU step = 6 steps.
         assert_eq!(STEPS_COMMITTED.load(Relaxed), 6);
