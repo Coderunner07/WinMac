@@ -33,12 +33,15 @@ def measure(lines, count, details=False, frame_marker=None, skip_last=0, unmixed
     binaries = {}
     groups = {}
     compiled = {}
-    # Synthetic pipeline IDs from metal-bridge.sh. GT_ACCEL covers all
-    # acceleration structure commands in the encoder, including refits.
+    # Metal 4 splits GT_ACCEL by operation in detailed timing reports on Apple family 10.
     names = {
         **METAL4_FX,
         "0xa8b103": "ambient_gather", "0xa8b104": "ambient_raise",
         "0xacce10": "metal_acceleration_structures",
+        "0xacce11": "metal_bottom_build", "0xacce12": "metal_bottom_refit",
+        "0xacce13": "metal_bottom_rehydrate", "0xacce14": "metal_top_build",
+        "0xacce15": "metal_top_refit", "0xacce16": "metal_structure_copy",
+        "0xacce17": "metal_compacted_size_batch",
         "0xdec0d0": "metal_decode_indices", "0xdec0d1": "metal_decode_positions",
         "0xc0b1e0": "metal_copy_positions", "0x51e3e0": "metal_structure_view",
     }
