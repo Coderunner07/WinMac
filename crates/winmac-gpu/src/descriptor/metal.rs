@@ -1010,8 +1010,8 @@ impl MetalHeap {
     /// after any queued RTAS `K_COPY` in `LATE`. Call only with no descriptor-
     /// heap locks held because `rt::empty_header` may submit the one-time
     /// empty TLAS build.
-    pub(crate) fn refresh_structures(&self, kept: &mut Vec<crate::metal::rt::Kept>) {
-        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return };
+    pub(crate) fn refresh_structures(&self, kept: &mut Vec<crate::metal::rt::Kept>) -> bool {
+        let Some(empty_gpu) = crate::metal::rt::empty_header() else { return false };
         let null_slot = winmac_shader::emit::NULL_STRUCTURE_VIEW;
         if self.null_structure_gpu.load(Ordering::Acquire) != empty_gpu {
             let cap = self.bytes / size_of::<Entry>();
@@ -1031,7 +1031,7 @@ impl MetalHeap {
             map.iter().map(|(&slot, &(va, last_gpu))| (slot, va, last_gpu)).collect()
         };
         if snapshot.is_empty() {
-            return;
+            return true;
         }
         let mut resolved: HashMap<u64, u64> = HashMap::new();
         let mut updates: Vec<(u32, u64, u64)> = Vec::new();
@@ -1052,7 +1052,7 @@ impl MetalHeap {
             }
         }
         if updates.is_empty() {
-            return;
+            return true;
         }
         let mut grouped: std::collections::BTreeMap<usize, Vec<(u32, u64, u64)>> = std::collections::BTreeMap::new();
         for item in updates {
@@ -1078,6 +1078,7 @@ impl MetalHeap {
                 self.set_slot(slot, Entry { gpu: desired_gpu, view: 0, metadata: 0 }, None, true, None);
             }
         }
+        true
     }
 
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
