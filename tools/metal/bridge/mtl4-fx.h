@@ -181,6 +181,13 @@ static void mtl4_fx_others(NSMutableArray *things, NSMutableArray *names)
         fm_theirs(layer.residencySet, "the window's own pictures", things, names);
     }
 }
+
+static void mtl4_tend_display(void)
+{
+    if (@available(macOS 26.0, *))
+        m4q_tend_screen(&mtl4_disp_queue, &mtl4_disp_fence, &mtl4_disp_fence_armed, &mtl4_disp_done_val);
+}
+
 static void mtl4_fx_init(void)
 {
     if (!device) return;
@@ -232,6 +239,7 @@ static void mtl4_fx_init(void)
         mtl4_disp_done_val = 0;
         m4q_rings[M4Q_SCREEN] = (struct m4q_ring){
             MTL4_PRES_RING, mtl4_pres_alloc, mtl4_pres_cb, mtl4_pres_sem, mtl4_pres_ubuf, MTL4_PRES_UBUF_BYTES };
+        m4q_tend_display = mtl4_tend_display;
         mtl4_fx_is_ready = 1;
     }
 }

@@ -409,7 +409,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         // Acquire initial command buffer ring slot.
         int slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1));
-        if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
+        if (!mtl4_wait_slot(slot, &q4, "submit_mtl4")) {
             free(clamped_at);
             free(rect_offs);
             a->serial = last_serial;
@@ -732,10 +732,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
         qg_tell(QG_MAIN, q4, mtl4_xev, _wv); \
-        [mtl4_xev waitUntilSignaledValue:_wv timeoutMS:(u64)mtl4_wait_secs() * 1000ull]; \
+        mtl4_wait_sent(_wv, &q4); \
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
-    if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
+    if (!mtl4_wait_slot(slot, &q4, "mid_cb")) { ok = 0; break; } \
     alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot]; \
     cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot]; \
     [alloc reset]; \
