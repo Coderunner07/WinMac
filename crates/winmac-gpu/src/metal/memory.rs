@@ -2407,9 +2407,46 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// Waits for the GPU to finish the work submitted so far, however long it
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed
-/// a command buffer since it began (a queue in an error state may not move).
+/// a command buffer (a queue in an error state may not move), as
+/// [`super::gpu_wait`] says.
 fn wait_for_gpu() {
     wait_for_serial(super::queue::pending_token());
+}
+
+/// `WINMAC_METAL_WAIT_AFTER_ERROR=0`: after a GPU error every later wait gives up after 200 ms.
+fn waits_after_error() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINMAC_METAL_WAIT_AFTER_ERROR").is_none_or(|v| v != "0"))
+}
+
+/// The GPU as [`super::gpu_wait`] sees it, since a wait for `serial` began.
+struct Waited {
+    m: &'static super::Metal,
+    serial: u64,
+    started: std::time::Instant,
+}
+
+impl super::gpu_wait::Gpu for Waited {
+    fn completed(&self) -> u64 {
+        self.m.completed()
+    }
+    fn errors(&self) -> u64 {
+        self.m.errors()
+    }
+    fn wait(&self, serial: u64, timeout: std::time::Duration) -> u64 {
+        self.m.wait(serial, timeout)
+    }
+    fn waited(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+    fn still_waiting(&self) {
+        tracing::warn!(
+            serial = self.serial,
+            completed = self.m.completed(),
+            seconds = self.started.elapsed().as_secs(),
+            "metal: an unmapping is still waiting for the GPU to finish a submission"
+        );
+    }
 }
 
 /// Waits until the GPU has finished submission token `token` (with the same
@@ -2422,34 +2459,14 @@ pub(crate) fn wait_for_serial(token: u64) {
         return;
     }
     let _wait = crate::stall::scope(crate::stall::Wait::Gpu);
-    let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed()`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
-            }
-            continue;
-        }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
-            break;
-        }
-        if m.errors() != errors {
-            break;
-        }
-        // A submission that never finishes holds this thread, and with it
-        // The title, for good and without a word: say so while waiting.
-        let waited = started.elapsed().as_secs();
-        if waited >= 4 && waited % 10 < 2 {
-            tracing::warn!(
-                serial,
-                completed = m.completed(),
-                seconds = waited,
-                "metal: an unmapping is still waiting for the GPU to finish a submission"
-            );
+    static LAST_GAVE_UP: super::gpu_wait::GaveUp = super::gpu_wait::GaveUp::new();
+    let started = std::time::Instant::now();
+    let end = super::gpu_wait::until_finished(&Waited { m, serial, started }, serial, waits_after_error(), &LAST_GAVE_UP);
+    if end != super::gpu_wait::End::Finished {
+        static GAVE_UP: AtomicU64 = AtomicU64::new(0);
+        if GAVE_UP.fetch_add(1, Ordering::Relaxed) < 10 {
+            tracing::warn!(serial, completed = m.completed(), ms = started.elapsed().as_secs_f64() * 1e3, ?end,
+                "metal: an unmapping goes on although the GPU has not finished: it may still write there");
         }
     }
     super::queue::advance_finished_tokens();

@@ -15,6 +15,9 @@ pub(crate) mod direct;
 pub(crate) mod format;
 #[cfg(any(windows, test))]
 mod freeze;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod gpu_wait;
 #[cfg(windows)]
 pub(crate) mod governor;
 #[cfg(windows)]
