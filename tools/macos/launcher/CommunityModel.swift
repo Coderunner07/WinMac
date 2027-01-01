@@ -393,7 +393,7 @@ final class SavedConfigs {
 // MARK: - Server
 
 enum CommunitySort: String, CaseIterable, Identifiable {
-    case match, new, old, preferred, fps
+    case match, new, old, preferred, measured, typed
     var id: String { rawValue }
     var label: String {
         switch self {
@@ -401,7 +401,8 @@ enum CommunitySort: String, CaseIterable, Identifiable {
         case .new: "Date added, newest"
         case .old: "Date added, oldest"
         case .preferred: "Most preferred"
-        case .fps: "Highest frame rate"
+        case .measured: "Highest measured frame rate"
+        case .typed: "Highest typed frame rate"
         }
     }
 
@@ -410,6 +411,11 @@ enum CommunitySort: String, CaseIterable, Identifiable {
     func sorted(_ list: [CommunityConfig], chip: String, family: Int?, ram: Int) -> [CommunityConfig] {
         func date(_ c: CommunityConfig) -> Date { c.created ?? .distantPast }
         func liked(_ a: CommunityConfig, _ b: CommunityConfig) -> Bool { (a.prefers, date(a)) > (b.prefers, date(b)) }
+        /// The chosen kind of frame rate first, then the other kind, then none.
+        func rate(_ c: CommunityConfig) -> (Int, Double) {
+            guard let fps = c.fps else { return (0, 0) }
+            return ((c.fpsSource == "measured") == (self == .measured) ? 2 : 1, fps)
+        }
         return list.sorted { a, b in
             switch self {
             case .match:
@@ -418,7 +424,7 @@ enum CommunitySort: String, CaseIterable, Identifiable {
             case .new: return date(a) != date(b) ? date(a) > date(b) : liked(a, b)
             case .old: return date(a) != date(b) ? date(a) < date(b) : liked(a, b)
             case .preferred: return liked(a, b)
-            case .fps: return (a.fps ?? -1) != (b.fps ?? -1) ? (a.fps ?? -1) > (b.fps ?? -1) : liked(a, b)
+            case .measured, .typed: return rate(a) != rate(b) ? rate(a) > rate(b) : liked(a, b)
             }
         }
     }

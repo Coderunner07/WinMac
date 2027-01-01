@@ -9,16 +9,22 @@
 /// descriptor indices is known on the GPU only. In a build of the title with other programs nothing changes.
 const PROGRAMS: [&str; 2] = ["4fb416369fc50b6e", "c1488f485ad606fb"];
 
-/// What `WINMAC_MTL4_ALIAS_BEFORE` names: `1` is [`PROGRAMS`], else a comma-separated list of hashes; unset, empty or `0`
-/// is none. None either where `WINMAC_MTL4_ALIAS_VISIBILITY` (`everywhere`) is not `0`: the barriers are everywhere then.
+/// What `WINMAC_MTL4_ALIAS_BEFORE` names: `1` or `encoder` is [`PROGRAMS`] (`encoder` omits cross-encoder
+/// `barrierAfterQueueStages` in the Metal 4 bridge, emitting intra-encoder barriers only), `encoder:<list>` names
+/// custom hashes in intra-encoder mode, else a comma-separated list of hashes; unset, empty or `0` is none. None
+/// either where `WINMAC_MTL4_ALIAS_VISIBILITY` (`everywhere`) is not `0`: the barriers are everywhere then.
 fn parse(value: Option<&str>, everywhere: Option<&str>) -> Vec<String> {
     if everywhere != Some("0") {
         return Vec::new();
     }
-    match value.unwrap_or_default().trim() {
+    let trimmed = value.unwrap_or_default().trim();
+    match trimmed {
         "0" => Vec::new(),
-        "1" => PROGRAMS.map(str::to_owned).into(),
-        list => list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(),
+        "1" | "encoder" => PROGRAMS.map(str::to_owned).into(),
+        other => {
+            let list = other.strip_prefix("encoder:").unwrap_or(other);
+            list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+        }
     }
 }
 
@@ -58,13 +64,17 @@ mod tests {
     #[test]
     fn programs_are_named_only_where_the_barriers_are_not_everywhere() {
         assert_eq!(parse(Some("1"), Some("0")), PROGRAMS);
+        assert_eq!(parse(Some("encoder"), Some("0")), PROGRAMS);
+        assert_eq!(parse(Some(" encoder "), Some("0")), PROGRAMS);
         assert!(PROGRAMS.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
         assert_eq!(parse(Some(" C1488F485AD606FB, "), Some("0")), ["c1488f485ad606fb"]);
-        for off in [None, Some(""), Some("0"), Some(" , ")] {
+        assert_eq!(parse(Some("encoder:C1488F485AD606FB, 4fb416369fc50b6e"), Some("0")), ["c1488f485ad606fb", "4fb416369fc50b6e"]);
+        for off in [None, Some(""), Some("0"), Some(" , "), Some("encoder:")] {
             assert!(parse(off, Some("0")).is_empty(), "{off:?}");
         }
-        for everywhere in [None, Some("1"), Some("")] {
+        for everywhere in [None, Some("1"), Some(""), Some("encoder")] {
             assert!(parse(Some("1"), everywhere).is_empty(), "{everywhere:?}");
+            assert!(parse(Some("encoder"), everywhere).is_empty(), "{everywhere:?}");
         }
     }
 }
