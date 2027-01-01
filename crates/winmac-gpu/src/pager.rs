@@ -181,7 +181,8 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// Whether `at`, in the arena, lies in its GPU half (as [`State::new`] halves it).
 fn in_gpu_half(at: usize) -> bool {
     let (base, pages) = (ARENA[0].load(Relaxed), (ARENA[1].load(Relaxed) / PAGE) as u32);
-    at.wrapping_sub(base) >= (pages / 2 / STEP_PAGES * STEP_PAGES) as usize * PAGE
+    let sp = step_pages();
+    at.wrapping_sub(base) >= (pages / 2 / sp * sp) as usize * PAGE
 }
 
 /// The address in the arena of `at`, which the title may name in its GPU window ([`WINDOW_B`]); any
@@ -205,7 +206,7 @@ pub(crate) fn placing(at: usize, len: usize) -> Option<crate::metal::direct::Pla
     if !in_arena(at, len) {
         return None;
     }
-    let offset = (at - ARENA[0].load(Relaxed)) % STEP;
+    let offset = (at - ARENA[0].load(Relaxed)) % step_bytes();
     let heap = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).get(&(at - offset))?.clone();
     (heap.placing() && offset + len <= heap.size()).then_some(crate::metal::direct::Place { at, heap, offset })
 }
@@ -727,6 +728,23 @@ impl Buddy {
         Some(at)
     }
 
+    /// A block of 2^`order` pages: the highest free one that fits, splitting
+    /// higher blocks from the upper half so small-page allocations pack at
+    /// the top of each half instead of pinning low-end streaming steps open
+    /// (`WINMAC_PAGER_SPLIT_SMALL=1`).
+    fn take_high(&mut self, order: usize) -> Option<u32> {
+        let (mut k, mut at) = (order..=MAX_ORDER)
+            .filter_map(|k| Some((k, *self.free[k].last()?)))
+            .max_by_key(|&(k, at)| at + (1u32 << k))?;
+        self.free[k].remove(&at);
+        while k > order {
+            k -= 1;
+            self.free[k].insert(at);
+            at += 1 << k;
+        }
+        Some(at)
+    }
+
     fn give(&mut self, mut at: u32, mut order: usize) {
         while order < MAX_ORDER {
             let buddy = at ^ (1 << order);
@@ -751,9 +769,85 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
-/// mac: what is committed and wrapped at once, in bytes and in pages.
+/// mac: default size committed and wrapped at once, in bytes.
 const STEP: usize = 32 << 20;
-const STEP_PAGES: u32 = (STEP / PAGE) as u32;
+/// Active step size in bytes (power-of-two MiB in 4..=32, from
+/// `WINMAC_PAGER_STEP_MB`, default 32 MiB).
+static ACTIVE_STEP: AtomicUsize = AtomicUsize::new(0);
+
+fn parse_step_bytes(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(mb @ (4 | 8 | 16 | 32)) => mb << 20,
+        _ => STEP,
+    }
+}
+
+fn step_bytes() -> usize {
+    let cur = ACTIVE_STEP.load(Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    let bytes = parse_step_bytes(std::env::var("WINMAC_PAGER_STEP_MB").ok().as_deref());
+    match ACTIVE_STEP.compare_exchange(0, bytes, Ordering::AcqRel, Relaxed) {
+        Ok(_) => {
+            if bytes != STEP {
+                tracing::info!(
+                    mb = bytes >> 20,
+                    "WINMAC_PAGER_STEP_MB={}: pager arena steps are {} MiB (default 32 MiB)",
+                    bytes >> 20,
+                    bytes >> 20
+                );
+            }
+            bytes
+        }
+        Err(prev) => prev,
+    }
+}
+
+fn step_pages() -> u32 {
+    (step_bytes() / PAGE) as u32
+}
+
+#[cfg(test)]
+static TEST_SPLIT_SMALL: AtomicU8 = AtomicU8::new(0);
+
+/// `WINMAC_PAGER_SPLIT_SMALL=1` (off by default): pack small pages and 64 KiB
+/// blocks at the top of each half so they do not pin large streaming steps open.
+fn split_small_on() -> bool {
+    #[cfg(test)]
+    match TEST_SPLIT_SMALL.load(Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_PAGER_SPLIT_SMALL").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "WINMAC_PAGER_SPLIT_SMALL=1: pager small pages and 64 KiB blocks allocate from the top of each half"
+            );
+        }
+        on
+    })
+}
+
+/// `WINMAC_PAGER_DEFER_CPU_WRAP=1` (off by default): leave CPU-half pager
+/// steps unwrapped in Metal until GPU work references them, cutting untouched
+/// CPU-half steps from `device.currentAllocatedSize`.
+fn defer_cpu_wrap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_PAGER_DEFER_CPU_WRAP").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "WINMAC_PAGER_DEFER_CPU_WRAP=1: pager CPU-half steps defer Metal wrapping until GPU work references them"
+            );
+        }
+        on
+    })
+}
+
 /// mac: how long a step stands with no page handed out before it goes back
 /// to the system ([`tick`]).
 const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -765,7 +859,7 @@ fn keep_steps() -> usize {
     static STEPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *STEPS.get_or_init(|| {
         let mb: usize = std::env::var("WINMAC_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        let steps = mb.min(1 << 20).saturating_mul(1 << 20) / STEP;
+        let steps = mb.min(1 << 20).saturating_mul(1 << 20) / step_bytes();
         if steps > 0 {
             tracing::info!("streamed memory: up to {steps} empty steps ({mb} MB) stay committed (WINMAC_ARENA_KEEP)");
         }
@@ -798,6 +892,9 @@ struct State {
     pages: u32,
     /// mac: the first page of the GPU's half; the CPU's is `[0, half)`.
     half: u32,
+    /// mac: pages and bytes per arena step.
+    step_pages: u32,
+    step_bytes: usize,
     /// The halves' allocators (CPU, GPU), each over its own pages from 0.
     buddy: [Buddy; 2],
     /// mac: the steps, by `page / STEP_PAGES`.
@@ -849,13 +946,17 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 impl State {
     fn new(base: usize, pages: u32) -> State {
         // The halves meet on a step's edge.
-        let half = (pages / 2) / STEP_PAGES * STEP_PAGES;
+        let sp = step_pages();
+        let sb = sp as usize * PAGE;
+        let half = (pages / 2) / sp * sp;
         State {
             base,
             pages,
             half,
+            step_pages: sp,
+            step_bytes: sb,
             buddy: [Buddy::new(half), Buddy::new(pages - half)],
-            steps: vec![Step::default(); pages.div_ceil(STEP_PAGES) as usize],
+            steps: vec![Step::default(); pages.div_ceil(sp) as usize],
             committer: commit_step,
             decommitter: decommit_step,
             blocks: BTreeMap::new(),
@@ -870,6 +971,13 @@ impl State {
     /// lowest free one that fits.
     fn take(&mut self, order: usize, gpu: bool) -> Option<u32> {
         let at = self.buddy[usize::from(gpu)].take(order)?;
+        Some(if gpu { at + self.half } else { at })
+    }
+
+    /// A block of 2^`order` pages of the half: the highest free one that fits
+    /// (`WINMAC_PAGER_SPLIT_SMALL=1`).
+    fn take_high(&mut self, order: usize, gpu: bool) -> Option<u32> {
+        let at = self.buddy[usize::from(gpu)].take_high(order)?;
         Some(if gpu { at + self.half } else { at })
     }
 
@@ -937,18 +1045,19 @@ impl State {
     }
 
     /// The steps `pages` pages from `page` lie in, with the pages of each.
-    fn steps_of(page: u32, pages: u32) -> impl Iterator<Item = (usize, u32)> {
+    fn steps_of(&self, page: u32, pages: u32) -> impl Iterator<Item = (usize, u32)> + use<> {
+        let sp = self.step_pages;
         let end = page + pages;
-        (page / STEP_PAGES..end.div_ceil(STEP_PAGES)).map(move |s| {
-            let (from, to) = ((s * STEP_PAGES).max(page), ((s + 1) * STEP_PAGES).min(end));
+        (page / sp..end.div_ceil(sp)).map(move |s| {
+            let (from, to) = ((s * sp).max(page), ((s + 1) * sp).min(end));
             (s as usize, to - from)
         })
     }
 
     /// A step's range in the arena.
     fn step_range(&self, step: usize) -> (usize, usize) {
-        let from = step * STEP;
-        (self.base + from, STEP.min(self.pages as usize * PAGE - from))
+        let from = step * self.step_bytes;
+        (self.base + from, self.step_bytes.min(self.pages as usize * PAGE - from))
     }
 
     /// Counts `pages` pages from `page`, which a hand-out takes from the
@@ -956,7 +1065,8 @@ impl State {
     /// not (mac: not the pages themselves); false if the host
     /// refused, and then nothing is counted.
     fn commit(&mut self, page: u32, pages: u32) -> bool {
-        for (step, _) in Self::steps_of(page, pages) {
+        let sp = self.step_pages;
+        for (step, _) in self.steps_of(page, pages) {
             if self.steps[step].decommitting {
                 return false;
             }
@@ -964,21 +1074,21 @@ impl State {
                 continue;
             }
             let (at, len) = self.step_range(step);
-            if !(self.committer)(at, len, step as u32 * STEP_PAGES >= self.half) {
+            if !(self.committer)(at, len, step as u32 * sp >= self.half) {
                 return false;
             }
             self.steps[step].committed = true;
             add(COMMITS, 1);
             COMMITTED.fetch_add(len as u64, Relaxed);
         }
-        for (step, n) in Self::steps_of(page, pages) {
+        for (step, n) in self.steps_of(page, pages) {
             let s = &mut self.steps[step];
             if s.live == 0 && s.idle.take().is_some() {
                 IDLE_STEPS.fetch_sub(1, Relaxed);
             }
             s.live += n;
         }
-        for edge in edges_across(page, pages) {
+        for edge in edges_across(page, pages, sp) {
             if let Some(c) = CROSSING.get(edge) {
                 c.fetch_add(1, Relaxed);
             }
@@ -990,12 +1100,13 @@ impl State {
     /// ones, are handed out no more; a step left with none stands idle from
     /// now, and goes back to the system after [`IDLE`] ([`reaper`]).
     fn decommit(&mut self, page: u32, pages: u32) {
-        for edge in edges_across(page, pages) {
+        let sp = self.step_pages;
+        for edge in edges_across(page, pages, sp) {
             if let Some(c) = CROSSING.get(edge) {
                 c.fetch_sub(1, Relaxed);
             }
         }
-        for (step, n) in Self::steps_of(page, pages) {
+        for (step, n) in self.steps_of(page, pages) {
             let s = &mut self.steps[step];
             s.live = s.live.saturating_sub(n);
             if s.live == 0 && s.committed && s.idle.is_none() {
@@ -1065,7 +1176,9 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.take(order, kind == Kind::Gpu) else {
+        let gpu = kind == Kind::Gpu;
+        let page = if order == 0 && split_small_on() { self.take_high(0, gpu) } else { self.take(order, gpu) };
+        let Some(page) = page else {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         };
@@ -1132,10 +1245,17 @@ impl State {
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+        let high = split_small_on();
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
+            let found = if high {
+                (n as usize..=16)
+                    .filter_map(|run| self.runs[usize::from(gpu)][run].last().copied())
+                    .max()
+            } else {
+                (n as usize..=16)
+                    .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
+                    .min()
+            };
             if let Some(page) = found {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
@@ -1150,7 +1270,7 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.take(0, gpu) else {
+        let Some(page) = (if high { self.take_high(0, gpu) } else { self.take(0, gpu) }) else {
             refuse(REFUSED_ROOM, asked);
             return None;
         };
@@ -1879,7 +1999,7 @@ pub(crate) fn line(frames: f64) {
     let (counted, resting, steps) = g.as_ref().map_or((0, 0, [0usize; 5]), |s| {
         let mut steps = [0usize; 5];
         for (i, step) in s.steps.iter().enumerate() {
-            let gpu = usize::from(i as u32 * STEP_PAGES >= s.half);
+            let gpu = usize::from(i as u32 * s.step_pages >= s.half);
             if step.committed {
                 steps[gpu] += 1;
                 if step.live == 0 {
@@ -1900,7 +2020,7 @@ pub(crate) fn line(frames: f64) {
          blocks, {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made \
          small pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}, {:.1} asks whether a read writes a block); now in use {:.1} MB by its \
-         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of 32 MiB \
+         count, {:.1} MB by the title's (g_mem_stream_pool_used, budget {:.1} MB); the arena's steps of {} MiB \
          committed now: {} of the CPU's half ({} of them empty, {} resident because GPU work was handed them), {} of the \
          GPU's half ({} empty), {:.0} MB in all; \
          since the last line {} steps committed and {} given back, {:.1} ms in the system's and the bridge's calls; \
@@ -1926,6 +2046,7 @@ pub(crate) fn line(frames: f64) {
         mb(counted),
         mb(used),
         mb(budget),
+        step_bytes() >> 20,
         steps[0],
         steps[2],
         steps[4],
@@ -1940,19 +2061,19 @@ pub(crate) fn line(frames: f64) {
 }
 
 /// mac: by step's edge, the hand-outs standing now whose committed pages
-/// lie across it (blocks of over 32 MiB): with none, nothing the title was
-/// handed lies across that edge ([`within_step`]).
+/// lie across it (blocks larger than one step): with none, nothing the title
+/// was handed lies across that edge ([`within_step`]).
 static CROSSING: [AtomicU32; EDGES] = [const { AtomicU32::new(0) }; EDGES];
-/// The steps' edges there are counts for: an arena of 64 GiB.
-const EDGES: usize = 2048;
+/// The steps' edges there are counts for: an arena of 64 GiB even at 4 MiB steps.
+const EDGES: usize = 16384;
 
 /// The edges (by the step that begins at each) that `pages` pages from
 /// `page` lie across.
-fn edges_across(page: u32, pages: u32) -> std::ops::Range<usize> {
+fn edges_across(page: u32, pages: u32, step_pages: u32) -> std::ops::Range<usize> {
     if pages == 0 {
         return 0..0;
     }
-    (page / STEP_PAGES + 1) as usize..((page + pages - 1) / STEP_PAGES + 1) as usize
+    (page / step_pages + 1) as usize..((page + pages - 1) / step_pages + 1) as usize
 }
 
 /// mac: the window `[lo, hi)` the Metal backend would look for wraps in
@@ -1974,8 +2095,9 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     if size == 0 || at < base || at - base >= size {
         return (lo, hi);
     }
-    let total_steps = size / STEP;
-    let step = (at - base) / STEP;
+    let step_len = step_bytes();
+    let total_steps = size / step_len;
+    let step = (at - base) / step_len;
     let clean = |edge: usize| CROSSING.get(edge).is_some_and(|c| c.load(Relaxed) == 0);
     let mut lo_step = step;
     while lo_step > 0 && !clean(lo_step) {
@@ -1985,8 +2107,8 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     while hi_step < total_steps && !clean(hi_step) {
         hi_step += 1;
     }
-    let lo_bound = if lo_step == 0 || clean(lo_step) { lo.max(base + lo_step * STEP) } else { lo };
-    let hi_bound = if hi_step == total_steps || clean(hi_step) { hi.min(base + hi_step * STEP) } else { hi };
+    let lo_bound = if lo_step == 0 || clean(lo_step) { lo.max(base + lo_step * step_len) } else { lo };
+    let hi_bound = if hi_step == total_steps || clean(hi_step) { hi.min(base + hi_step * step_len) } else { hi };
     (lo_bound, hi_bound)
 }
 
@@ -1996,7 +2118,8 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
 /// the first 48 are said, with what the allocator handed out there.
 pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
     static SAID: AtomicUsize = AtomicUsize::new(0);
-    if ARENA[1].load(Relaxed) == 0 || run < STEP || SAID.fetch_add(1, Relaxed) >= 48 {
+    let step_len = step_bytes();
+    if ARENA[1].load(Relaxed) == 0 || run < step_len || SAID.fetch_add(1, Relaxed) >= 48 {
         return;
     }
     if !in_arena(at, 1) {
@@ -2004,7 +2127,8 @@ pub(crate) fn span_made(at: usize, len: usize, first: usize, run: usize) {
             at = format_args!("{at:#x}"),
             len = format_args!("{len:#x}"),
             run = format_args!("{first:#x}+{run:#x}"),
-            "streamed memory: a buffer of 32 MiB or more made over a run of wraps outside the arena"
+            "streamed memory: a buffer of {} MiB or more made over a run of wraps outside the arena",
+            step_len >> 20
         );
         return;
     }
@@ -2169,7 +2293,11 @@ fn commit_step(at: usize, len: usize, gpu: bool) -> bool {
             return false;
         }
     }
-    crate::metal::memory::wrap_step(at, len, !gpu);
+    if !gpu && defer_cpu_wrap_on() {
+        crate::metal::memory::defer_step(at, len);
+    } else {
+        crate::metal::memory::wrap_step(at, len, !gpu);
+    }
     add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
     true
 }
@@ -2237,8 +2365,10 @@ mod tests {
     /// An arena of 1 GiB at an address nothing is read at, its steps counted
     /// instead of committed, and a title whose counters are ours, with a
     /// budget of `budget` bytes and no lock.
-    fn arena(budget: u64) -> (&'static Title, usize) {
+    fn arena_with(budget: u64, step_bytes: usize, split_small: bool) -> (&'static Title, usize) {
         const BASE: usize = 0x70_0000_0000;
+        ACTIVE_STEP.store(step_bytes, Relaxed);
+        TEST_SPLIT_SMALL.store(if split_small { 2 } else { 1 }, Relaxed);
         let counters: &'static mut [u64; 3] = Box::leak(Box::new([0, budget, 0]));
         let starved: &'static mut u8 = Box::leak(Box::new(0));
         let at = counters.as_mut_ptr() as usize;
@@ -2262,6 +2392,10 @@ mod tests {
         STEPS_COMMITTED.store(0, Relaxed);
         STEPS_GONE.store(0, Relaxed);
         (title, BASE)
+    }
+
+    fn arena(budget: u64) -> (&'static Title, usize) {
+        arena_with(budget, STEP, false)
     }
 
     /// A resource map of the title's shape: the chunks' sizes, the virtual
@@ -2623,5 +2757,106 @@ mod tests {
         assert_eq!([0; 6].map(&mut round), [1, 2, 4, 8, 16, 16]);
         assert_eq!(round(ELASTIC_JUDGE_CUT), 0, "a cut that frees enough is followed by no hold");
         assert_eq!(round(0), 1, "and the holds start short again");
+    }
+
+    #[test]
+    fn parse_step_bytes_accepts_powers_of_two_in_range() {
+        assert_eq!(parse_step_bytes(None), 32 << 20);
+        assert_eq!(parse_step_bytes(Some("4")), 4 << 20);
+        assert_eq!(parse_step_bytes(Some(" 8 ")), 8 << 20);
+        assert_eq!(parse_step_bytes(Some("16")), 16 << 20);
+        assert_eq!(parse_step_bytes(Some("32")), 32 << 20);
+        assert_eq!(parse_step_bytes(Some("6")), 32 << 20);
+        assert_eq!(parse_step_bytes(Some("2")), 32 << 20);
+        assert_eq!(parse_step_bytes(Some("64")), 32 << 20);
+        assert_eq!(parse_step_bytes(Some("bad")), 32 << 20);
+    }
+
+    #[test]
+    fn split_small_and_finer_steps_let_streaming_steps_decommit() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        const STEP8: usize = 8 << 20;
+        let (title, base) = arena_with(128 << 20, STEP8, true);
+        let half = base + (512 << 20);
+        let end = base + (1 << 30);
+
+        // Allocate a 12 MiB GPU streaming block (crosses one 8 MiB step boundary: 2 steps)
+        // plus small 4 KiB slots and a 64 KiB block in both halves.
+        let mut big = map(&[10 << 20], &[12 << 20]);
+        let mut small = map(&[4096, 64 << 10], &[4096, 64 << 10]);
+        // SAFETY: maps of the title's shape, ours.
+        unsafe {
+            assert!(alloc_map_locked(big.as_mut_ptr(), Locked::of(title)).is_ok());
+            assert!(alloc_map_locked(small.as_mut_ptr(), Locked::of(title)).is_ok());
+        }
+
+        // Large blocks pack at the bottom of each half; small/64 KiB pack at the top.
+        let cpu_big = destination(&big, 0);
+        let gpu_big = destination(&big, 1);
+        let cpu_small_slot = destination(&small, 0);
+        let cpu_small_64k = destination(&small, 1);
+        let gpu_small_slot = destination(&small, 2);
+        let gpu_small_64k = destination(&small, 3);
+        assert_eq!(cpu_big, base);
+        assert_eq!(gpu_big, half);
+        assert!(cpu_small_slot >= half - STEP8 && cpu_small_slot < half);
+        assert!(cpu_small_64k >= half - STEP8 && cpu_small_64k < half);
+        assert!(gpu_small_slot >= end - STEP8 && gpu_small_slot < end);
+        assert!(gpu_small_64k >= end - STEP8 && gpu_small_64k < end);
+        assert!(in_gpu_half(gpu_small_slot) && !in_gpu_half(cpu_small_slot));
+
+        // 12 MiB GPU block crosses one 8 MiB step edge, so within_step leaves that edge open
+        // and clips at the outer 8 MiB step edges.
+        assert_eq!(within_step(half + 100, half - (4 << 20), half + (20 << 20)), (half, half + (20 << 20)));
+        assert_eq!(within_step(half + STEP8 + 100, half - (4 << 20), half + (24 << 20)), (half - (4 << 20), half + 2 * STEP8));
+
+        // 2 steps for 10 MiB CPU + 1 top CPU step + 2 steps for 12 MiB GPU + 1 top GPU step = 6 steps.
+        assert_eq!(STEPS_COMMITTED.load(Relaxed), 6);
+
+        // Free ONLY the large streaming map while small slots stay live:
+        // all 4 streaming steps must become empty and reapable!
+        // SAFETY: as above.
+        unsafe { free_map_locked(big.as_mut_ptr(), Locked::of(title)) };
+        assert_eq!(IDLE_STEPS.load(Relaxed), 4);
+        let future = Instant::now() + Duration::from_secs(10);
+        assert_eq!(state().as_mut().unwrap().reap(future), 4);
+        assert_eq!(STEPS_GONE.load(Relaxed), 4);
+        // After the crossing block is freed, within_step clips cleanly to 8 MiB again.
+        assert_eq!(within_step(half + 100, half - (4 << 20), half + (20 << 20)), (half, half + STEP8));
+
+        // Free the small allocations: remaining 2 top steps empty and reap cleanly, buddy coalesces.
+        // SAFETY: as above.
+        unsafe { free_map_locked(small.as_mut_ptr(), Locked::of(title)) };
+        assert_eq!(IDLE_STEPS.load(Relaxed), 2);
+        assert_eq!(state().as_mut().unwrap().reap(Instant::now() + Duration::from_secs(10)), 2);
+        assert_eq!((STEPS_GONE.load(Relaxed), IDLE_STEPS.load(Relaxed)), (6, 0));
+        assert_eq!(used(title), 0);
+        assert_eq!(BREACHES.load(Relaxed), 0);
+
+        *state() = None;
+        ARENA[1].store(0, Relaxed);
+        ACTIVE_STEP.store(STEP, Relaxed);
+        TEST_SPLIT_SMALL.store(1, Relaxed);
+    }
+
+    #[test]
+    fn buddy_take_high_coalesces_back_completely() {
+        let mut b = Buddy::new(1024);
+        let mut high = Vec::new();
+        let mut low = Vec::new();
+        for _ in 0..32 {
+            high.push(b.take_high(0).unwrap());
+            low.push(b.take(2).unwrap());
+        }
+        assert!(high.iter().all(|&p| p >= 992));
+        assert!(low.iter().all(|&p| p < 128));
+        for p in high {
+            b.give(p, 0);
+        }
+        for p in low {
+            b.give(p, 2);
+        }
+        // Entire 1024-page range coalesces back into one order-10 block at 0.
+        assert_eq!(b.take(10), Some(0));
     }
 }

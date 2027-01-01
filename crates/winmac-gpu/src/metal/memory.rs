@@ -1890,8 +1890,8 @@ pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
     wrap_range(m, at, len, 0, lazy && lazy_residency());
 }
 
-/// mac (`WINMAC_METAL_DEFER_LAZY=1`, [`wrap`]): registers a step of a large
-/// commit as unwired without creating a Metal buffer, keeping
+/// mac (`WINMAC_METAL_DEFER_LAZY=1`, [`wrap`], and `WINMAC_PAGER_DEFER_CPU_WRAP=1`, `crate::pager`): registers a
+/// step of a large commit, or a CPU-half pager step, as unwired without creating a Metal buffer, keeping
 /// untouched CPU-only steps out of `device.currentAllocatedSize`. If GPU work
 /// later references `[at, at + len)` (via `translate`, `translate_root_view`,
 /// or `pages::name_holding`), on-demand wrapping restores it without upgrading
