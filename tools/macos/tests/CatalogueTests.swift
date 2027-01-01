@@ -164,6 +164,27 @@ struct CatalogueTests {
             let wins = F10.wins(F10.read("frame_generation = \(word)\n"), over: Settings(), in: c)
             precondition(wins.map(\.chosen) == (chosen.map { [$0] } ?? []) && wins.allSatisfy { $0.asked == "MetalFX (default)" }, "\(word): \(wins)")
         }
+        // The multiplier saved in F10 is one for both makers of frames. AMD Redstone takes it over the launcher's own;
+        // MetalFX takes the launcher's. With a steady frame rate it decides nothing.
+        func multiplier(_ text: String, _ set: [String: String]) -> [String] {
+            var s = Settings()
+            for (key, value) in set { s.choose(key, value) }
+            return F10.wins(F10.read(text), over: s, in: c).filter { $0.key == "frame_generation_factor" }.map { "\($0.id) \($0.chosen), \($0.asked)" }
+        }
+        let maker = generatedFrames.id, metal = "WINMAC_METALFX_FG_FACTOR", redstone = redstonePictures.id
+        let two = "frame_generation_factor = 2x\n", three = "frame_generation_factor = 3x\n"
+        precondition(multiplier(two, [maker: "3", redstone: "3"]).map { $0.hasPrefix(redstone) } == [true])
+        precondition(multiplier(three, [maker: "3"]).map { $0.hasPrefix(redstone) } == [true])
+        precondition(multiplier(three, [maker: "3", redstone: "3"]).isEmpty, "the same on both sides")
+        precondition(multiplier("frame_generation_factor = default\n", [maker: "3", redstone: "3"]).isEmpty)
+        precondition(multiplier(three, [maker: "1"]).map { $0.hasPrefix(metal) } == [true])
+        precondition(multiplier(three, [maker: "1", metal: "2"]).isEmpty)
+        precondition(multiplier("frame_generation = Redstone\n" + three, [:]).map { $0.hasPrefix(redstone) } == [true], "the maker saved in F10")
+        precondition(multiplier(three, [maker: "0"]).isEmpty)
+        for made in ["1", "3"] {
+            precondition(multiplier(three, [maker: made, "WINMAC_METALFX_FG_TARGET": "60"]).isEmpty)
+            precondition(multiplier(three + "frame_generation_target = 60\n", [maker: made]).isEmpty)
+        }
         // The frame-rate limit is the title's own unless the launcher asks for one.
         var s = Settings()
         precondition(F10.wins(["frame_rate": "30"], over: s, in: c).isEmpty)

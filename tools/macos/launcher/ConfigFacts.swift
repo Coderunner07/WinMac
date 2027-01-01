@@ -117,6 +117,8 @@ enum F10 {
         Choice(key: "upscaler", target: upscaler.id, values: same(["temporal", "spatial", "bilinear"])),
         Choice(key: "frame_generation", target: "WINMAC_METALFX_FG", values: [("off", "0"), ("MetalFX", "1"), ("Redstone", "3")], yields: true),
         Choice(key: "frame_generation_factor", target: "WINMAC_METALFX_FG_FACTOR", values: [("2x", "2"), ("3x", "3"), ("4x", "4")], yields: true),
+        // The same choice counts for AMD Redstone, where it beats the launcher's own (`counts`).
+        Choice(key: "frame_generation_factor", target: redstonePictures.id, values: [("2x", "2"), ("3x", "3"), ("4x", "4")]),
         Choice(key: "frame_generation_target", target: "WINMAC_METALFX_FG_TARGET", values: [("off", "0"), ("60", "60"), ("80", "80"), ("120", "120")], yields: true),
         Choice(key: "frame_generation_cleanup", target: "WINMAC_METALFX_FG_CLEAN", values: onOff, yields: true),
         Choice(key: "present_filter", target: "WINMAC_METAL_PRESENT_FILTER", values: same(["nearest", "linear", "metalfx"])),
@@ -197,12 +199,29 @@ enum F10 {
         return out
     }
 
+    /// Whether a saved multiplier decides anything: each of its two switches belongs to one maker of frames, and a steady
+    /// frame rate decides in place of both.
+    private static func counts(_ target: String, _ saved: [String: String], _ settings: Settings, _ environment: [String: String]) -> Bool {
+        let factor = "WINMAC_METALFX_FG_FACTOR"
+        guard target == factor || target == redstonePictures.id else { return true }
+        func chosen(_ key: String) -> String? {
+            choices.first { $0.key == key }?.values.first { pair in
+                saved[key].map { pair.word.caseInsensitiveCompare($0) == .orderedSame || equal(pair.value, $0) } ?? false
+            }?.value
+        }
+        let rate = environment["WINMAC_METALFX_FG_TARGET"] ?? chosen("frame_generation_target") ?? "0"
+        let maker = settings.values[generatedFrames.id] ?? chosen("frame_generation") ?? (settings.redstoneByDefault ? "3" : "1")
+        guard rate == "0", maker == (target == factor ? "1" : "3") else { return false }
+        // With the switch of MetalFX set, the game leaves the saved multiplier alone.
+        return target == factor || environment[factor] == nil
+    }
+
     /// The saved choices that the game takes in place of these settings.
     static func wins(_ saved: [String: String], over settings: Settings, in catalogue: Catalogue) -> [F10Win] {
         guard !saved.isEmpty else { return [] }
         let environment = settings.environment
         return choices.compactMap { choice in
-            guard let raw = saved[choice.key], settings.blocked(choice.target) == nil,
+            guard let raw = saved[choice.key], settings.blocked(choice.target) == nil, counts(choice.target, saved, settings, environment),
                   let picked = choice.values.first(where: { $0.word.caseInsensitiveCompare(raw) == .orderedSame || equal($0.value, raw) })
             else { return nil }
             let own = environment[choice.target]
