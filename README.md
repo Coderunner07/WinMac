@@ -250,6 +250,14 @@ to limit extra sky light in rooms. Looking at a nearby wall can reduce the
 effect outdoors. Large windows can admit too much light. Unset it to restore
 the usual lighting.
 
+### Long frames while driving on a base M5
+
+**Applies to** Macs with few fast cores. Measured on Apple family 10, a base M5 MacBook Air (4 fast cores, 16 GB) only.
+
+While the city streams in, the game's job threads take the fast cores, and the threads every frame passes through wait for one. `WINMAC_THREAD_ORDER=1` runs the job threads below them. It is off by default. In drives through the city at the same scene load, 0.3 to 0.4 % of the frames took over 60 ms instead of 6 to 12 %, and the mean frame took 38 ms instead of 41 to 45. Standing still it made no clear difference there. Sound kept its full rate.
+
+An M4 Max with many fast cores gained nothing clear. On an M1 Pro the game froze once in its one run with the switch on; whether the switch caused it is not known. Set it back to `0` if that happens.
+
 ### Uneven motion with MetalFX frame generation at low frame rates
 
 **Applies to Apple family 7, measured on M1 Max only.** On the built-in 120 Hz screen at about 16 rendered FPS, try `WINMAC_METALFX_FG_SPACING=1` (#197). In a stationary scene the generated image appeared closer to halfway between the rendered images. Rendered FPS stayed near 16. The longer hold can increase input latency and make interpolation artifacts easier to see. Set it back to `0` if that happens. See [frame pacing diagnostics](docs/tuning.md#metal-frame-pacing-diagnostics) to check both display gaps.
