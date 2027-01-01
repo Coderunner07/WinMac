@@ -24,7 +24,7 @@ static u64 fg_maker(void)
     if (stands == RS_IS_REFUSED) return atomic_load(&rs_lacks_size) ? FG_REDSTONE_LACKS_SIZE : FG_REDSTONE_CANNOT;
     if (stands == RS_IS_RESTING) return FG_REDSTONE_RESTS;
     if (stands == RS_IS_GIVEN_UP) return FG_REDSTONE_GIVEN_UP;
-    const u64 last = fg_shown_head ? fg_shown_ts[(fg_shown_head - 1) & 63] : 0;
+    const u64 last = fg_shown_head ? fg_shown_ts[(fg_shown_head - 1) & (FG_SHOWN_TS - 1)] : 0;
     if (!last || now_ns() - last > 2000000000ull) return FG_NOT_NOW;
     if (stands == RS_IS_AT_IT) return atomic_load(&rs_by_neural) ? FG_BY_REDSTONE_NEURAL : FG_BY_REDSTONE;
     return atomic_load(&rs_missing) ? FG_REDSTONE_MISSING : FG_BY_METALFX;
