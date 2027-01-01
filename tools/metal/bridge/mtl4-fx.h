@@ -824,7 +824,7 @@ static BOOL fg_project_encode_mtl4(
     return YES;
 }
 
-enum { PICK_PAIRS = 10, PICK_SKIP = 3, PICK_SOON = 20, PICK_REST = 900, PICK_SLOW = 15, PICK_AGAIN = 1500 };
+enum { PICK_PAIRS = 10, PICK_SKIP = 3, PICK_SOON = 20, PICK_REST = 900, PICK_SLOW = 15, PICK_AGAIN = 1500, PICK_LATE = 45, PICK_LONG = 3600 };
 typedef struct {
     int half;
     unsigned turn;
@@ -833,7 +833,7 @@ typedef struct {
     double fixed, kept;
     double interval;
     int soon;
-    int slow, looks, look;
+    int slow, late, looks, look, vain;
     unsigned long w, h;
 } SpacingPick;
 
@@ -843,7 +843,7 @@ static void spacing_turn(SpacingPick *h, int half, int rest)
     h->turn++;
     h->seen = h->n = 0;
     h->sum = h->kept = 0;
-    h->look = h->slow = 0;
+    h->look = h->slow = h->late = 0;
     if (rest) h->rest = rest;
 }
 
@@ -872,9 +872,16 @@ static int spacing_pick(SpacingPick *h, double interval, double gpu)
     h->sum = 0;
     h->n = 0;
     if (h->look) {
+        int late = h->look == 2;
         h->look = 0;
-        if (interval < 0.94 * h->interval) h->rest = PICK_REST;
-        else {
+        if (interval < (late ? 0.92 : 0.94) * h->interval) {
+            h->rest = late ? PICK_LONG : PICK_REST;
+            h->vain = 0;
+        } else {
+            if (late) {
+                h->looks = PICK_AGAIN << h->vain;
+                if (h->vain < 3) h->vain++;
+            }
             double kept = h->kept;
             spacing_turn(h, 1, 0);
             h->kept = kept;
@@ -892,14 +899,16 @@ static int spacing_pick(SpacingPick *h, double interval, double gpu)
     } else {
         h->soon = 0;
         h->slow = gpu > 0 && gpu < 0.85 * interval ? h->slow + 1 : 0;
-        if (h->slow >= PICK_SLOW && !h->looks) {
+        h->late = interval >= 0.046 ? h->late + 1 : 0;
+        if ((h->slow >= PICK_SLOW || h->late >= PICK_LATE) && !h->looks) {
+            int look = h->slow >= PICK_SLOW ? 1 : 2;
             double kept = h->kept;
             h->interval = interval;
             h->slow = 0;
             h->looks = PICK_AGAIN;
             spacing_turn(h, 0, 0);
             h->kept = kept;
-            h->look = 1;
+            h->look = look;
         }
     }
     return h->half;
