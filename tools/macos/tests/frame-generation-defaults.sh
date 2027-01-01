@@ -34,11 +34,8 @@ test "$(redstone)" = "$root|"
 test "$(cat "$dir/fg")" = '1//1/'
 test "$(redstone WINMAC_REDSTONE_FG=1 WINMAC_WINE_ARM64=1)" = "$root|" # no GPU family known here
 # With a GPU family: allowed whether or not Redstone was chosen, for F10 can choose it later. Only from family 9, under ARM64 Wine.
-mkdir -p "$dir/a/b" "$dir/target/metal"
-cp "$dir/play-main-mac.sh" "$dir/winmac.sh" "$dir/a/b/"
-mkdir -p "$dir/a/b/../../target/metal"
 family() { printf '#!/bin/sh\necho %s\n' "$1" > "$dir/target/metal/gpu-family"; chmod +x "$dir/target/metal/gpu-family"; }
-placed() { env -i PATH="$PATH" WINMAC_GPU=metal RAYS=0 HOME="$dir/home" RS_SAID="$dir/said" "$@" sh "$dir/a/b/play-main-mac.sh" test.exe > /dev/null 2>&1; cat "$dir/said"; }
+placed() { env -i PATH="$PATH" WINMAC_GPU=metal RAYS=0 HOME="$dir/home" RS_SAID="$dir/said" "$@" sh "$dir/tools/macos/play-main-mac.sh" test.exe > /dev/null 2>&1; cat "$dir/said"; }
 family 1010
 test "$(placed WINMAC_WINE_ARM64=1)" = "$root|1"
 test "$(placed WINMAC_WINE_ARM64=1 WINMAC_REDSTONE_FG=1)" = "$root|1"
