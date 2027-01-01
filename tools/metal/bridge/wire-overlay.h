@@ -198,6 +198,73 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    v = blend_wire(v, float3(a.color), a.dark, a.knee, c);\n"
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
     "}\n"
+    "// Fast steady-frame path (a.shift == 0, WINMAC_WIRE_OVERLAY_STEADY_2X2): one thread checks a 2x2 quad with a\n"
+    "// single cov.gather(), returning immediately for empty quads while staying bit-exact with wire_resolve.\n"
+    "static inline uint pack_rgb9e5_fast(float3 v) {\n"
+    "    float3 c = clamp(select(float3(0.0f), v, isfinite(v)), float3(0.0f), float3(65408.0f));\n"
+    "    float max_c = max(c.r, max(c.g, c.b));\n"
+    "    int exp_shared = max(-16, (max_c > 0.0f) ? int(floor(log2(max_c))) : -16) + 16;\n"
+    "    float inv_denom = exp2(float(24 - exp_shared));\n"
+    "    int max_m = int(floor(max_c * inv_denom + 0.5f));\n"
+    "    if (max_m == 512) { inv_denom *= 0.5f; exp_shared += 1; }\n"
+    "    uint3 q = min(uint3(511u), uint3(floor(c * inv_denom + 0.5f)));\n"
+    "    return q.r | (q.g << 9u) | (q.b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);\n"
+    "}\n"
+    "static inline float covered_steady_px(float cov_v, texture2d<float, access::read> wire, constant P &a, uint2 p) {\n"
+    "    float c = saturate(cov_v * a.gain);\n"
+    "    if (c <= 0.0f) return 0.0f;\n"
+    "    float near = max(0.0f, wire.read(p).r);\n"
+    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
+    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    float scene = a.reversed ? 0.0f : 1.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        float d = a.depth.read(uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi)));\n"
+    "        scene = a.reversed ? max(scene, d) : min(scene, d);\n"
+    "    }\n"
+    "    return (a.reversed ? near * a.k < scene : 1.0f - near > scene + a.k) ? 0.0f : c;\n"
+    "}\n"
+    "kernel void wire_resolve_steady(texture2d<half, access::sample> cov [[texture(0)]],\n"
+    "    texture2d<float, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 g [[thread_position_in_grid]]) {\n"
+    "    uint2 p0 = g * 2u;\n"
+    "    if (p0.x >= a.size.x || p0.y >= a.size.y) return;\n"
+    "    constexpr sampler ns(coord::pixel, filter::nearest, address::clamp_to_edge);\n"
+    "    half4 cv = cov.gather(ns, float2(p0) + 1.0f);\n"
+    "    if (!any(cv > 0.0h)) return;\n"
+    "    half vals[4] = { cv.w, cv.z, cv.x, cv.y };\n"
+    "    for (uint q = 0u; q < 4u; q++) {\n"
+    "        if (!(vals[q] > 0.0h)) continue;\n"
+    "        uint2 p = p0 + uint2(q & 1u, q >> 1u);\n"
+    "        if (p.x >= a.size.x || p.y >= a.size.y) continue;\n"
+    "        float c = covered_steady_px(float(vals[q]), wire, a, p);\n"
+    "        if (c <= 0.0f) continue;\n"
+    "        float4 v = dst.read(p);\n"
+    "        v.rgb = blend_wire(v.rgb, float3(a.color), a.dark, c);\n"
+    "        dst.write(v, p);\n"
+    "    }\n"
+    "}\n"
+    "kernel void wire_resolve_rgb9e5_steady(texture2d<half, access::sample> cov [[texture(0)]],\n"
+    "    texture2d<uint, access::read_write> dst [[texture(1)]],\n"
+    "    texture2d<float, access::read> wire [[texture(2)]], constant P &a [[buffer(0)]],\n"
+    "    uint2 g [[thread_position_in_grid]]) {\n"
+    "    uint2 p0 = g * 2u;\n"
+    "    if (p0.x >= a.size.x || p0.y >= a.size.y) return;\n"
+    "    constexpr sampler ns(coord::pixel, filter::nearest, address::clamp_to_edge);\n"
+    "    half4 cv = cov.gather(ns, float2(p0) + 1.0f);\n"
+    "    if (!any(cv > 0.0h)) return;\n"
+    "    half vals[4] = { cv.w, cv.z, cv.x, cv.y };\n"
+    "    for (uint q = 0u; q < 4u; q++) {\n"
+    "        if (!(vals[q] > 0.0h)) continue;\n"
+    "        uint2 p = p0 + uint2(q & 1u, q >> 1u);\n"
+    "        if (p.x >= a.size.x || p.y >= a.size.y) continue;\n"
+    "        float c = covered_steady_px(float(vals[q]), wire, a, p);\n"
+    "        if (c <= 0.0f) continue;\n"
+    "        float3 v = unpack_rgb9e5(dst.read(p).r);\n"
+    "        v = blend_wire(v, float3(a.color), a.dark, c);\n"
+    "        dst.write(uint4(pack_rgb9e5_fast(v), 0u, 0u, 0u), p);\n"
+    "    }\n"
+    "}\n"
     // K_RAIN_RESOLVE: the layer of the raindrops (rain_layer.rs; colour to add, and in the alpha how much of the picture
     // they let through) over the output. Output pixel p is at (p + 0.5) * scale + jitter in it, read between its pixels.
     // The title makes splashes only up to `edge` metres from the camera and stops there in a line; with edge > 0 what is
@@ -295,20 +362,21 @@ static struct rain_resolve_params rain_resolve_args(const u64 *o)
 
 static id<MTLComputePipelineState> over_pipeline(int rain, int packed)
 {
-    static id<MTLComputePipelineState> pipelines[4];
+    static id<MTLComputePipelineState> pipelines[6];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_RESOLVE_SOURCE) options:nil error:&e];
-        NSString *names[4] = { @"wire_resolve", @"wire_resolve_rgb9e5", @"rain_resolve", @"rain_resolve_rgb9e5" };
-        for (int i = 0; i < 4; i++) {
+        NSString *names[6] = { @"wire_resolve", @"wire_resolve_rgb9e5", @"rain_resolve", @"rain_resolve_rgb9e5",
+                               @"wire_resolve_steady", @"wire_resolve_rgb9e5_steady" };
+        for (int i = 0; i < 6; i++) {
             id<MTLFunction> f = [lib newFunctionWithName:names[i]];
             if (f) pipelines[i] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pipelines[i]) fprintf(stderr, "winmac_metal: wire overlay resolve (%s): %s\n",
                 names[i].UTF8String, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pipelines[(rain ? 2 : 0) + (packed ? 1 : 0)];
+    return pipelines[(rain == 2 ? 4 : rain ? 2 : 0) + (packed ? 1 : 0)];
 }
 
 static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
@@ -316,20 +384,52 @@ static id<MTLComputePipelineState> wire_resolve_pipeline(int packed)
     return over_pipeline(0, packed);
 }
 
+static id<MTLComputePipelineState> wire_resolve_steady_pipeline(int packed)
+{
+    return over_pipeline(2, packed);
+}
+
+// WINMAC_WIRE_OVERLAY_STEADY_2X2: 2x2 cov.gather() fast path when shift == 0.
+// Enabled by default on Apple family 9 (measured on Apple M3 Pro only); preserve previous 1x1 path
+// on other GPU families until validated.
+static int wire_resolve_steady_enabled(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_WIRE_OVERLAY_STEADY_2X2");
+        enabled = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family == 1009 ? 1 : 0);
+    });
+    return enabled;
+}
+
 // Encodes K_WIRE_RESOLVE's operands `o` on `compute`; 1 when dispatched.
 static int wire_resolve(id<MTLComputeCommandEncoder> compute, id<MTLTexture> cov, id<MTLTexture> wire, id<MTLTexture> dst, const u64 *o)
 {
     if (!cov || !wire || !dst) return 0;
-    id<MTLComputePipelineState> pipeline = wire_resolve_pipeline(dst.pixelFormat == MTLPixelFormatR32Uint);
-    if (!pipeline) return 0;
     struct wire_resolve_params wp = wire_resolve_args(o);
+    int packed = dst.pixelFormat == MTLPixelFormatR32Uint;
+    int steady = wire_resolve_steady_enabled() && wp.shift[0] == 0.0f && wp.shift[1] == 0.0f;
+    id<MTLComputePipelineState> pipeline = steady ? wire_resolve_steady_pipeline(packed) : nil;
+    if (!pipeline) {
+        steady = 0;
+        pipeline = wire_resolve_pipeline(packed);
+    }
+    if (!pipeline) return 0;
     [compute setComputePipelineState:pipeline];
     [compute setTexture:cov atIndex:0];
     [compute setTexture:dst atIndex:1];
     [compute setTexture:wire atIndex:2];
     [compute setBytes:&wp length:sizeof(wp) atIndex:0];
-    [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    if (steady) {
+        NSUInteger qw = (wp.size[0] + 1) / 2, qh = (wp.size[1] + 1) / 2;
+        NSUInteger side = pipeline.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8;
+        [compute dispatchThreadgroups:MTLSizeMake((qw + side - 1) / side, (qh + side - 1) / side, 1)
+                threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
+    } else {
+        [compute dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    }
     [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
     return 1;
 }
