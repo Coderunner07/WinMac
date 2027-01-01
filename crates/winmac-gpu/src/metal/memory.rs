@@ -372,6 +372,88 @@ static WRAP_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// resolved addresses or root-view spans could change).
 static MOVE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Ring buffer of recently removed wrap/span instance IDs, letting per-thread
+/// descriptor buffer caches (`WINMAC_METAL_BUFFER_CACHE_SELECTIVE=1`) prune only
+/// entries referencing gone wraps instead of clearing the whole cache on every
+/// streaming unmap.
+const GONE_RING_LEN: usize = 512;
+
+struct GoneWrapRing {
+    seq: u64,
+    ids: [u64; GONE_RING_LEN],
+}
+
+static UNMAP_SEQ: AtomicU64 = AtomicU64::new(1);
+static GONE_WRAPS: Mutex<GoneWrapRing> = Mutex::new(GoneWrapRing { seq: 1, ids: [0; GONE_RING_LEN] });
+/// Epoch bumped for non-unmap [`MOVE_EPOCH`] events (canonical owned-span
+/// creation or a new wrap landing adjacent to an already-touched wrap) that
+/// cannot be expressed as a single removed `wrap_id` in [`GONE_WRAPS`].
+static BUFFER_INVAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Epoch bumped whenever a canonical owned span is added or a new wrap lands
+/// adjacent to an already-touched wrap (forcing a full selective buffer-cache
+/// clear, matching [`MOVE_EPOCH`] for non-unmap invalidations).
+#[inline]
+pub(crate) fn buffer_inval_epoch() -> u64 {
+    BUFFER_INVAL_EPOCH.load(Ordering::Acquire)
+}
+
+/// Sequence number incremented each time wraps or spans are removed.
+#[inline]
+pub(crate) fn unmap_seq() -> u64 {
+    UNMAP_SEQ.load(Ordering::Acquire)
+}
+
+/// Records `wids` into the gone-wrap ring buffer and advances [`UNMAP_SEQ`]
+/// when `WINMAC_METAL_BUFFER_CACHE_SELECTIVE=1` is active (no-op by default).
+pub(crate) fn record_gone_wraps(wids: &[u64]) {
+    if wids.is_empty() || !crate::descriptor::metal::buffer_cache_selective_on() {
+        return;
+    }
+    record_gone_wraps_always(wids);
+}
+
+#[cfg(test)]
+pub(crate) fn record_gone_wraps_for_test(wids: &[u64]) {
+    record_gone_wraps_always(wids);
+}
+
+fn record_gone_wraps_always(wids: &[u64]) {
+    if wids.is_empty() {
+        return;
+    }
+    let mut ring = GONE_WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+    for &wid in wids {
+        if wid == 0 {
+            continue;
+        }
+        let idx = (ring.seq as usize) & (GONE_RING_LEN - 1);
+        ring.ids[idx] = wid;
+        ring.seq = ring.seq.wrapping_add(1);
+    }
+    UNMAP_SEQ.store(ring.seq, Ordering::Release);
+}
+
+/// Appends every wrap ID removed since `since` into `out` and returns the new
+/// sequence number, or `None` if more than [`GONE_RING_LEN`] wraps were removed
+/// (caller should fall back to a full clear).
+pub(crate) fn gone_wraps_since(since: u64, out: &mut Vec<u64>) -> Option<u64> {
+    out.clear();
+    let ring = GONE_WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let delta = ring.seq.wrapping_sub(since);
+    if delta == 0 {
+        return Some(ring.seq);
+    }
+    if delta > GONE_RING_LEN as u64 {
+        return None;
+    }
+    for step in 0..delta {
+        let s = since.wrapping_add(step);
+        out.push(ring.ids[(s as usize) & (GONE_RING_LEN - 1)]);
+    }
+    Some(ring.seq)
+}
+
 /// Incremented each time a new wrap is added.
 pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)
@@ -782,6 +864,7 @@ fn span_for_root_view(
                 if is_owned_canon {
                     sync_owned_index_from_spans(&spans);
                     OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    BUFFER_INVAL_EPOCH.fetch_add(1, Ordering::AcqRel);
                     MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
                 Some((p, false))
@@ -1270,6 +1353,7 @@ pub(crate) fn drain_subsumed_wraps() -> bool {
     };
     let (views, deferred_slots, any_forgotten) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        record_gone_wraps(&ids);
         crate::descriptor::metal::wrap_gone_batch(&ids, crate::descriptor::metal::ForgetMode::DeferUntilComplete)
     };
     if !deferred_slots.is_empty() {
@@ -1700,6 +1784,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bo
                 if is_owned_canon {
                     sync_owned_index_from_spans(&spans);
                     OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    BUFFER_INVAL_EPOCH.fetch_add(1, Ordering::AcqRel);
                     MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
                 None
@@ -1818,6 +1903,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
+            BUFFER_INVAL_EPOCH.fetch_add(1, Ordering::AcqRel);
             MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
         }
         WRAPS_MADE[4][0].fetch_add(1, Ordering::Relaxed);
@@ -1986,6 +2072,7 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
                 WRAP_EPOCH.fetch_add(1, Ordering::Release);
                 if adj_touched {
+                    BUFFER_INVAL_EPOCH.fetch_add(1, Ordering::AcqRel);
                     MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
                 WRAPS_MADE[who][0].fetch_add(1, Ordering::Relaxed);
@@ -2211,6 +2298,36 @@ fn note_miss() {
 /// the lookup).
 pub(crate) fn pin(handle: super::Handle) {
     collect(handle);
+}
+
+/// Returns whether the current thread is inside [`collecting`] / [`collecting_into`].
+#[inline]
+pub(crate) fn is_collecting() -> bool {
+    SINK.with(|s| s.borrow().is_some())
+}
+
+/// Pins a batch of buffer wrap handles under a single `SINK` borrow and at most
+/// one `PIN_STATE` lock acquisition.
+pub(crate) fn pin_batch(handles: &[super::Handle]) {
+    if handles.is_empty() {
+        return;
+    }
+    SINK.with(|s| {
+        let mut guard = s.borrow_mut();
+        let Some(pins) = guard.as_mut() else {
+            return;
+        };
+        let mut state_guard = None;
+        for &handle in handles {
+            if handle != 0 && pins.handles.insert(handle) {
+                let state = state_guard.get_or_insert_with(|| {
+                    PIN_STATE.lock().unwrap_or_else(|e| e.into_inner())
+                });
+                let state = state.get_or_insert_with(PinState::default);
+                *state.counts.entry(handle).or_default() += 1;
+            }
+        }
+    });
 }
 
 fn collect(handle: super::Handle) {
@@ -3018,6 +3135,7 @@ fn evict_cold_owned_spans(frame: u64) {
         let max_len = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
         SPAN_MAX.store(max_len, Ordering::Release);
         drop(spans);
+        record_gone_wraps(&gone_wids);
         let (v, slots, _) = crate::descriptor::metal::wrap_gone_batch(
             &gone_wids,
             crate::descriptor::metal::ForgetMode::DeferUntilComplete,
@@ -3242,6 +3360,7 @@ fn evict_cold_unexposed_wraps(frame: u64) {
         let exposed2 = super::pages::exposed_or_covered_ids(&recheck_pids);
         let pinned2 = crate::descriptor::metal::live_uses_in_batch(&recheck_wids);
         let pinned_handles2 = pinned_handles_in_batch(&recheck_handles);
+        let mut gone_wids = Vec::new();
         for (start, len, wid) in still_ok {
             let Some(w) = map.get(&start) else { continue };
             if w.id.is_some_and(|id| exposed2.contains(&id))
@@ -3275,11 +3394,13 @@ fn evict_cold_unexposed_wraps(frame: u64) {
                 pass_lazy += 1;
             }
             pass_bytes = pass_bytes.saturating_add(len as u64);
+            gone_wids.push(w.wrap_id);
             retired_handles.push(w.handle);
         }
         if retired_handles.is_empty() {
             return;
         }
+        record_gone_wraps(&gone_wids);
         WRAPPED.fetch_sub(pass_bytes, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -3439,6 +3560,7 @@ fn insert_unwired_wrap(m: &super::Metal, at: usize, len: usize, need_s: usize, n
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
                 WRAP_EPOCH.fetch_add(1, Ordering::Release);
                 if adj_touched {
+                    BUFFER_INVAL_EPOCH.fetch_add(1, Ordering::AcqRel);
                     MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
                 WRAPS_MADE[0][0].fetch_add(1, Ordering::Relaxed);
@@ -3640,6 +3762,12 @@ pub(crate) fn retry_covered_unwired_if_needed(start: u64, len: u64) {
         return;
     }
     let _ = ensure_unwired_for_pages(start, len);
+}
+
+/// Whether a covered range still waits for its buffer: a lookup that would skip `pages::name_holding` must not then.
+#[inline]
+pub(crate) fn covered_retry_pending() -> bool {
+    UNWIRED_COVERED_RETRY_LEN.load(Ordering::Acquire) != 0
 }
 
 pub(crate) fn note_covered_unwired_retry_needed(start: u64, len: u64) {
@@ -3946,6 +4074,7 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         }
     }
     if !gone_wids.is_empty() {
+        record_gone_wraps(&gone_wids);
         let (views, deferred_slots, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(
             &gone_wids,
             crate::descriptor::metal::ForgetMode::DeferUntilComplete,

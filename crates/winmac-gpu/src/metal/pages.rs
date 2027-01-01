@@ -372,6 +372,18 @@ pub(crate) fn any_page_covered(start: u64, len: u64) -> bool {
     false
 }
 
+/// Incremented whenever any covered page transitions from covered to uncovered.
+/// Lets cached buffer descriptors skip redundant `name_holding` bitmap scans
+/// while their pages remain covered.
+static UNCOVER_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Epoch bumped whenever any page becomes uncovered (`buffer_released` or
+/// `cover(..., -1)`).
+#[inline]
+pub(crate) fn uncover_epoch() -> u64 {
+    UNCOVER_EPOCH.load(Ordering::Acquire)
+}
+
 static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     level1: Vec::new(),
     blocks: Vec::new(),
@@ -523,6 +535,7 @@ impl Owners {
     }
 
     fn cover_with(&mut self, start: u64, len: u64, delta: i32, gpu_patch: bool) {
+        let mut any_uncovered = false;
         for (page, _) in pages(start, len) {
             let Some(entry) = self.entry(page, delta > 0) else { continue };
             let count = &mut self.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
@@ -537,6 +550,7 @@ impl Owners {
                     bits[p >> 6].fetch_or(mask, Ordering::Release);
                 } else {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
+                    any_uncovered = true;
                 }
                 let named = self.named(entry);
                 if let Some((id, _)) = named
@@ -575,6 +589,9 @@ impl Owners {
                     }
                 }
             }
+        }
+        if any_uncovered {
+            UNCOVER_EPOCH.fetch_add(1, Ordering::Release);
         }
     }
 
