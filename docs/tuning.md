@@ -300,6 +300,12 @@ A size that is not 16:9 (640..=7680 by 360..=4320, `crates/winmac-ultrawide`) su
 | MacBook Pro 16" (M1 Pro and later) | 3456x2234 | 1728x1117 | 1728x1080 (3456x2160) | 1920x1200, 1728x1080 |
 | iMac 24" (M1, M3, M4) | 4480x2520 | 2240x1260 | 2240x1260, no notch | the title's own 1920x1080 |
 
+On a 16-inch MacBook Pro (Apple family 10, measured on M5 Max only), **3456 × 2160** with **Retina resolution** and **Fit** left four pixels above and below the picture in a 3456 × 2168 full-screen drawable.
+
+The picker offers **3456 × 2160** on Series X and with the PS5 Pro look. Switching to Series S resets that size to the game default. If you import a Series S profile that already uses it, changing other settings keeps your output size. For ultrawide screens it has **2560 × 1080** (21:9, both profiles) and **3440 × 1440** (21:9, Series X).
+
+For a 2304 × 1440 render at that output, choose **Series X**, **3456 × 2160** and **Render quality → Quality** in **Settings → Picture** (`WINMAC_CONSOLE=series-x WINMAC_OUTPUT=3456x2160 WINMAC_UPSCALER_MODE=quality`). With FSR 4 Lite or MetalFX temporal, Series X caps the render height at 1440. An explicit `WINMAC_RENDER_SIZE` or `WINMAC_RENDER_SCALE` takes precedence.
+
 Another "looks like" size moves the drawable with it (1710x1112 on the 13-inch Air gives 1710x1074 below the camera); a 16:10 output then leaves at most a few pixels of bar. Measured on a 16 GB M5 MacBook Air 13" at 1710x1112: `WINMAC_OUTPUT=1470x918`, full screen, `WINMAC_METAL_RETINA=0`, drew 1710x1074 with 3-pixel bars above and below (`tools/macos/tests/picture-viewport.sh` holds every row). An external display is fitted the same way, in the output's shape.
 
 **`WINMAC_SERIES_S_POOLS=fit`** *(default off; Series S profile)*: at a size the title does not have itself, the Series S profile gets the Series X profile's two render pools, 2199 MB for render targets and 710 MB of pages, instead of its own 1277 and 297. That is about 1.3 GB more, also at 1728x1080 or 1470x918, whose output is smaller than 1920x1080. `fit` grows Series S's own pools with the output or with the menus' picture, whichever grows more, and an eighth on top: 1597 and 371 MB at 16:10 up to 1920x1200, about 0.9 GB less than without. At 2560x1440 and up almost nothing changes, and with `WINMAC_RENDER_SCALE` or `WINMAC_RENDER_SIZE` set nothing does. The sizes are worked out, not tried on any Apple family: a pool that is too small stops the title at the start or in its first minutes (`0x80000003`); then leave the switch off.

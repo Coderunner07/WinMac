@@ -316,6 +316,10 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
 
+### Full-width 16:10 output on a 16-inch MacBook Pro
+
+**Measured on Apple family 10 (M5 Max) only.** In **Settings → Picture**, choose **Series X** to unlock **3456 × 2160**. [Render quality](docs/tuning.md#output-size-winmac_output) stays at your chosen setting.
+
 ### Capturing consecutive freezes (#535)
 
 With `WINMAC_METAL_HITCH_MS` enabled on any Apple family, a second freeze can now produce

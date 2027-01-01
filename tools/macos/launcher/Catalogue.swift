@@ -169,7 +169,11 @@ extension Settings {
 
     mutating func choose(_ key: String, _ value: String?) {
         guard Self.optionKeys.contains(key) else { extra[key] = value; return }
+        // A size from an imported profile that the console profile does not offer stays as it is while other settings
+        // change. One that was offered and no longer is goes.
+        let imported = values["WINMAC_OUTPUT"].map { !supportsOutput($0) } ?? false
         if PadOptions.keys.contains(key) { selectPad(key, value) } else { values[key] = value }
+        if imported && key != "WINMAC_OUTPUT" { return }
         if let size = values["WINMAC_OUTPUT"], !supportsOutput(size) { values["WINMAC_OUTPUT"] = nil }
     }
 

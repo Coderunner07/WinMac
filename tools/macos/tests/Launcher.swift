@@ -778,6 +778,16 @@ struct LauncherTests {
         let outputs = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices
         precondition(outputs.first { $0.0 == "2560x1080" }?.1 == "2560 × 1080 (21:9)" && outputs.first { $0.0 == "3440x1440" }?.1 == "3440 × 1440 (21:9)")
         precondition(Settings().supportsOutput("2560x1080") && !Settings().supportsOutput("3440x1440") && sx.supportsOutput("3440x1440"))
+        // 3456 × 2160, the 16:10 of a 16-inch MacBook Pro, is a Series X size. Render quality stays what it was.
+        precondition(outputs.first { $0.0 == "3456x2160" }?.1 == "3456 × 2160 (16:10)")
+        precondition(!Settings().supportsOutput("3456x2160") && sx.supportsOutput("3456x2160"))
+        var large = Settings(exe: exe.path, folder: temp.path)
+        large.values["WINMAC_CONSOLE"] = "series-x"; large.values["WINMAC_OUTPUT"] = "3456x2160"
+        precondition(large.environment[renderQuality.id] == nil && large.environment["WINMAC_RENDER_SIZE"] == nil)
+        large.values[renderQuality.id] = "quality"
+        let largeEnv = large.process(root: repo).environment!
+        precondition(largeEnv["WINMAC_OUTPUT"] == "3456x2160" && largeEnv[renderQuality.id] == "quality")
+        precondition(large.command.contains("WINMAC_OUTPUT='3456x2160'"))
         // The PS5 Pro look is Series X and its switch, offered from 24 GB of memory up. Leaving it puts everything back.
         let look = Settings.proLook
         for offered in [true, false] {

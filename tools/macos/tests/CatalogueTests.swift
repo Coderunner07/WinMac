@@ -13,14 +13,14 @@ struct CatalogueTests {
         facts(c)
         switchesReachTheGame(c)
         optionsReachTheGame()
-        everySwitchWorks(c)
+        try everySwitchWorks(c)
         try choicesInTheGame(c)
         hdrAdvice(c)
         print("Catalogue: \(c.switches.count) switches, \(c.chips.chips.count) chips, settings tabs and goals passed")
     }
 
     /// All switches changes each switch right in its list: a value chosen there reaches the game, or the row says why not.
-    static func everySwitchWorks(_ c: Catalogue) {
+    static func everySwitchWorks(_ c: Catalogue) throws {
         // These become other switches on the way (Settings.environment), or are set by the launcher itself.
         let turnedInto = [upscaler.id: "WINMAC_FSR4", wineRuntime.id: "WINMAC_WINE_ARM64"]
         let automatic: Set = ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE", "WINMAC_WINE_ARM64",
@@ -52,14 +52,41 @@ struct CatalogueTests {
             }
         }
         precondition(reasons.contains("Works when Lighting is set to Compute rays.") && reasons.contains("Turn on Native DualSense input."), "\(reasons)")
-        var s = Settings()
-        s.choose("WINMAC_OUTPUT", "3840x2160")
-        precondition(s.chosen("WINMAC_OUTPUT") == nil, "Series S does not have this size")
-        s.choose("WINMAC_CONSOLE", "series-x")
-        s.choose("WINMAC_OUTPUT", "3840x2160")
-        precondition(s.chosen("WINMAC_OUTPUT") == "3840x2160")
-        s.choose("WINMAC_CONSOLE", nil)
-        precondition(s.chosen("WINMAC_OUTPUT") == nil, "and it goes when Series X does")
+        for size in ["2560x1440", "3440x1440", "3456x2160", "3840x2160"] {
+            var s = Settings()
+            s.choose("WINMAC_OUTPUT", size)
+            precondition(s.chosen("WINMAC_OUTPUT") == nil, "Series S does not have this size")
+            s.choose("WINMAC_CONSOLE", "series-x")
+            s.choose("WINMAC_OUTPUT", size)
+            precondition(s.chosen("WINMAC_OUTPUT") == size)
+            s.choose("WINMAC_CONSOLE", nil)
+            precondition(s.chosen("WINMAC_OUTPUT") == nil, "and it goes when Series X does")
+            s.choose("WINMAC_CONSOLE", "ps5-pro")
+            s.choose("WINMAC_OUTPUT", size)
+            s.choose("WINMAC_CONSOLE", nil)
+            precondition(s.chosen("WINMAC_OUTPUT") == nil, "the same with the PS5 Pro look")
+        }
+        var wide = Settings()
+        wide.choose("WINMAC_CONSOLE", "series-x")
+        wide.choose("WINMAC_OUTPUT", "2304x1440")
+        wide.choose("WINMAC_CONSOLE", nil)
+        precondition(wide.chosen("WINMAC_OUTPUT") == "2304x1440")
+
+        // A custom Series S output can predate the launcher's Series X menu option.
+        let legacy = ConfigMapping.apply(["WINMAC_OUTPUT": "3456x2160"], to: Settings())
+        let saved = try JSONEncoder().encode(legacy)
+        var imported = try LaunchProfile().restore(saved)
+        imported.choose("RAYS", "1")
+        precondition(imported.environment["RAYS"] == "1")
+        precondition(imported.environment["WINMAC_OUTPUT"] == "3456x2160", "lighting edit cleared imported output")
+        imported.choose("RAYS", nil)
+        precondition(imported.environment["RAYS"] == nil)
+        precondition(imported.environment["WINMAC_OUTPUT"] == "3456x2160")
+        imported.choose("WINMAC_HDR", "1")
+        imported.choose("WINMAC_DUALSENSE", "1")
+        precondition(imported.environment["WINMAC_OUTPUT"] == "3456x2160")
+        imported.choose("WINMAC_OUTPUT", nil)
+        precondition(imported.environment["WINMAC_OUTPUT"] == nil)
     }
 
     /// What F10 saves in the game beats the launcher by the engine's rules, is named, and can be taken back.
