@@ -537,8 +537,9 @@ static _Atomic u64 hud_pipes_left, hud_pipes_done;
 // for pixel density and only the picture viewport for placement. Keep thin strokes at least one pixel.
 static void fit_fps_hud(struct fps_hud_uniform *hud, float width, float height, float view_w, float view_h)
 {
-    float sx = hud_window_points.width > 0 ? width / hud_window_points.width : 1.0f;
-    float sy = hud_window_points.height > 0 ? height / hud_window_points.height : 1.0f;
+    CGSize window = hud_window_points;
+    float sx = window.width > 0 ? width / window.width : 1.0f;
+    float sy = window.height > 0 ? height / window.height : 1.0f;
     float minimum = 1.0f / hud->inv_target[2];
     hud->inv_target[0] = fmaxf(minimum, 0.5f * sx) / view_w;
     hud->inv_target[1] = fmaxf(minimum, 0.5f * sy) / view_h;
