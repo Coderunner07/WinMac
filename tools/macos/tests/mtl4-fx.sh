@@ -40,7 +40,7 @@ done
 # Exercise the two call sites without opening a display or sampling FPS.
 {
     printf '%s\n' '#import <Metal/Metal.h>' '#include <assert.h>' '#include <math.h>'
-    sed -n '/^static CGSize hud_window_points;/p; /^struct fps_hud_uniform {/,/^};/p; /^static void fit_fps_hud(/,/^}/p' "$TMP/bridge.m" "$ROOT/tools/metal/bridge/layer-hud.h"
+    sed -n '/^static _Atomic CGSize hud_window_points;/p; /^struct fps_hud_uniform {/,/^};/p; /^static void fit_fps_hud(/,/^}/p' "$TMP/bridge.m" "$ROOT/tools/metal/bridge/layer-hud.h"
     cat <<'OBJC'
 int main(void) {
     struct fps_hud_uniform hud = {0};

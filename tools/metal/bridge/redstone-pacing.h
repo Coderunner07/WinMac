@@ -50,6 +50,7 @@
 #include <string.h>
 
 enum { PLAN_MOST = 3 };         // so many made pictures ahead of a real one at the most
+enum { PLAN_ROOM = 4 };         // and with a steady rate (redstone-steady.h)
 typedef struct {
     double fine, least;         // the steps macOS names for the screen (0: none), and the shortest time it shows a picture for
     double limit;               // the shortest time the title is allowed to take for a picture (0: any)
@@ -112,13 +113,15 @@ typedef struct {
     // With more than one made picture ahead of the real one: how many were asked for (told ahead of plan_pair; 0: one, and none of this counts; 1: it may be a row of one), how many of them are to show, when, how far each is
     // between the two real ones (0 to 1), and when it showed (0: never). `made` is the first one's time then.
     // `row`: this is how it was planned. There may be one of them then, or none.
-    int many, n, row; double at[PLAN_MOST], part[PLAN_MOST], was[PLAN_MOST];
+    int many, n, row; double at[PLAN_ROOM], part[PLAN_ROOM], was[PLAN_ROOM];
     // The first of them may be made without the networks (redstone-times.h), and then it is there long before the others: at `early`, told ahead of plan_pair (0: it waits like them). Where that is of use
     // the plan says so (quick), and `soon` is when it was done.
     double early, soon; int quick;
     // When the window had something to draw to for each of them, and behind those for the real one (fg-late.h; 0: nobody says). While pictures queue up that is later than when they were done, and it is no part of the way.
-    double got[PLAN_MOST + 1];
+    double got[PLAN_ROOM + 1];
     double half;                // what the plan had between the two of a pair (0: there is none, or a row)
+    // `steady`: told ahead of plan_pair, the times are those of redstone-steady.h. `unseen`: the real one is not shown then. And when the pair was expected to be done.
+    int steady, unseen; double guess;
 } FGPair;
 enum { PLAN_COARSE = 90, PLAN_AGAIN = 12, PLAN_LOOKS = 20 };
 // It does not do fine steps after all, for now. Tried again after a while, and each time in vain costs a few late pictures: so after twice as long the next time, up to 15 to 30 seconds.
@@ -474,6 +477,12 @@ static int plan_pair(FGPlan *s, FGPair *p, double called, double held, int alone
     if (s->coarse > -PLAN_AGAIN) s->coarse--;
     // From when the real one shows until the next made one can: the window gives a picture back, the pair is made, and it goes to the screen
     const double room = s->own ? 0.001 : s->need + fmax(0, fmin(s->way + s->back, 0.0045)) + 0.001 + 0.25 * step;
+    if (p->steady) {                                                        // nothing of the plan below is asked, and after it that begins anew
+        p->guess = chip ? p->guess_chip : p->guess_call;
+        s->row = s->bare = 0;
+        s->due = s->end = 0;
+        return 0;
+    }
     // A picture shown at a time of its own gives the one ahead back later than one shown at once. On a screen of 60 that can hold a title at three of its pictures, which
     // cannot be halved anyway, while the graphics chip has nothing to do for part of each.
     // One of them has a row only where two pictures fill the screen or there is not even room for them. With a little more room two at once are as even on a screen with steps, and sooner; without steps they are not.
@@ -540,10 +549,10 @@ static double plan_last(const FGPlan *s, double next) { return next - s->least -
 // What to ask the window for: a little before, so that it is not the one after.
 static double plan_ask(const FGPair *p, double at) { return at - p->shift - 0.25 * p->step; }
 
-// How long made picture `i` took from when it was done, and the window had room for it, until it showed. 1: nobody knows. PLAN_MOST: the real one.
+// How long made picture `i` took from when it was done, and the window had room for it, until it showed. 1: nobody knows. PLAN_ROOM: the real one.
 static double plan_gap(const FGPair *p, int i)
 {
-    const double done = p->quick && !i ? p->soon : p->ready, was = i < PLAN_MOST ? p->was[i] : p->shown_real;
+    const double done = p->quick && !i ? p->soon : p->ready, was = i < PLAN_ROOM ? p->was[i] : p->shown_real;
     return was > 0 && done > 0 ? was - fmax(done, p->got[i]) : 1;
 }
 // A row of made pictures and the real one behind them were on the screen.
@@ -617,7 +626,7 @@ static void plan_row_shown(FGPlan *s, const FGPair *p, double before)
         // The screen is behind by a picture. Where they fill it that stays so until there is one less.
         // It is told once: the rows that were planned before anybody knew show late as well, for the same picture.
         if (p->many > 1 && later > half && p->nr > s->freed) s->push = 1;
-        const double gap = plan_gap(p, p->n && first >= 0 ? first : PLAN_MOST);
+        const double gap = plan_gap(p, p->n && first >= 0 ? first : PLAN_ROOM);
         s->low = s->missed ? fmin(s->low, gap) : gap;
         if (!waits && ++s->missed >= PLAN_MISSES) {
             s->missed = s->known = s->push = 0;

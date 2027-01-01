@@ -100,6 +100,8 @@ shaders and runtime variants may still need work during play.
 | Automatic | `WINMAC_PREWARM=auto` | Prepare when needed, then launch |
 | Rescan before launch | `WINMAC_PREWARM=1` | Recheck the pack even if already prepared |
 | Prepare only | `WINMAC_PREWARM=only` | Recheck the pack and exit before gameplay |
+| Prepare all | `WINMAC_PREWARM=pipelines` | Also make every Metal pipeline of the pack, then exit |
+| All pipelines before launch | `WINMAC_PREWARM=full` | The same, then launch |
 | Off | `WINMAC_PREWARM=0` | Skip preparation and use existing cache entries |
 
 To prepare shaders separately, use the same graphics settings as for play.
@@ -109,8 +111,12 @@ WINMAC_PREWARM=only tools/macos/repro-native.sh "/path/to/game.exe"
 ```
 
 Closing the progress window leaves preparation running. `WINMAC_PREWARM_WINDOW=0`
-hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4). The launcher
-leaves Metal pipeline creation to gameplay.
+hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4).
+
+Automatic preparation makes the compute pipelines and leaves the graphics ones to
+gameplay, so the first drive through a new place stutters. **Prepare all**
+(WinMac.app: **Settings → Speed and memory**) makes those too. It takes a few
+minutes and about 1.7 GB of disk; `docs/tuning.md` has the numbers.
 
 When updating an existing build, rebuild the bridge before running.
 
@@ -132,6 +138,8 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Single game effects** | `WINMAC_TITLE_SET="volumetrics_quality=0,shadow_soft_shadows=0"` writes single settings of the game over its own preset; `WINMAC_TITLE_DUMP=1` logs every name and value. Unknown or bad entries are logged and ignored. Effects not checked in play | the game’s own |
 | **Output size** | `WINMAC_OUTPUT=1280x720` (or `1664x936`) | the title's own, 1920x1080 |
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
+| **Adaptive frame generation** | F10 > FG target (60, 80 or 120 a second), or WinMac.app > Settings > Picture. An even rate while the game's own goes up and down. Applies to: Apple family 10 (M5), measured on M5 Pro only | off |
+| **3x or 4x frame generation** | F10 > FG multiplier, or WinMac.app > Settings > Picture. Smoother, with more delay. Applies to: Apple family 10 (M5), measured on M5 Pro only | 2x |
 | **HDR** | F10 > HDR page: on or off, brightness, dark areas and more, or `WINMAC_HDR=1` | off |
 | **Mouse look** | Click the window to capture the mouse; **F6** or **Option+Esc** releases it. F10 > Mouse look speed | on |
 | **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
@@ -150,7 +158,7 @@ WINMAC_METAL_ASPECT_16_9=0 tools/macos/repro-native.sh "/path/to/<title executab
 WINMAC_SET=16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
-A `WINMAC_*` variable you set before a launcher wins over the launcher's default. Every F10 change is saved at once to `settings.ini` beside your saves and is read again at the next start; an option set there (not `default`) wins over its `WINMAC_*` variable, except `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN` and the screen effect switches (`WINMAC_VIGNETTE`, `WINMAC_DARK_EDGES`, `WINMAC_DEPTH_OF_FIELD`, `WINMAC_HEAT_HAZE`, `WINMAC_AIM_VIGNETTE`), which win when you set them.
+A `WINMAC_*` variable you set before a launcher wins over the launcher's default. Every F10 change is saved at once to `settings.ini` beside your saves and is read again at the next start; an option set there (not `default`) wins over its `WINMAC_*` variable, except `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_FACTOR`, `WINMAC_METALFX_FG_TARGET`, `WINMAC_METALFX_FG_CLEAN` and the screen effect switches (`WINMAC_VIGNETTE`, `WINMAC_DARK_EDGES`, `WINMAC_DEPTH_OF_FIELD`, `WINMAC_HEAT_HAZE`, `WINMAC_AIM_VIGNETTE`), which win when you set them.
 
 ## Lighting modes
 
@@ -235,9 +243,30 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 On Apple family 9 (M3, M4) three more guards are on with `RAYS=1`: `WINMAC_MTL4_TURNS=2`, `WINMAC_MTL4_RAY_START=6` and `WINMAC_MTL4_RAY_START_AFTER_ERROR=8`. They only make the GPU wait, and nobody has yet shown on these chips that they help. Set the first two to `0` if you never see a GPU error and want the time back.
 
+### Deep shadows at low sun with ray tracing off
+
+Applies to Apple family 7, measured on M1 Max only. With Metal, `RAYS=0` and
+`WINMAC_AMBIENT=estimate`, try `WINMAC_AMBIENT_ADAPTIVE=1` to lift daylight
+shadows. This experiment uses distant surfaces in the upper half of the view
+to limit extra sky light in rooms. Looking at a nearby wall can reduce the
+effect outdoors. Large windows can admit too much light. Unset it to restore
+the usual lighting.
+
+### Long frames while driving on a base M5
+
+**Applies to** Macs with few fast cores. Measured on Apple family 10, a base M5 MacBook Air (4 fast cores, 16 GB) only.
+
+While the city streams in, the game's job threads take the fast cores, and the threads every frame passes through wait for one. `WINMAC_THREAD_ORDER=1` runs the job threads below them. It is off by default. In drives through the city at the same scene load, 0.3 to 0.4 % of the frames took over 60 ms instead of 6 to 12 %, and the mean frame took 38 ms instead of 41 to 45. Standing still it made no clear difference there. Sound kept its full rate.
+
+An M4 Max with many fast cores gained nothing clear. On an M1 Pro the game froze once in its one run with the switch on; whether the switch caused it is not known. Set it back to `0` if that happens.
+
 ### Uneven motion with MetalFX frame generation at low frame rates
 
 **Applies to Apple family 7, measured on M1 Max only.** On the built-in 120 Hz screen at about 16 rendered FPS, try `WINMAC_METALFX_FG_SPACING=1` (#197). In a stationary scene the generated image appeared closer to halfway between the rendered images. Rendered FPS stayed near 16. The longer hold can increase input latency and make interpolation artifacts easier to see. Set it back to `0` if that happens. See [frame pacing diagnostics](docs/tuning.md#metal-frame-pacing-diagnostics) to check both display gaps.
+
+### Rippling controller speaker over Bluetooth
+
+**Applies to Apple family 10 (M5), measured on M5 Pro only.** macOS can keep a DualSense in a Bluetooth mode that is too slow for its speaker sound. On M5 WinMac then changes to shorter sound frames by itself. If the speaker ripples on another Mac, try `WINMAC_DUALSENSE_BT_SHORT=1`; it is not measured there. The detailed grip effects pause while the speaker plays. Play in full screen, so that macOS turns on Game Mode. See [Bluetooth audio](docs/dualsense.md#bluetooth-audio).
 
 ### Stretched startup videos on 16:10 and ultrawide screens
 
@@ -253,7 +282,7 @@ The [Skip intro](docs/tuning.md#1-pick-a-launcher) option can also skip the open
 
 ### Shadows that jump, square edges and HUD movement with frame generation
 
-These corrections apply to Apple family 10 with Metal 4. They were measured on the base M5 only.
+These corrections apply to Apple families 9 and 10 (M3, M4, M5) with Metal 4. They were measured on the base M5 only.
 
 With frame generation on, `WINMAC_METALFX_FG_SETTLE=1` is the default. In SDR the bridge checks both real frames for the narrow shadow under a car, even when the road moves much faster than the car on screen. It also checks which surfaces are visible around a character and how to fill the screen edges during a turn. On a separate RGBA8 HUD, the bridge moves matched icons halfway between their two positions and keeps fixed text in place.
 
@@ -267,6 +296,14 @@ Two different things look alike here:
 
 - **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
 - **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **All switches**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
+
+### Dots in trees and other things that fade in and out
+
+**Applies to:** every Apple family with MetalFX temporal on the Metal 4 path. Measured on an M5 Pro (family 10) only.
+
+The title fades trees and other things in and out as a pattern of dots and counts on its own temporal filter to blend them. MetalFX leaves the dots visible, most of all while driving or in fast turns. Set `WINMAC_METALFX_UNDITHER=1` (**WinMac.app:** **All switches**, *Blend fading dots*; **command line:** in front of the launcher). It costs under 0.2 ms a frame at 1728x972. Off by default.
+
+If fast motion still looks grainy, add `WINMAC_METALFX_FAST=1` (*Less grain in fast motion*; needs `WINMAC_METALFX_CALM` and `WINMAC_METALFX_RIM` above 0). It leaves what moves fast unsharpened and a little softer.
 
 ### White haze from the top of the picture in indoor cutscenes (v0.1.15 and older)
 
@@ -309,6 +346,10 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
+
+### Full-width 16:10 output on a 16-inch MacBook Pro
+
+**Measured on Apple family 10 (M5 Max) only.** In **Settings → Picture**, choose **Series X** to unlock **3456 × 2160**. [Render quality](docs/tuning.md#output-size-winmac_output) stays at your chosen setting.
 
 ### Capturing consecutive freezes (#535)
 
@@ -392,9 +433,15 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
   ```
 
 - **v0.1.8 and older**, which do not have that switch: use `WINMAC_DRAIN_BEFORE=4fb41636` in the same place. It does the same thing.
-- **To try instead, without the wait for the GPU:** `WINMAC_MTL4_ALIAS_VISIBILITY=0 WINMAC_MTL4_ALIAS_BEFORE=1` in the same place. Measured on one M3 and one M5 Max only ([what it does](docs/tuning.md)).
+- **To try instead, without the wait for the GPU:** `WINMAC_MTL4_ALIAS_VISIBILITY=0 WINMAC_MTL4_ALIAS_BEFORE=1` in the same place. Measured on one M3 and one M5 Max only ([what it does](docs/tuning.md)). On M3 and M4 (Apple family 9) it can freeze the GPU: see the next entry.
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
+
+### GPU freezes on M3 and M4 with the alias switches
+
+**Applies to:** Apple family 9 (M3, M4).
+
+`WINMAC_MTL4_ALIAS_VISIBILITY=1`, `WINMAC_MTL4_ALIAS_VISIBILITY=encoder` and `WINMAC_MTL4_ALIAS_BEFORE=1` stop far scenery from blinking, but each of them was followed by GPU errors or a freeze on some of these Macs (#241, #663). They ran well on others. All are off there by default. If you set one of them yourself and the game freezes or the log shows GPU errors, take it out again and use the **Scenery flicker fix** above.
 
 ### Sustained GPU load below 30 rendered fps
 

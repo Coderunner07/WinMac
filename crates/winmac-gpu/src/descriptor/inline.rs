@@ -117,6 +117,29 @@ pub(super) fn kind(generation: u32) -> u32 {
     generation >> KIND_SHIFT
 }
 
+/// Returns `true` if inline record `(i, generation)` is a `PLACED` buffer view
+/// (`resource[0] == 1`), checked lock-free via `SHAPE_SLABS`.
+#[inline]
+pub(super) fn is_placed_buffer(i: u32, generation: u32) -> bool {
+    if kind(generation) != PLACED {
+        return false;
+    }
+    let shape_id = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
+    shape_get(shape_id).is_some_and(|shape| shape.1[0] == 1)
+}
+
+/// Returns `true` if inline record `(i, generation)` is guaranteed to be a
+/// buffer view (`CONSTANT` or `PLACED` buffer), which can never reference a
+/// depth texture or texback texture.
+#[inline]
+pub(super) fn is_buffer_record(i: u32, generation: u32) -> bool {
+    match kind(generation) {
+        CONSTANT => true,
+        PLACED => is_placed_buffer(i, generation),
+        _ => false,
+    }
+}
+
 /// The two record words of the 62 bits `payload` of kind `kind`.
 fn kind_words(kind: u32, payload: u64) -> [u32; 2] {
     [payload as u32, kind << KIND_SHIFT | (payload >> 32) as u32]

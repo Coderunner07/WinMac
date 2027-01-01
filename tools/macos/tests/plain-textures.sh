@@ -30,6 +30,11 @@ int main(void)
     CHECK(tex_plain(1, 1010, 1, READ | WRITE | VIEWS, 1) && !tex_plain(1, 1010, 1, READ | VIEWS, 1) && !tex_plain(1, 1010, 0, READ | WRITE, 1));
     CHECK(tex_plain(2, 1010, 1, READ | VIEWS, 1) && !tex_plain(2, 1010, 1, READ | WRITE, 1) && !tex_plain(2, 1010, 0, READ, 1));
     CHECK(tex_plain(4, 1010, 0, READ | WRITE | ATOMIC, 1) && !tex_plain(4, 1010, 0, READ, 1) && !tex_plain(4, 1010, 1, READ | WRITE, 1));
+    // The picture's depth, not a shadow map (square, or in layers), a 16-bit depth, a colour or one nothing draws into.
+    CHECK(depth_plain(260, READ | TARGET | VIEWS, 1, 1, 1152, 720) && depth_plain(252, READ | TARGET, 1, 1, 1920, 1080));
+    CHECK(!depth_plain(252, READ | TARGET, 1, 1, 2048, 2048) && !depth_plain(252, READ | TARGET, 1, 4, 1152, 720));
+    CHECK(!depth_plain(250, READ | TARGET, 1, 1, 1152, 720) && !depth_plain(115, READ | TARGET, 1, 1, 1152, 720));
+    CHECK(!depth_plain(260, READ, 1, 1, 1152, 720) && !depth_plain(260, READ | TARGET, 4, 1, 1152, 720) && !depth_plain(260, READ | TARGET, 1, 1, 576, 360));
     puts("plain-textures: rule passed");
     return 0;
 }

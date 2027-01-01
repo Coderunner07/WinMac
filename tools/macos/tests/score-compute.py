@@ -33,6 +33,14 @@ class ComputeTests(unittest.TestCase):
             self.assertEqual(rows[0].split()[0], "2.4000")
             self.assertEqual(rows, list(measure(log, 1, details=details, frame_marker="0x4f7000")))
 
+    def test_structure_timing_labels(self):
+        # Aggregate reports and detailed Apple family 10 reports (measured on M5 Pro).
+        labels = ["metal_acceleration_structures", "metal_bottom_build", "metal_bottom_refit",
+                  "metal_bottom_rehydrate", "metal_top_build", "metal_top_refit",
+                  "metal_structure_copy", "metal_compacted_size_batch"]
+        log = [START] + [row(hex(0xacce10 + i), 10 - i, 0, 1) for i in range(len(labels))]
+        self.assertEqual([line.split()[-1] for line in measure(log, 1)], labels)
+
     def test_no_single_pipeline(self):
         with self.assertRaisesRegex(ValueError, "no single-pipeline"):
             list(measure([START, row("0xa", 5, 1, 10)], 1, unmixed_only=True))

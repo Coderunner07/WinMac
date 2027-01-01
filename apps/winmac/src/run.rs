@@ -104,8 +104,25 @@ fn launch_config(exe: &Path) -> Result<winmac_core::Config> {
             "warning: {error}. Using the directory of the explicit executable {}",
             exe.display()
         );
+    } else if let Some(note) = cfg.game_dir.as_deref().and_then(|dir| other_game_dir(dir, exe)) {
+        eprintln!("{note}");
     }
     Ok(cfg)
+}
+
+/// A note when the configured `game_dir` is another folder than the executable's, which is the one that is used.
+fn other_game_dir(game_dir: &Path, exe: &Path) -> Option<String> {
+    // The parent of a bare `title.exe` is empty: the current directory.
+    let folder = exe.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?;
+    // A folder that cannot be looked up gets no note: the start itself reports it.
+    let (set, used) = (game_dir.canonicalize().ok()?, folder.canonicalize().ok()?);
+    (set != used).then(|| {
+        format!(
+            "warning: game_dir '{}' is not used: the title reads its files from the folder of its executable, '{}'",
+            game_dir.display(),
+            folder.display()
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -467,6 +484,8 @@ pub fn run(
     let mut output_size: Option<(u32, u32)> = None;
     // The ultrawide and 16:10 patches are in, at a size they change the upscaler for.
     let mut over_ultrawide = false;
+    // The size `uw-options.ini` gave (`WINMAC_ULTRAWIDE=1`).
+    let mut ini_size: Option<(u32, u32)> = None;
     if let Some(asked) = output_env {
         let standard = if ultrawide_env {
             None
@@ -542,6 +561,7 @@ pub fn run(
         ) {
             Ok(applied) => {
                 over_ultrawide = applied.res.is_some_and(|res| res != (1920, 1080));
+                ini_size = applied.res;
                 println!(
                     "ultrawide      on: {:?} ({} patches, {})",
                     applied.res,
@@ -702,8 +722,7 @@ pub fn run(
             image.base(),
             image.info().size_of_image as usize,
             series_s,
-            output_size,
-            over_ultrawide || ultrawide_env,
+            output_size.or(ini_size),
         )?;
         println!(
             "pro look       on: the title's picture settings turned up (WINMAC_PRO_LOOK=1), {}{}",
@@ -1440,6 +1459,20 @@ mod tests {
         assert_eq!(super::missing_archive(&archive), None);
         std::fs::write(dir.join("MicrosoftGame.Config"), b"<Game/>").unwrap();
         assert!(super::missing_archive(&archive).unwrap().contains("appdata0.rpf is missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_dir_that_is_not_used_is_noted() {
+        let dir = std::env::temp_dir().join(format!("winmac-gamedir-{}", std::process::id()));
+        let game = dir.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let exe = game.join("title.exe");
+        assert_eq!(super::other_game_dir(&game, &exe), None);
+        assert_eq!(super::other_game_dir(&dir.join("game").join("..").join("game"), &exe), None);
+        assert_eq!(super::other_game_dir(&dir.join("gone"), &exe), None);
+        assert!(super::other_game_dir(&dir, &exe).unwrap().contains("is not used"));
+        assert!(super::other_game_dir(&dir, std::path::Path::new("title.exe")).unwrap().contains("is not used"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

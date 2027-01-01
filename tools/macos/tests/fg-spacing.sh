@@ -25,10 +25,29 @@ int main(void) {
     int off = 0;
     for (int i = 0; i < 2400; ++i) off += !spacing_gate(&g, .050, .035);
     assert(g.on && off <= 2 * SPACING_TRIAL && off >= SPACING_TRIAL);
-    // The GPU itself needs the time, or its time is not known: never left out.
+    // Held at 66.7 ms, where the GPU clocks down and looks busy; 50 ms without it (a frame limit of 20), which would
+    // switch it on again at once (#453). Off nearly all the time.
+    g = (SpacingGate){0};
+    interval = .050;
+    spaced = 0;
+    for (int i = 0; i < 20000; ++i) {
+        on = spacing_gate(&g, interval, on ? .060 : .042);
+        spaced += on;
+        interval = .85 * interval + .15 * (on ? .0667 : .050);
+    }
+    assert(spaced > 0 && spaced < 20000 / 10);
+    // The GPU itself needs the time, or its time is not known: left out for a look now and then, ever more seldom.
     for (int known = 0; known < 2; ++known) {
         g = (SpacingGate){0};
-        for (int i = 0; i < 3000; ++i) assert(spacing_gate(&g, .050, known ? .047 : 0));
+        int looks = 0, last = 0, early = 0;
+        for (int i = 0; i < 40000; ++i) {
+            on = spacing_gate(&g, .050, known ? .047 : 0);
+            looks += last && !on;
+            if (i < 5000) early = looks;
+            last = on;
+        }
+        assert(on == 1 || g.trial);
+        assert(early >= 2 && early <= 3 && looks <= 7);
     }
     // Quick frames never start it.
     g = (SpacingGate){0};

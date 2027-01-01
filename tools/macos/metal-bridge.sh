@@ -219,7 +219,7 @@ static id<MTLSharedEvent> event;
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
-static int mfx_fg_enabled;
+static _Atomic int mfx_fg_enabled; // also read by a late look at the window (refit_layer)
 // Immutable after device setup. Pipeline creation can run on worker threads.
 static BOOL fg_project_enabled;
 static BOOL fg_ui_split_enabled;
@@ -839,7 +839,7 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
-static CGSize hud_window_points;
+static _Atomic CGSize hud_window_points; // written on the main thread, read by the presenting one
 static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
@@ -847,8 +847,12 @@ static void sync_arm64_metal_view(void *mv_ptr);
 
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
+static _Atomic int fg3_screen_hz; // the most the window's screen shows a second; 0: not known (fg-triple.h)
 static CGSize fit_layer_main(void)
 {
+    NSView *shown_in = (__bridge NSView *)metal_view;
+    NSScreen *on = [shown_in isKindOfClass:[NSView class]] ? shown_in.window.screen : nil;
+    atomic_store(&fg3_screen_hz, (int)(on ?: NSScreen.mainScreen).maximumFramesPerSecond);
     // Frame interpolation holds two drawables at a time.
     if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
         layer.maximumDrawableCount = 3;
@@ -886,6 +890,23 @@ static CGSize fit_layer(void)
         size = fit_layer_main();
     });
     return size;
+}
+
+// The look at the window's size every 30 pictures waits 100 ms for the main thread at most. With no end to the wait the
+// title stood still for good after a return to its full-screen window (M5 Pro, ARM64 Wine): its presenting thread was in
+// `present` with `refit` set. One look at a time is asked for; a late one is done when the main thread gets to it.
+static void refit_layer(void)
+{
+    static _Atomic int asked;
+    if (atomic_exchange(&asked, 1)) return;
+    dispatch_semaphore_t fitted = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        fit_layer_main();
+        atomic_store(&asked, 0);
+        dispatch_semaphore_signal(fitted);
+    });
+    if (dispatch_semaphore_wait(fitted, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)))
+        fprintf(stderr, "winmac_metal: the main thread did not look at the window's size within 100 ms; going on without it\n");
 }
 
 // Mouse look through AppKit (`WINMAC_MOUSE_PAD`, on unless 0): clicking inside the game window hides the cursor and
@@ -1725,9 +1746,13 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         0: the pictures in between (0 none, 1 MetalFX's, 3 AMD Redstone's, 2 as WINMAC_METALFX_FG and WINMAC_REDSTONE_FG say);
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
-//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says);
+//         4: anti-lag (0 off, 1 on, 2 as WINMAC_ANTI_LAG says);
+//         5: pictures shown for each of the title's (2, 3 or 4, 0 as WINMAC_METALFX_FG_FACTOR says);
+//         6: pictures shown a second, whatever the title draws (0 off, 40 to 240, 1 as WINMAC_METALFX_FG_TARGET says).
 //   op 3: changes nothing; `value` returns who really makes the pictures in between, and why (fg-maker.h).
 #include "fg-maker.h"
+static int fl_asked(void);                          // fg-late.h
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -1808,6 +1833,22 @@ static NTSTATUS panel(void *p)
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;
             a->value = fg_clean_on;
             a->ok = 1;
+        } else if (a->op == 2 && a->slot == 6) {
+            mfx_fg_init();
+            const int was = fg_project_target();
+            atomic_store(&fg_target_asked, a->value == 1 ? -1 : (int)a->value);
+            a->value = fg_project_target();
+            // With AMD Redstone it is that one's own clock (redstone-steady.h), which needs the window to be asked late.
+            a->ok = mfx_fg_ok && (rs_choice.wanted ? fl_asked() : mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled());
+            if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG target %llu a second (the settings)\n", a->value);
+        } else if (a->op == 2 && a->slot == 5) {
+            mfx_fg_init();
+            const int was = fg_project_multiplier();
+            atomic_store(&fg_factor_asked, a->value >= 2 && a->value <= 4 ? (int)a->value : 0);
+            a->value = fg_project_multiplier();
+            // More than one made picture is the settle step's work on the Metal 4 presenter (fg-triple.h).
+            a->ok = mfx_fg_ok && mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled();
+            if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG factor %llu (the settings)\n", a->value);
         } else if (a->op == 2 && a->slot == 4) {
             a->value = al_turn(a->value >= 2 ? -1 : (int)a->value) != 0;
             a->ok = 1;
@@ -2204,7 +2245,7 @@ static NTSTATUS present(void *p)
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        if (a->refit) refit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
@@ -2212,10 +2253,11 @@ static NTSTATUS present(void *p)
                            || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
-        // Three pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
+        // Three or four pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
         BOOL triple = fg3_on() && mfx_fg_enabled && !rs_choice.wanted && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
+        if (triple) fga_next(fg_clean() && atomic_load(&fg_snap_valid) ? fg_snap_dt : 0, want_fg); else fga_on = 0;
         if (!rs_presenting(mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on(), want_fg)) want_fg = 0;
         // With AMD Redstone the window is asked when there is something to show in it; until then something else is drawn to (fg-late.h).
         id<CAMetalDrawable> late_real = nil;
@@ -2256,7 +2298,7 @@ static NTSTATUS present(void *p)
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        id<MTLTexture> target = set3 >= 0 ? fg3_sets[set3].tex[2] : drawable.texture;
+        id<MTLTexture> target = set3 >= 0 ? fg3_sets[set3].tex[FG3_REAL] : drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
         if (picture) atomic_store_explicit(&picture_size, (u64)picture.width << 32 | picture.height, memory_order_relaxed);
@@ -4691,6 +4733,7 @@ static MTLTextureUsage mfx_out_usage;
 static id<MTLTexture> mfx_exp;
 static id<MTLTexture> mfx_unit_exp;
 #include "mfx-calm.h"
+#include "mfx-undither.h"
 static id<MTLTexture> mfx_clamp_tex;
 static u64 mfx_clamp_w, mfx_clamp_h, mfx_clamp_fmt, mfx_clamp_usage;
 

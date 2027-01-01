@@ -5,6 +5,8 @@ wine=$1
 exe=$2
 pack=$3
 jobs=$4
+# Every start writes a log here: those older than two days go.
+find "$PWD/target" -maxdepth 1 -type f -name 'prewarm.????????' -mtime +1 -delete 2>/dev/null || :
 log=$(mktemp "$PWD/target/prewarm.XXXXXXXX")
 trap 'printf "\nWINMAC_END %s\n" "$?" >> "$log"' EXIT
 echo "Shader preparation log: $log" >&2

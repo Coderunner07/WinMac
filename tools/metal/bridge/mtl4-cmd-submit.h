@@ -15,6 +15,13 @@
 #define GT_AMBIENT 0xA8B100ull
 #endif
 
+// Detailed Metal 4 timing labels, also read by score-compute.py. Build usage
+// bits 8 and 10 are RT_REFIT and RT_REHYDRATE. Metal receives the low byte.
+enum {
+    GT_BOTTOM_BUILD = GT_ACCEL + 1, GT_BOTTOM_REFIT, GT_BOTTOM_REHYDRATE,
+    GT_TOP_BUILD, GT_TOP_REFIT, GT_STRUCTURE_COPY, GT_COMPACTED_SIZE_BATCH
+};
+
 #define M4_CE_ALL3 (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
@@ -226,8 +233,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const MTL4VisibilityOptions alias_vis = alias_mode ? MTL4VisibilityOptionResourceAlias : 0;
         const int alias_queue = (alias_mode == 1);
         const int rt_split = mtl4_rt_split_n();
+        const int clamp_barrier = mtl4_clamp_barrier_on();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
+        // Split structure timings only on Apple family 10 (measured on M5 Pro).
+        // Keep ordinary timestamps and other families on the aggregate tag.
+        const int gt_split_rt = gt_split && gpu_family == 1010;
         const int chains = barrier_chains_on();
         if (chains && profile_cpu) barrier_chains_report(now_ns());
 
@@ -409,7 +420,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         // Acquire initial command buffer ring slot.
         int slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1));
-        if (!mtl4_wait_sem(mtl4_sem[slot], "submit_mtl4")) {
+        if (!mtl4_wait_slot(slot, &q4, "submit_mtl4")) {
             free(clamped_at);
             free(rect_offs);
             a->serial = last_serial;
@@ -713,6 +724,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int _fb_ok = (fb.error == nil); \
         if (fb.error) { \
             if (error_word) atomic_fetch_add(error_word, 1); \
+            mtl4_drain_wake_all(); \
             mtl4_note_fault_gen("mid_cb", 0, _mid_qgen, fb.error); \
         } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) { \
             atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9)); \
@@ -732,10 +744,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     if (wait_cpu) { \
         u64 _wv = ++mtl4_xval; \
         qg_tell(QG_MAIN, q4, mtl4_xev, _wv); \
-        [mtl4_xev waitUntilSignaledValue:_wv timeoutMS:(u64)mtl4_wait_secs() * 1000ull]; \
+        mtl4_wait_sent(_wv, &q4); \
     } \
     slot = (int)(mtl4_ring_idx++ & (MTL4_CMD_RING - 1)); \
-    if (!mtl4_wait_sem(mtl4_sem[slot], "mid_cb")) { ok = 0; break; } \
+    if (!mtl4_wait_slot(slot, &q4, "mid_cb")) { ok = 0; break; } \
     alloc = (id<MTL4CommandAllocator>)mtl4_alloc[slot]; \
     cb4 = (id<MTL4CommandBuffer>)mtl4_cb[slot]; \
     [alloc reset]; \
@@ -1323,11 +1335,20 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             }
                             mtl4_dispatch_clamp_batch(ce4, at_c, scratch, jobs_off, ji);
                             if (profile_cpu) atomic_fetch_add(&ind_clamp_batches, 1);
-                            // End and restart compute encoder so the indirect command processor
-                            // sees clamped arguments written to `scratch`.
-                            M4_END_CE4();
-                            M4_PREP_DISPATCH();
-                            if (!ok) break;
+                            if (clamp_barrier) {
+                                // The dispatches fetch their arguments as part of their own stage: a barrier puts the
+                                // clamp before them, and the encoder goes on.
+                                [ce4 barrierAfterEncoderStages:MTLStageDispatch
+                                           beforeEncoderStages:MTLStageDispatch
+                                             visibilityOptions:MTL4VisibilityOptionDevice];
+                                M4_RESET_C();
+                            } else {
+                                // End and restart compute encoder so the indirect command processor
+                                // sees clamped arguments written to `scratch`.
+                                M4_END_CE4();
+                                M4_PREP_DISPATCH();
+                                if (!ok) break;
+                            }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
@@ -2445,10 +2466,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 u64 rt_at = rt_scratch_used;
                 rt_scratch_used += rt_need;
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = GT_ACCEL;
+                if (gt_split_rt) {
+                    rt_tag = (o[1] & 0x100) ? GT_BOTTOM_REFIT : (o[1] & 0x400) ? GT_BOTTOM_REHYDRATE : GT_BOTTOM_BUILD;
+                }
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                M4_GT_OWNED(GT_ACCEL);
+                M4_GT_OWNED(rt_tag);
                 int acc_haz = acc_has_tlas;
                 if (!acc_haz) {
                     for (int i = 0; i < acc_n; i++) {
@@ -2490,10 +2515,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 u64 rt_at = rt_scratch_used;
                 rt_scratch_used += rt_need;
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = gt_split_rt ? ((o[1] & 0x100) ? GT_TOP_REFIT : GT_TOP_BUILD) : GT_ACCEL;
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                M4_GT_OWNED(GT_ACCEL);
+                M4_GT_OWNED(rt_tag);
                 // TLAS reads previously built BLASes; barrier after BLAS builds/copies or overlapping TLAS destination/scratch.
                 int top_haz = acc_has_blas;
                 if (!top_haz) {
@@ -2533,10 +2559,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_RT_COPY: {
                 if (len != 4 || !o[0] || !o[1] || o[0] == o[1]) { ok = 0; break; }
                 m4q_note_work(M4Q_RT, 0);
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = gt_split_rt ? GT_STRUCTURE_COPY : GT_ACCEL;
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                M4_GT_OWNED(GT_ACCEL);
+                M4_GT_OWNED(rt_tag);
                 int copy_haz = acc_has_tlas;
                 if (!copy_haz) {
                     for (int i = 0; i < acc_n; i++) {
@@ -2561,7 +2588,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_RT_SIZE: {
                 if (len != 4 || !o[0] || !o[1] || o[2] % 4 || o[2] + 4 > ((id<MTLBuffer>)OBJ(o[1])).length) { ok = 0; break; }
                 if (!mtl4_rt_size_buf) { ok = 0; break; }
-                M4_GT_OWN(GT_ACCEL);
+                u64 rt_tag = gt_split_rt ? GT_COMPACTED_SIZE_BATCH : GT_ACCEL;
+                M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
                 if (mtl4_rt_size_off + 8 > MTL4_RT_SIZE_BUF_BYTES) {
@@ -2570,6 +2598,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     M4_PREP_ACCEL();
                     if (!ok) break;
                 }
+                if (gt_split_rt) { M4_GT_OWNED(rt_tag); }
                 // Batch consecutive K_RT_SIZE commands so all compacted-size writes run in parallel
                 // behind one Accel->Accel barrier, followed by one Accel->Blit barrier and parallel 4-byte copies.
                 u64 avail = (MTL4_RT_SIZE_BUF_BYTES - mtl4_rt_size_off) / 8ull;
@@ -2845,9 +2874,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 id<MTLTexture> cov_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> wire_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> dst_tex = o[2] ? OBJ(o[2]) : nil;
-                id<MTLComputePipelineState> wp_pipe = dst_tex ? wire_resolve_pipeline(dst_tex.pixelFormat == MTLPixelFormatR32Uint) : nil;
-                if (!cov_tex || !wire_tex || !wp_pipe) break;
+                if (!cov_tex || !wire_tex || !dst_tex) break;
                 struct wire_resolve_params wp = wire_resolve_args(o);
+                int packed = dst_tex.pixelFormat == MTLPixelFormatR32Uint;
+                int steady = wire_resolve_steady_enabled() && wp.shift[0] == 0.0f && wp.shift[1] == 0.0f;
+                id<MTLComputePipelineState> wp_pipe = steady ? wire_resolve_steady_pipeline(packed) : nil;
+                if (!wp_pipe) {
+                    steady = 0;
+                    wp_pipe = wire_resolve_pipeline(packed);
+                }
+                if (!wp_pipe) break;
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
@@ -2860,8 +2896,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
                 [at_c setTexture:wire_tex.gpuResourceID atIndex:2];
                 [at_c setAddress:M4_TLAB(&wp, sizeof(wp)) atIndex:0];
-                [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
-                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                if (steady) {
+                    NSUInteger qw = (wp.size[0] + 1) / 2, qh = (wp.size[1] + 1) / 2;
+                    NSUInteger side = wp_pipe.maxTotalThreadsPerThreadgroup >= 256 ? 16 : 8;
+                    [ce4 dispatchThreadgroups:MTLSizeMake((qw + side - 1) / side, (qh + side - 1) / side, 1)
+                        threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
+                } else {
+                    [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
+                        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                }
                 [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
                 ce4_stages_dirty |= MTLStageDispatch;
@@ -3275,6 +3318,43 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         }
                                     }
                                 }
+                                // `WINMAC_METALFX_UNDITHER` (mfx-undither.h): what fades in dots is blended before the scaler sees it.
+                                if ((mfx_undither_amount() > 0.0f || mfx_fast_amount() > 0.0f) && mfx_undither_pipeline(0) && temporal_color.pixelFormat == MTLPixelFormatRGBA16Float
+                                    && (temporal_color.usage & MTLTextureUsageShaderRead) != 0 && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
+                                    && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
+                                    static __strong id<MTLTexture> ud_tex[2];
+                                    static u64 ud_w[2], ud_h[2], ud_f[2], ud_u[2];
+                                    id<MTLTexture> dots = mfx_ensure_private_tex(&ud_tex[0], &ud_w[0], &ud_h[0], &ud_f[0], &ud_u[0], (in_w + 3) / 4, (in_h + 3) / 4,
+                                        MTLPixelFormatRG8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                                    id<MTLTexture> whole = dots ? mfx_ensure_private_tex(&ud_tex[1], &ud_w[1], &ud_h[1], &ud_f[1], &ud_u[1], temporal_color.width, temporal_color.height,
+                                        MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | ts4.colorTextureUsage, cb_retain) : nil;
+                                    if (whole) {
+                                        M4_PREP_DISPATCH();
+                                        if (ok) {
+                                            float ua[6] = { (float)in_w, (float)in_h, mfx_undither_amount(), mfx_fast_amount(),
+                                                (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x * out_w / in_w, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y * out_h / in_h };
+                                            for (int k = 0; k < 2; k++) {
+                                                if (k || compute_dirty) [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                                [ce4 setComputePipelineState:mfx_undither_pipeline(k)];
+                                                M4_RESET_C();
+                                                [at_c setTexture:temporal_color.gpuResourceID atIndex:0];
+                                                [at_c setTexture:(k ? whole : dots).gpuResourceID atIndex:1];
+                                                [at_c setTexture:(k ? dots : depth_tex).gpuResourceID atIndex:2];
+                                                [at_c setTexture:(k ? depth_tex : motion_tex).gpuResourceID atIndex:3];
+                                                if (k) [at_c setTexture:motion_tex.gpuResourceID atIndex:4];
+                                                [at_c setAddress:M4_TLAB(ua, sizeof(ua)) atIndex:0];
+                                                NSUInteger w = k ? in_w : dots.width, h = k ? in_h : dots.height;
+                                                [ce4 dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                            }
+                                            ce4_stages_dirty |= MTLStageDispatch;
+                                            compute_dirty = 1;
+                                            [cb_retain addObject:dots];
+                                            [cb_retain addObject:whole];
+                                            temporal_color = whole;
+                                        }
+                                    }
+                                }
                                 M4_END_CE4();
                                 M4_END_R4();
                                 ts4.colorTexture = temporal_color;
@@ -3320,7 +3400,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 int packs = dst_rgb9e5 && use_sharp <= 0.001f && rim <= 0.0f;
                                 id<MTLComputePipelineState> find = calm > 0.0f ? mfx_calm_pipeline(0) : nil, hold = find ? mfx_calm_pipeline(packs ? 2 : 1) : nil;
                                 struct mfx_calm_tex ct;
-                                __unsafe_unretained id<MTLTexture> rim_tex = nil;
+                                __unsafe_unretained id<MTLTexture> rim_tex = nil, way_tex = nil;
                                 int fresh = reset || just_created || calmed4 + 1 != upscaled4;
                                 if (hold && mfx_calm_textures(out_w, out_h, cb_retain, &ct, &fresh)) {
                                     struct mfx_calm_args ca = { { out_w, out_h }, { in_w, in_h },
@@ -3343,15 +3423,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         ce4_stages_dirty |= MTLStageDispatch;
                                         calmed4 = upscaled4;
                                         if (packs) { compute_dirty = 0; did_mfx = 1; } else out_tex = ct.dst;
-                                        if (rim > 0.0f) rim_tex = ct.rim;
+                                        if (rim > 0.0f) { rim_tex = ct.rim; if (mfx_fast_amount() > 0.0f) way_tex = ct.guide; }
                                     }
                                 }
                                 id<MTLComputePipelineState> fp = did_mfx ? nil : rim_tex ? mfx_calm_pipeline(dst_rgb9e5 ? 4 : 3) : nil;
                                 if (!fp) rim_tex = nil;
                                 if (!fp && !did_mfx) fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
-                                    struct { struct mfx_finish_args a; float soft, uncovered; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f,
-                                                                                                        rim_tex ? mfx_uncovered_amount() : 0.0f };
+                                    struct { struct mfx_finish_args a; float soft, uncovered, fast, pad; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f,
+                                                                                                        rim_tex ? mfx_uncovered_amount() : 0.0f, rim_tex ? mfx_fast_amount() : 0.0f, 0.0f };
                                     M4_PREP_DISPATCH();
                                     if (ok) {
                                         [ce4 setComputePipelineState:fp];
@@ -3359,6 +3439,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         [at_c setTexture:out_tex.gpuResourceID atIndex:0];
                                         [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
                                         if (rim_tex) [at_c setTexture:rim_tex.gpuResourceID atIndex:2];
+                                        if (rim_tex && way_tex) [at_c setTexture:way_tex.gpuResourceID atIndex:3];
                                         [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
                                         [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
                                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -3853,6 +3934,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_DRAIN: {
                 if (len != 2) { ok = 0; break; }
                 M4_FLUSH_MID_CB(o[0] != 0);
+                if (!ok) break;
+                if (!o[0] && drain_gpu_shared_enabled() && mtl4_drain_ev) {
+                    u64 _dv = atomic_fetch_add_explicit(&mtl4_drain_ev_seq, 1, memory_order_acq_rel) + 1;
+                    [q4 signalEvent:mtl4_drain_ev value:_dv];
+                    [q4 waitForEvent:mtl4_drain_ev value:_dv];
+                    mtl4_need_queue_bar = 1;
+                }
                 just_drained = 1;
                 break;
             }

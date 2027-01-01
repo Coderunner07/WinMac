@@ -200,15 +200,32 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
-    let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
-    let wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
-    if wait <= limit {
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+    c.next_tick(c.start.elapsed(), last(kind), limit)
+}
+
+impl Clock {
+    /// Caller holds the clock lock while choosing and reserving the tick.
+    fn next_tick(&self, elapsed: Duration, last: &AtomicU64, limit: Duration) -> (u64, Duration) {
+        let elapsed = elapsed.as_nanos();
+        let interval = self.interval.as_nanos().max(1);
+        let tick = (self.first + (elapsed / interval) as u64).max(last.load(Ordering::Relaxed) + 1);
+        let at = u128::from(tick - self.first) * interval;
+        let wait = Duration::from_nanos(at.saturating_sub(elapsed) as u64);
+        if wait <= limit {
+            last.fetch_max(tick, Ordering::Relaxed);
+        }
+        (tick, wait)
     }
-    (tick, wait)
+}
+
+/// Tokens count frames (consecutive), not ticks. A timed-out origin with
+/// TOKEN_ON_TIMEOUT begins a frame without taking a tick.
+fn frame_token(frame: &AtomicU64, origin: bool, hr: HRESULT, flags: u32) -> Option<u64> {
+    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        Some(frame.fetch_add(1, Ordering::Relaxed) + 1)
+    } else {
+        None
+    }
 }
 
 /// When the last tick was that a wait for the flip took, and how far apart they are.
@@ -257,9 +274,7 @@ pub(crate) extern "system" fn wait(
         }
     }
     // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
-        // Tokens count frames (consecutive), not ticks.
-        let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(frame) = frame_token(&FRAME, origin, hr, flags) {
         crate::anti_lag::begins(frame);
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
@@ -370,80 +385,134 @@ mod tests {
         }
     }
 
-    #[test]
-    fn waits_end_on_ticks_and_count_frames() {
-        let _timing = timing_tests();
-        let null = std::ptr::null();
-        // 50 ms ticks: with 2 ms ticks a thread woken a few ms late finds the
-        // next tick ready, and a wait with no time-out does not time out.
-        assert_eq!(set_interval(null, null, 50_000, 1, 0), S_OK);
-        let mut first = 0;
-        assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
-        let before = Instant::now();
-        let mut second = 0;
-        assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut second), S_OK);
-        assert!(second > first);
-        // A wait that ended on its tick, not on its 1 s time-out. The
-        // bound is wide because a busy CI host can wake a thread late.
-        assert!(before.elapsed() < Duration::from_millis(500), "{:?}", before.elapsed());
-        assert_eq!(wait(null, 0, 0, std::ptr::null(), 0, &mut second), TIMEOUT);
-        // Tokens count frames, a frame started early on a time-out too.
-        let mut early = 0;
-        let flags = TOKEN_ON_TIMEOUT;
-        assert_eq!(
-            wait(null, 0, 0, std::ptr::null(), flags, &mut early),
-            TIMEOUT
-        );
-        let mut next = 0;
-        assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut next), S_OK);
-        assert!(early == second + 1 && next == early + 1);
-        assert!(LAST[0].load(Ordering::Relaxed) >= 2);
-
-        // The title's loop (the clock is global, so in the same test): an
-        // origin poll that times out (and starts the frame), then a
-        // blocking flip wait. Each flip takes its own tick.
-        // 50 ms ticks: a thread woken 15-30 ms late on a busy host (seen with
-        // 5 ms ticks) still makes its tick.
-        assert_eq!(set_interval(null, null, 50_000, 3, 0), S_OK);
-        let mut token = 0;
-        let flips: Vec<u64> = (0..4)
-            .map(|_| {
-                let _ = wait(null, 0, 0, std::ptr::null(), TOKEN_ON_TIMEOUT, &mut token);
-                assert_eq!(
-                    wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token),
-                    S_OK
-                );
-                LAST[2].load(Ordering::Relaxed)
-            })
-            .collect();
-        assert!(flips.windows(2).all(|w| w[1] == w[0] + 1), "{flips:?}");
-        // Even when a flip wait begins on the tick another just ended on.
-        let (tick, _) = next_tick(FLIP, Duration::ZERO);
-        assert!(tick > flips[3]);
-        // A flip wait begun after its tick passed (two ticks missed) ends at
-        // once, on the latest tick passed; the next one waits for the next.
-        std::thread::sleep(Duration::from_millis(110));
-        let before = Instant::now();
-        assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
-        // The next tick is about 40 ms away, so 30 ms still tells "at once" from "waited".
-        assert!(before.elapsed() < Duration::from_millis(30), "{:?}", before.elapsed());
-        let late = LAST[2].load(Ordering::Relaxed);
-        assert!(late >= flips[3] + 2, "{late} after {}", flips[3]);
-        assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
-        assert_eq!(LAST[2].load(Ordering::Relaxed), late + 1);
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
     }
 
-    /// Two waits for one kind that begin together (two threads) take two
-    /// ticks: the first takes its tick before it sleeps. A time-out takes
-    /// none. The old code marked the tick after the sleep, so both got it.
+    fn test_clock(first: u64) -> Clock {
+        Clock {
+            start: Instant::now(),
+            interval: ms(50),
+            first,
+        }
+    }
+
+    #[test]
+    fn waits_end_on_ticks_and_count_frames() {
+        let clock = test_clock(10);
+        let origin = AtomicU64::new(10);
+        let flip = AtomicU64::new(10);
+        let frame = AtomicU64::new(0);
+
+        // Early polls time out without consuming a tick. The flag starts a
+        // frame anyway; only an origin can change the frame token.
+        assert_eq!(
+            clock.next_tick(ms(10), &origin, Duration::ZERO),
+            (11, ms(40))
+        );
+        assert_eq!(origin.load(Ordering::Relaxed), 10);
+        assert_eq!(frame_token(&frame, true, TIMEOUT, 0), None);
+        assert_eq!(
+            frame_token(&frame, true, TIMEOUT, TOKEN_ON_TIMEOUT),
+            Some(1)
+        );
+        assert_eq!(origin.load(Ordering::Relaxed), 10);
+
+        // A blocking wait takes its tick when it is reserved, even before
+        // sleeping. The exact time-out boundary is a successful wait.
+        assert_eq!(clock.next_tick(ms(10), &flip, ms(40)), (11, ms(40)));
+        assert_eq!(flip.load(Ordering::Relaxed), 11);
+        assert_eq!(frame_token(&frame, false, S_OK, 0), None);
+        assert_eq!(frame_token(&frame, false, TIMEOUT, TOKEN_ON_TIMEOUT), None);
+
+        // A late origin poll can take the already-passed tick immediately.
+        assert_eq!(
+            clock.next_tick(ms(51), &origin, Duration::ZERO),
+            (11, Duration::ZERO)
+        );
+        assert_eq!(origin.load(Ordering::Relaxed), 11);
+        assert_eq!(frame_token(&frame, true, S_OK, 0), Some(2));
+
+        // No duplicate event on that tick, and a failed poll doesn't claim
+        // the next one. A blocking origin wait can then take it.
+        assert_eq!(
+            clock.next_tick(ms(51), &origin, Duration::ZERO),
+            (12, ms(49))
+        );
+        assert_eq!(origin.load(Ordering::Relaxed), 11);
+        assert_eq!(clock.next_tick(ms(51), &origin, ms(49)), (12, ms(49)));
+        assert_eq!(frame_token(&frame, true, S_OK, 0), Some(3));
+        assert_eq!(origin.load(Ordering::Relaxed), 12);
+        assert_eq!(flip.load(Ordering::Relaxed), 11);
+        assert_eq!(frame.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_late_wait_takes_the_latest_passed_tick() {
+        let clock = test_clock(10);
+        let flip = AtomicU64::new(10);
+        assert_eq!(clock.next_tick(ms(0), &flip, ms(50)), (11, ms(50)));
+        assert_eq!(clock.next_tick(ms(50), &flip, ms(50)), (12, ms(50)));
+        // The caller did not run for two more intervals. It should not
+        // wait for the next tick or step through each missed tick.
+        assert_eq!(
+            clock.next_tick(ms(204), &flip, Duration::ZERO),
+            (14, Duration::ZERO)
+        );
+        assert_eq!(flip.load(Ordering::Relaxed), 14);
+        assert_eq!(clock.next_tick(ms(204), &flip, ms(46)), (15, ms(46)));
+        assert_eq!(flip.load(Ordering::Relaxed), 15);
+
+        // A clock restart continues numbering from the last reserved tick.
+        let restarted = test_clock(15);
+        assert_eq!(restarted.next_tick(ms(0), &flip, ms(50)), (16, ms(50)));
+    }
+
+    /// Two waits beginning together reserve different ticks before sleeping.
     #[test]
     fn waits_begun_together_take_different_ticks() {
-        const VBLANK: u32 = 1;
-        let long = Duration::from_secs(1);
-        let (first, _) = next_tick(VBLANK, long);
-        let (second, _) = next_tick(VBLANK, long);
-        assert!(second > first, "{second} after {first}");
-        next_tick(VBLANK, Duration::ZERO);
-        assert_eq!(last(VBLANK).load(Ordering::Relaxed), second);
+        let clock = test_clock(0);
+        let vblank = AtomicU64::new(0);
+        assert_eq!(clock.next_tick(ms(10), &vblank, ms(100)), (1, ms(40)));
+        assert_eq!(clock.next_tick(ms(10), &vblank, ms(100)), (2, ms(90)));
+        assert_eq!(
+            clock.next_tick(ms(10), &vblank, Duration::ZERO),
+            (3, ms(140))
+        );
+        assert_eq!(vblank.load(Ordering::Relaxed), 2);
+    }
+
+    // Exercise the real clock, device entry points and token pointer without
+    // assuming that the host will schedule this thread in a particular tick.
+    #[test]
+    fn device_frame_waits_write_origin_tokens_only() {
+        let _timing = timing_tests();
+        let null = std::ptr::null();
+        assert_eq!(set_interval(null, null, 50_000, 1, 0), S_OK);
+        let mut first = 0;
+        assert_eq!(
+            wait(null, ORIGIN, u32::MAX, std::ptr::null(), 0, &mut first),
+            S_OK
+        );
+        assert!(first > 0);
+        let mut second = 0;
+        assert_eq!(
+            wait(null, ORIGIN, u32::MAX, std::ptr::null(), 0, &mut second),
+            S_OK
+        );
+        assert!(second > first);
+        let mut token = second;
+        assert_eq!(
+            wait(
+                null,
+                2,
+                u32::MAX,
+                std::ptr::null(),
+                TOKEN_ON_TIMEOUT,
+                &mut token
+            ),
+            S_OK
+        );
+        assert_eq!(token, second);
     }
 }
