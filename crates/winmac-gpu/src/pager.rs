@@ -1974,10 +1974,20 @@ pub(crate) fn within_step(at: usize, lo: usize, hi: usize) -> (usize, usize) {
     if size == 0 || at < base || at - base >= size {
         return (lo, hi);
     }
+    let total_steps = size / STEP;
     let step = (at - base) / STEP;
     let clean = |edge: usize| CROSSING.get(edge).is_some_and(|c| c.load(Relaxed) == 0);
-    let from = base + step * STEP;
-    (if clean(step) { lo.max(from) } else { lo }, if clean(step + 1) { hi.min(from + STEP) } else { hi })
+    let mut lo_step = step;
+    while lo_step > 0 && !clean(lo_step) {
+        lo_step -= 1;
+    }
+    let mut hi_step = step + 1;
+    while hi_step < total_steps && !clean(hi_step) {
+        hi_step += 1;
+    }
+    let lo_bound = if lo_step == 0 || clean(lo_step) { lo.max(base + lo_step * STEP) } else { lo };
+    let hi_bound = if hi_step == total_steps || clean(hi_step) { hi.min(base + hi_step * STEP) } else { hi };
+    (lo_bound, hi_bound)
 }
 
 /// mac (diagnostics): the Metal backend makes a buffer over the run of
@@ -2291,10 +2301,11 @@ mod tests {
         assert!(at[0] >= base && at[0] < half && at[1] >= base && at[1] < half, "the CPU's chunks in the lower half");
         assert!(at[2] >= half && at[3] >= half, "the GPU's chunks in the upper half");
         assert_eq!(at[2], half, "the lowest free block that fits");
-        // The 40 MiB block lies across the edge between its two steps: a window there is cut at the step's
-        // start and left as it comes at that edge; past the block, at the edge it does not reach.
+        // The 40 MiB block lies across the edge between its two steps: a window there crosses only that
+        // edge and clips at both outer clean step boundaries (`[half, half + 2 * STEP)`).
         assert_eq!(within_step(half + 100, half - (8 << 20), half + (48 << 20)), (half, half + (48 << 20)));
-        assert_eq!(within_step(half + STEP + 100, half - (8 << 20), half + (80 << 20)), (half - (8 << 20), half + 2 * STEP));
+        assert_eq!(within_step(half + 100, half - (8 << 20), half + (80 << 20)), (half, half + 2 * STEP));
+        assert_eq!(within_step(half + STEP + 100, half - (8 << 20), half + (80 << 20)), (half, half + 2 * STEP));
         assert_eq!(destination(&m, 0), u64::from_le_bytes(m[8..16].try_into().unwrap()) as usize, "the map's base");
         // Blocks by their 64 KiB, a small page each for the two classes.
         assert_eq!(used(title), (128 << 10) + (40 << 20) + 2 * (64 << 10));
