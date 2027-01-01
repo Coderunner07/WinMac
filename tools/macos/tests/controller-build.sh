@@ -46,7 +46,7 @@ for target in "$@"; do
   case "$target" in
     -j*) ;;
     server/wineserver|dlls/ntdll/ntdll.so|dlls/ntdll/x86_64-windows/ntdll.dll|dlls/winebus.sys/winebus.so| \
-    dlls/winebus.sys/x86_64-windows/winebus.sys|dlls/winecoreaudio.drv/winecoreaudio.so|dlls/winemac.drv/winemac.so| \
+    dlls/winebus.sys/x86_64-windows/winebus.sys|dlls/winecoreaudio.drv/winecoreaudio.so|dlls/win32u/win32u.so|dlls/winemac.drv/winemac.so| \
     dlls/mmdevapi/x86_64-windows/mmdevapi.dll| \
     dlls/setupapi/x86_64-windows/setupapi.dll)
       mkdir -p "$(dirname "$target")"
