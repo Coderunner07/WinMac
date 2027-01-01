@@ -813,6 +813,8 @@ RAYS=1 WINMAC_PREWARM=recent tools/macos/repro-native.sh "/path/to/game.exe"
 
 In WinMac.app, choose **Settings → Speed and memory → Prepare recent** for the same one-time operation with your current settings. Follow progress under **Log**. The command reports progress, archive hits and additions. It can take several minutes. It skips the full shader scan and leaves the usual shader preparation setting unchanged. Without matching history it builds nothing. New scenes and pipelines the pack cannot reproduce still need work during play.
 
+**All Metal pipelines.** `WINMAC_PREWARM=pipelines` makes every pipeline of the pack, graphics included, and exits; `full` does the same and then starts the game. Neither needs play history. In WinMac.app, choose **Settings → Speed and memory → Prepare all**. Use the same rendering options and cache folders as during play. Measured on an M5 Pro (Apple family 10) only, with hardware ray tracing: 155 s after a normal preparation, and 1.7 GB more disk. A 60 s drive without play history then had 2 and 3 frames of 60 ms or more instead of 117 and 124 (two runs each), and the longest went from about 250 ms to 80 ms. Places you have already played gain little, because their pipelines are in the cache.
+
 ---
 
 ### DualSense launch defaults
