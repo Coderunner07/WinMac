@@ -342,6 +342,7 @@ fn ours_status(target: Target) -> String {
             Some((1, _)) => "On.".to_owned(),
             Some(_) => "Off.".to_owned(),
             None => String::new(),
+        },
         Target::FrameGenerationFactor => match (live::state(Live::FrameGenerationFactor), live::state(Live::FrameGeneration)) {
             (Some((3.., false)), _) => "Not here: 3x and 4x need macOS 26 and the Metal 4 presenter; 2x is shown.".to_owned(),
             (Some((3.., true)), Some((0, _))) => "Waits for Frame generation to be on.".to_owned(),
