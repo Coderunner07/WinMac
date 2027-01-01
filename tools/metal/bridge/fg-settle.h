@@ -8,6 +8,56 @@ static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins, fg_flow_around;
 static NSUInteger fg_flow_w, fg_flow_h, fg_flow_ow, fg_flow_oh, fg_flow_cells;
 static BOOL fg_flow_failed;
+static __weak id<MTLTexture> fg_flow_prev_tex;
+static u64 fg_flow_prev_frame;
+static BOOL fg_flow_prev_layered;
+static BOOL fg_flow_prev_valid;
+static _Atomic u64 fg_flow_fault_seq;
+static u64 fg_flow_prev_fault_seq;
+static u64 fg_flow_prev_logged_faults;
+static uint32_t fg_flow_prev_qgen;
+#define FG_FLOW_HAS_LUMA_REUSE 1
+static u64 fg_flow_cur_frame;
+static u64 fg_flow_cur_logged_faults;
+static uint32_t fg_flow_cur_qgen;
+static BOOL fg_flow_cur_armed;
+__attribute__((unused)) static u64 fg_flow_luma_reuse_hits;
+
+static void fg_flow_note_fault(void)
+{
+    atomic_fetch_add_explicit(&fg_flow_fault_seq, 1, memory_order_release);
+}
+
+static void fg_flow_begin_frame(u64 frame_id, u64 logged_faults, uint32_t qgen)
+{
+    fg_flow_cur_frame = frame_id;
+    fg_flow_cur_logged_faults = logged_faults;
+    fg_flow_cur_qgen = qgen;
+    fg_flow_cur_armed = YES;
+}
+
+// `WINMAC_METALFX_FG_LUMA_REUSE=1` (off unless set): reuses the previous settled frame's
+// half-size luma pyramid (`fg_flow_pic[0]` -> `fg_flow_pic[1]`) when `previous` is the exact
+// `current` texture from `frame_id - 1` with no reset, cut, or fault. Exact.
+static BOOL fg_flow_luma_reuse_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_LUMA_REUSE");
+        on = (e && !strcmp(e, "1")) ? 1 : 0;
+        if (on) fprintf(stderr, "winmac_metal: FG settle: reusing previous frame flow luma pyramid (WINMAC_METALFX_FG_LUMA_REUSE=1)\n");
+    }
+    return on != 0;
+}
+
+static void fg_flow_invalidate(void)
+{
+    fg_flow_prev_tex = nil;
+    fg_flow_prev_frame = 0;
+    fg_flow_prev_layered = NO;
+    fg_flow_prev_valid = NO;
+    fg_flow_cur_armed = NO;
+}
 
 // `WINMAC_METALFX_FG_FLOW_DIV=4` (2 unless set; not the same picture): the flow is looked for in pictures a quarter of the
 // output's width in place of half. It only speaks where next to nothing moves and the two real pictures still disagree (smoke,
@@ -29,6 +79,7 @@ static int fg_flow_levels(void) { return fg_flow_div() == 4 ? 3 : FG_FLOW_LEVELS
 
 static void fg_flow_release(void)
 {
+    fg_flow_invalidate();
     for (int i = 0; i < 2; i++) {
         if (fg_flow_pic[i]) defer_unresident(fg_flow_pic[i]);
         fg_flow_pic[i] = nil;
@@ -90,7 +141,11 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
     }
     NSUInteger w = outW / fg_flow_div(), h = outH / fg_flow_div();
     if (fg_flow_w == w && fg_flow_h == h && fg_flow_ow == outW && fg_flow_oh == outH && fg_flow_cells == cells) return YES;
+    // Preserve the current frame's armed state across texture (re)allocation while
+    // dropping any cached previous-frame pyramid from the old size.
+    BOOL was_armed = fg_flow_cur_armed;
     fg_flow_release();
+    fg_flow_cur_armed = was_armed;
     BOOL ok = YES;
     for (int i = 0; i < 2; i++) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:YES];
@@ -142,14 +197,41 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
 // for a hard cut have nothing to do with the flow, so each runs in one of the flow's steps instead of after them: the same
 // work with four waits fewer. A step sets all it needs and may leave the argument table as it likes.
 static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTable> at, id<MTLTexture> current, id<MTLTexture> previous,
-                           id<MTLTexture> motion, u64 scale, u64 back, BOOL layered, void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
+                           id<MTLTexture> motion, u64 scale, u64 back, BOOL layered, BOOL can_reuse,
+                           void (^const beside[FG_BESIDE])(void)) API_AVAILABLE(macos(26.0))
 {
 #define FLOW_SIZE(t) MTLSizeMake((t).width, (t).height, 1)
 #define FLOW_THEN(a, b) [ce barrierAfterEncoderStages:(a) beforeEncoderStages:(b) visibilityOptions:MTL4VisibilityOptionDevice]
     MTLSize eight = MTLSizeMake(8, 8, 1), one = MTLSizeMake(1, 1, 1);
+    BOOL armed = fg_flow_cur_armed;
+    fg_flow_cur_armed = NO;
+    u64 frame_id = fg_flow_cur_frame;
+    u64 logged_faults = fg_flow_cur_logged_faults;
+    uint32_t qgen = fg_flow_cur_qgen;
+    u64 fault_seq = atomic_load_explicit(&fg_flow_fault_seq, memory_order_acquire);
+    id<MTLTexture> prev_cached = fg_flow_prev_tex;
+    BOOL reuse = armed && fg_flow_luma_reuse_on() && can_reuse && fg_flow_prev_valid
+        && prev_cached != nil && prev_cached == previous
+        && fg_flow_prev_frame && frame_id == fg_flow_prev_frame + 1
+        && fg_flow_prev_layered == layered
+        && fault_seq == fg_flow_prev_fault_seq
+        && logged_faults == fg_flow_prev_logged_faults
+        && qgen == fg_flow_prev_qgen;
+    if (reuse) {
+        fg_flow_luma_reuse_hits++;
+        id<MTLTexture> tmp = fg_flow_pic[0];
+        fg_flow_pic[0] = fg_flow_pic[1];
+        fg_flow_pic[1] = tmp;
+        for (int k = 0; k < FG_FLOW_LEVELS; k++) {
+            id<MTLTexture> tl = fg_flow_level[0][k];
+            fg_flow_level[0][k] = fg_flow_level[1][k];
+            fg_flow_level[1][k] = tl;
+        }
+    }
     id<MTLTexture> pictures[2] = { current, previous };
+    const int luma_count = reuse ? 1 : 2;
     [ce setComputePipelineState:fg_flow_luma];
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < luma_count; i++) {
         [at setTexture:pictures[i].gpuResourceID atIndex:0];
         [at setTexture:fg_flow_level[i][0].gpuResourceID atIndex:1];
         [ce dispatchThreads:FLOW_SIZE(fg_flow_level[i][0]) threadsPerThreadgroup:eight];
@@ -165,7 +247,7 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setAddress:scale atIndex:1];
     [ce dispatchThreadgroups:one threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     FLOW_THEN(MTLStageDispatch, MTLStageBlit | MTLStageDispatch);
-    for (int i = 0; i < 2; i++) [ce generateMipmapsForTexture:fg_flow_pic[i]];
+    for (int i = 0; i < luma_count; i++) [ce generateMipmapsForTexture:fg_flow_pic[i]];
     [ce fillBuffer:fg_flow_field range:NSMakeRange(0, fg_flow_field.length) value:0];
     [ce fillBuffer:fg_flow_bins range:NSMakeRange(0, fg_flow_bins.length) value:0];
     FLOW_THEN(MTLStageBlit, MTLStageDispatch);
@@ -229,6 +311,17 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [at setAddress:back atIndex:1];
     [ce dispatchThreads:FLOW_SIZE(fg_flow_vec[0][0]) threadsPerThreadgroup:eight];
     FLOW_THEN(MTLStageDispatch, MTLStageDispatch);
+    if (armed) {
+        fg_flow_prev_tex = current;
+        fg_flow_prev_frame = frame_id;
+        fg_flow_prev_layered = layered;
+        fg_flow_prev_fault_seq = fault_seq;
+        fg_flow_prev_logged_faults = logged_faults;
+        fg_flow_prev_qgen = qgen;
+        fg_flow_prev_valid = YES;
+    } else {
+        fg_flow_invalidate();
+    }
 #undef FLOW_SIZE
 #undef FLOW_THEN
 }

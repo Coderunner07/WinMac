@@ -957,8 +957,10 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
 #define HUD(T) (READ(T, want), dressed(want), [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row])
 #define BOX(LEFT) off(px, (LEFT) + 12, (LEFT) + BOX_W - 12, (LEFT))
     // Forward, without and with a history before it: the box a third and two thirds of the way, the HUD in its place.
+    const u64 reuse_before = fg_flow_luma_reuse_hits;
     for (int part = 0; part < 2; part++) {
         HUD(pic[part + 1]);
+        fg_flow_begin_frame((u64)(100 + part), 0, 0);
         pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out[0], out[1]);
         for (int i = 0; i < 2; i++) {
             READ(out[i], px);
@@ -969,6 +971,7 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
         }
     }
+    assert(fg_flow_luma_reuse_hits == reuse_before + (fg_flow_luma_reuse_on() ? 1 : 0));
     // Backward: what was at one third is at two thirds.
     id<MTLTexture> back = picture(MTLPixelFormatRG32Float, W, H);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
@@ -1058,6 +1061,7 @@ int main(void)
             [cb beginCommandBufferWithAllocator:al];
             size_t used = 0;
             if (part < 2) {
+                fg_flow_begin_frame((u64)(part + 1), 0, 0);
                 assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui, made, depth[part + 1], motion[part + 1], 1.0f, 1.0f,
                                               60.0f, YES, !part, [NSMutableArray new], YES, NO));
             } else {
@@ -1069,7 +1073,23 @@ int main(void)
             [cb endCommandBuffer];
             go(q, cb, done);
         }
+        assert(fg_flow_luma_reuse_hits == (fg_flow_luma_reuse_on() ? 1 : 0));
         [made getBytes:px bytesPerRow:OW * 4 fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
+        const char *dump = getenv("FG_SETTLE_DUMP");
+        if (dump) {
+            FILE *fp = fopen(dump, "wb");
+            assert(fp && fwrite(px, 1, OW * OH * 4, fp) == OW * OH * 4 && !fclose(fp));
+        }
+        const char *cmp = getenv("FG_SETTLE_CMP");
+        if (cmp) {
+            uint32_t *ref = malloc(OW * OH * 4);
+            FILE *fp = fopen(cmp, "rb");
+            assert(fp && fread(ref, 1, OW * OH * 4, fp) == OW * OH * 4 && !fclose(fp));
+            assert(!memcmp(px, ref, OW * OH * 4));
+            free(ref);
+            printf("fg-settle: flow 1/%lu: luma reuse matches full rebuild byte for byte (hits=%llu)\n",
+                   (unsigned long)fg_flow_div(), (unsigned long long)fg_flow_luma_reuse_hits);
+        }
         const int mid = was + STEP / 2;
         double box = off(px, mid + 12, mid + BOX_W - 12, mid), behind = off(px, was, mid - 6, mid), ahead = off(px, mid + BOX_W + 6, is + BOX_W, mid);
         // What the same places would be off by in a picture that only repeats the one before or the one after.
@@ -1108,13 +1128,44 @@ int main(void)
         [made getBytes:got_px bytesPerRow:OW * 4 fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
         printf("fg-settle: flow 1/%lu: %.3f for the box, %.3f for a hard cut (over 0.22 is one)\n", (unsigned long)fg_flow_div(), calm, cut);
         assert(calm < 0.22f && cut > 0.22f && !memcmp(got_px, px, OW * OH * 4));
+        if (fg_flow_luma_reuse_on()) {
+            // Invalidation guards: fault, reset, qgen mismatch, and unarmed calls must never reuse;
+            // a consecutive armed frame with matching state must reuse again.
+            id<MTLTexture> d1 = depth[1], m1 = motion[1];
+            void (^step_once)(id<MTLTexture>, id<MTLTexture>, BOOL, BOOL, u64, uint32_t) =
+                ^(id<MTLTexture> cur, id<MTLTexture> prev, BOOL reset, BOOL arm, u64 fid, uint32_t qg) {
+                [al reset];
+                [cb beginCommandBufferWithAllocator:al];
+                size_t u = 0;
+                if (arm) fg_flow_begin_frame(fid, 0, qg);
+                assert(fg_project_encode_mtl4(cb, at, numbers, &u, cur, prev, ui, made, d1, m1, 1.0f, 1.0f, 60.0f, YES, reset, [NSMutableArray new], YES, NO));
+                [cb endCommandBuffer];
+                go(q, cb, done);
+            };
+            const u64 base_hits = fg_flow_luma_reuse_hits;
+            step_once(pic[1], pic[0], YES, YES, 10, 0);
+            assert(fg_flow_luma_reuse_hits == base_hits);
+            fg_flow_note_fault();
+            step_once(pic[2], pic[1], NO, YES, 11, 0);
+            assert(fg_flow_luma_reuse_hits == base_hits); // blocked by fault
+            step_once(pic[1], pic[2], YES, YES, 12, 0);
+            assert(fg_flow_luma_reuse_hits == base_hits); // blocked by reset
+            step_once(pic[2], pic[1], NO, YES, 13, 1);
+            assert(fg_flow_luma_reuse_hits == base_hits); // blocked by qgen change
+            step_once(pic[1], pic[2], NO, YES, 14, 1);
+            assert(fg_flow_luma_reuse_hits == base_hits + 1); // matching consecutive armed frame reuses
+            step_once(pic[2], pic[1], NO, NO, 0, 1);
+            assert(fg_flow_luma_reuse_hits == base_hits + 1); // unarmed call does not reuse
+        }
     }
     return 0;
 }
 STEP
 clang -Wall -Wno-unused-function -Wno-unused-variable -fobjc-arc -mmacosx-version-min=26.0 -I. -I"$root/x" -framework Foundation -framework Metal "$root/step.m" -o "$root/step"
 for div in 2 4; do
-    WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
+    WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div FG_SETTLE_DUMP="$root/off-$div.bin" "$root/step"
+    WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=1 FG_SETTLE_CMP="$root/off-$div.bin" "$root/step"
     MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=3 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
+    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=3 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=1 "$root/step"
 done
 echo 'FG settle checks passed'
