@@ -3,7 +3,9 @@
 # No Wine, compiler or GPU: metal-bridge.sh is a stand-in.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-root=$(cd "$(mktemp -d)" && pwd -P)
+# (Two steps: `cd ""` stays in this checkout, and the trap below would delete it.)
+root=$(mktemp -d)
+root=$(cd "$root" && pwd -P)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/tools/macos"
 cp tools/macos/native-bridge.sh "$root/tools/macos/"
