@@ -774,6 +774,10 @@ struct LauncherTests {
         // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
         var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
         sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
+        // The 21:9 sizes go the same way: 2560 × 1080 on both, 3440 × 1440 on Series X only.
+        let outputs = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices
+        precondition(outputs.first { $0.0 == "2560x1080" }?.1 == "2560 × 1080 (21:9)" && outputs.first { $0.0 == "3440x1440" }?.1 == "3440 × 1440 (21:9)")
+        precondition(Settings().supportsOutput("2560x1080") && !Settings().supportsOutput("3440x1440") && sx.supportsOutput("3440x1440"))
         // The PS5 Pro look is Series X and its switch, offered from 24 GB of memory up. Leaving it puts everything back.
         let look = Settings.proLook
         for offered in [true, false] {

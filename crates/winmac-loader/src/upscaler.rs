@@ -659,6 +659,8 @@ mod tests {
         assert_eq!(at("44%", (2304, 1440)), (1008, 630));
         assert_eq!(series_x_ffx_default_scale(Some("43%"), Some((2304, 1440))), series_x_ffx_default_scale(Some("quality"), Some((2304, 1440))));
         assert_eq!(at("balanced", (2560, 1440)), (1472, 828));
+        assert_eq!(at("balanced", (3440, 1440)), (1984, 830));
+        assert_eq!(at("performance", (3440, 1440)), (1712, 716));
         assert_eq!(at("balanced", (1728, 1080)), (1008, 630));
         assert_eq!(at("balanced", (1920, 1080)), (1120, 630));
         for out in [(1920, 1080), (1728, 1080), (2304, 1440), (2560, 1440), (3440, 1440), (3840, 2160)] {
