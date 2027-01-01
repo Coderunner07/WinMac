@@ -131,6 +131,11 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 if [ "${WINMAC_GPU:-}" = metal ]; then
   # Wine can wake the spatial mixer before a full period fits in its buffer.
   d WINMAC_AUDIO_STEADY 1
+  # Native ARM64 Wine can also hand the title a period over 768 frames, which its own sound buffer never gets
+  # through: the picture stands still and the title ends itself half a minute later (a headset in a call, an output at
+  # 44.1 kHz). Such a period is set back to 10 ms; up to that length nothing changes. On for every Apple family, as
+  # nothing in it depends on the GPU; measured on family 10 (M5 Max) only. 0 turns it off.
+  d WINMAC_AUDIO_MAX_PERIOD 768
   # Native ARM64 Wine (WINMAC_WINE_ARM64=1): a 20 ms reserve in front of CoreAudio for the title's output stream
   # (coreaudio-underrun-cushion.patch). The stream holds one period, so one late wake under a busy CPU was heard
   # as a dropout. Measured on Apple family 10 only (24 GB M5 Pro, 19 Dec 2026, FSR 4, hardware rays): 3 underruns in
