@@ -259,7 +259,7 @@ The [Skip intro](docs/tuning.md#1-pick-a-launcher) option can also skip the open
 
 ### Shadows that jump, square edges and HUD movement with frame generation
 
-These corrections apply to Apple family 10 with Metal 4. They were measured on the base M5 only.
+These corrections apply to Apple families 9 and 10 (M3, M4, M5) with Metal 4. They were measured on the base M5 only.
 
 With frame generation on, `WINMAC_METALFX_FG_SETTLE=1` is the default. In SDR the bridge checks both real frames for the narrow shadow under a car, even when the road moves much faster than the car on screen. It also checks which surfaces are visible around a character and how to fill the screen edges during a turn. On a separate RGBA8 HUD, the bridge moves matched icons halfway between their two positions and keeps fixed text in place.
 

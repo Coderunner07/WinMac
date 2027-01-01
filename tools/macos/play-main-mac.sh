@@ -403,6 +403,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     d WINMAC_METAL_TWIN_JOIN 1;           d WINMAC_METAL_BLIT_SCRATCH 1
     d WINMAC_METAL_AMBIENT_FAST_TRIG 1;   d WINMAC_METAL_AMBIENT_CACHED_GROUPS 1
   fi
+  # The picture's depth without the GPU's compression: no black squares that blink around leaves and edges on Apple
+  # family 9 (M3, M4). Tried on an M3 Max only. 0 turns it off.
+  if [ "$fg_family" = 1009 ]; then d WINMAC_METAL_PLAIN_DEPTH 1; fi
   # Apple family 9 (M3, M4) goes back to what v0.1.15 had for three switches measured on family 10 only. With v0.1.16's
   # values the Metal 4 queue reported GPU hangs there (iogpu=3) and whole Macs froze (#663: M3 Pro, M4 Pro; #241: M4 Max).
   # On the M4 Max the same save gave 29 GPU errors in 2.8 minutes with alias visibility on and none in 3.2 with it off,
