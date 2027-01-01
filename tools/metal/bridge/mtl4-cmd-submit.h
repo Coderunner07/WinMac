@@ -48,6 +48,19 @@ static int mtl4_alias_mode(void)
     }
     return mode;
 }
+
+// WINMAC_MTL4_RT_ALIAS (default on): when WINMAC_MTL4_ALIAS_VISIBILITY=0, make writes of preceding title
+// compute dispatches in the same compute encoder visible across aliased GPU addresses once before RT
+// decode, positions copy, or BLAS build reads title memory through its wrap buffer. `0` turns it off.
+static int mtl4_rt_alias_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MTL4_RT_ALIAS");
+        on = (e && !strcmp(e, "0")) ? 0 : 1;
+    }
+    return on;
+}
 // Work whose writes no encoder since has made visible at other addresses: compute, blit or build work that ended an
 // encoder; and render passes with programs that write buffers (the title's light and fog grids), once for the compute
 // encoder and once for the render pass that comes next.
@@ -230,6 +243,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int tbdr_pipe = mtl4_tbdr_pipe_on();
         const int mesh_war = mtl4_mesh_war_mode();
         const int alias_mode = mtl4_alias_mode();
+        const int rt_alias_on = mtl4_rt_alias_on();
         const MTL4VisibilityOptions alias_vis = alias_mode ? MTL4VisibilityOptionResourceAlias : 0;
         const int alias_queue = (alias_mode == 1);
         const int rt_split = mtl4_rt_split_n();
@@ -471,7 +485,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int blit_untracked = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         u64 direct_run_end = 0; // the packet after the run of dispatches whose first indirect one sent its barrier
-        int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
+        int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0, ce4_rt_alias_due = 0;
         int render_bar_pending = 0, pass_waited_all_render = 0;
         u64 r_draws = 0;
         int rt_ind_count = 0, blas_cb_count = 0;
@@ -576,7 +590,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
         ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; \
-        compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; \
+        compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; ce4_rt_alias_due = 0; \
         rt_ind_count = 0; acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; rt_run.buffer = 0; \
         M4_BLIT_RESET(); M4_RESET_C(); \
     } \
@@ -609,7 +623,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             mtl4_alias_due = 0; mtl4_alias_due_render = 0; \
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
-        ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; render_bar_pending = 0; M4_BLIT_RESET(); \
+        ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; ce4_rt_alias_due = 0; render_bar_pending = 0; M4_BLIT_RESET(); \
     } \
 } while (0)
 #define M4_PREP_DISPATCH() do { \
@@ -661,6 +675,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
         if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
         if (_w & MTLStageAccelerationStructure) { acc_n = 0; acc_has_blas = 0; acc_has_tlas = 0; } \
+    } \
+} while (0)
+// For both stages at once: it is sent once for the work before it, and a structure build may be followed by a decode that reads the same writes.
+#define M4_RT_ALIAS_BEFORE() do { \
+    if (rt_alias_barrier_needed(alias_mode, rt_alias_on, ce4_rt_alias_due)) { \
+        [ce4 barrierAfterEncoderStages:MTLStageDispatch \
+                   beforeEncoderStages:MTLStageDispatch | MTLStageAccelerationStructure \
+                     visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
+        ce4_rt_alias_due = 0; compute_dirty = 0; \
     } \
 } while (0)
 #define M4_BLIT_BARRIER() do { \
@@ -946,6 +969,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 1;
                 compute_wrote_since_enc = 1;
+                ce4_rt_alias_due = 1;
                 break;
             }
             case K_BARRIER: {
@@ -1416,6 +1440,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     compute_dirty = 1;
                     previous_indirect_buffer = direct ? ind_addr : 0;
                     compute_wrote_since_enc = 1;
+                    ce4_rt_alias_due = 1;
                     break;
                 }
                 // Render indirect draws (kinds 0, 1, 3, 4, 5).
@@ -2473,6 +2498,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_GT_OWN(rt_tag);
                 M4_PREP_ACCEL();
                 if (!ok) break;
+                M4_RT_ALIAS_BEFORE();
                 M4_GT_OWNED(rt_tag);
                 int acc_haz = acc_has_tlas;
                 if (!acc_haz) {
@@ -2711,6 +2737,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_GT_OWN(GT_DECODE + o[0]);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
+                M4_RT_ALIAS_BEFORE();
                 M4_GT_OWNED(GT_DECODE + o[0]);
                 int independent = rt_overlap && rt_independent(&rt_run, GT_DECODE + o[0], o[3],
                     o[4], o[4] + 12 * dthreads, o[1] == o[3]);
@@ -2756,6 +2783,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_GT_OWN(GT_POSITIONS);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
+                M4_RT_ALIAS_BEFORE();
                 M4_GT_OWNED(GT_POSITIONS);
                 int independent = rt_overlap && rt_independent(&rt_run, GT_POSITIONS, o[0],
                     o[1] + o[2] + 36 * o[3], o[1] + o[2] + 36 * (o[3] + ptriangles),
@@ -4073,6 +4101,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #undef M4_PREP_DISPATCH
 #undef M4_PREP_BLIT
 #undef M4_PREP_ACCEL
+#undef M4_RT_ALIAS_BEFORE
 #undef M4_BLIT_BARRIER
 #undef M4_GT_OWN
 #undef M4_GT_OWNED

@@ -54,6 +54,15 @@ static inline unsigned alias_named_needs(int due, int due_render, int opened_her
     return (due ? ALIAS_AFTER_COMPUTE : 0u) | (due_render ? ALIAS_AFTER_RENDER : 0u) | (opened_here ? 0u : ALIAS_INSIDE);
 }
 
+// Whether RT decode, positions copy, or bottom-level acceleration-structure build needs an intra-encoder
+// ResourceAlias barrier after preceding title compute dispatches in the same compute encoder: only when
+// global alias visibility is off (WINMAC_MTL4_ALIAS_VISIBILITY=0, default on Apple family 9) and
+// WINMAC_MTL4_RT_ALIAS is not disabled (default on).
+static inline int rt_alias_barrier_needed(int alias_mode, int rt_alias_on, int ce4_rt_alias_due)
+{
+    return alias_mode == 0 && rt_alias_on != 0 && ce4_rt_alias_due != 0;
+}
+
 #ifdef __OBJC__
 // Entry 33.
 struct alias_named_args { uint64_t pipeline, named; };
