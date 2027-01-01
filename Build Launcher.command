@@ -9,7 +9,7 @@ bundle=WinMac.app/Contents
 work=target/launcher
 mkdir -p "$bundle/MacOS" "$bundle/Resources" "$work/WinMac.iconset"
 export CLANG_MODULE_CACHE_PATH="$PWD/target/launcher-cache"
-sources=("$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App,CommunityModel,Community,Catalogue,ConfigFacts,Engine,SetupSteps,BenchmarkModel,BenchmarksPage,OpenApps,PlayPage,SettingsPage,SwitchesPage}.swift)
+sources=("$src"/{Launch,Bindings,Controls,Update,Session,Style,SetupGuide,DualSense,App,CommunityModel,Community,Catalogue,ConfigFacts,Engine,SetupSteps,BenchmarkModel,BenchmarksPage,OpenApps,PlayPage,Tune,TunePage,SettingsPage,SwitchesPage}.swift)
 # The Command Line Tools' macOS 27 SDK declares SwiftUI's @State as a macro whose plugin only Xcode has; then the
 # newest SDK they hold that builds the app is used.
 if ! swiftc -target arm64-apple-macosx15.0 -O "${sources[@]}" -o "$work/WinMac" 2> "$work/swiftc.log"; then

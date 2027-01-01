@@ -84,6 +84,12 @@ fn capped_interval(cap: Option<Cap>, requested: Duration, frame: u64) -> Duratio
     }
 }
 
+/// The player's frame-rate limit, in frames a second.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cap_now() -> Option<u32> {
+    cap().as_ref().map(|c| (1.0 / c.interval.as_secs_f64()).round() as u32)
+}
+
 /// Sets (or with `None` clears) the player's frame-rate limit, effective at once. Limits the title's
 /// own setting cannot hold (outside 10 to 240) are refused.
 pub fn set_cap(fps: Option<u32>) {

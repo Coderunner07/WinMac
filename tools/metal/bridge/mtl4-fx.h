@@ -502,6 +502,25 @@ static void mtl4_draw_panels(
     }
 }
 
+static void mtl4_sheet_draw(
+    id<MTL4RenderCommandEncoder> renc, id<MTL4ArgumentTable> at_v, id<MTL4ArgumentTable> at_f,
+    id<MTLBuffer> ubuf, size_t *uused, MTLViewport viewport, id<MTLTexture> target,
+    NSMutableArray *retain, NSMutableArray **unres) API_AVAILABLE(macos(26.0))
+{
+    struct sheet_place at[SHEETS];
+    int n = sheet_places(viewport, target.width, target.height, at);
+    for (int i = 0; i < n; i++) {
+        if (retain) [retain addObject:at[i].texture];
+        uint64_t ua = mtl4_pres_push(ubuf, uused, &at[i].where, sizeof at[i].where, retain, unres);
+        if (!ua) continue;
+        [renc setRenderPipelineState:sheet_pipeline];
+        [at_v setAddress:ua atIndex:0];
+        [at_f setAddress:ua atIndex:0];
+        [at_f setTexture:at[i].texture.gpuResourceID atIndex:0];
+        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
+}
+
 static int fg_pass_capture_mtl4(
     id<MTLTexture> color, id<MTL4CommandQueue> q4, u64 frame_id) API_AVAILABLE(macos(26.0))
 {
@@ -1745,6 +1764,7 @@ static BOOL present_mtl4_body_impl(
             }
         }
         mtl4_draw_panels(ienc, at_v, at_f, iubuf, &iuused, iviewport, disp_i_retain, &disp_i_unres);
+        mtl4_sheet_draw(ienc, at_v, at_f, iubuf, &iuused, iviewport, itarget, disp_i_retain, &disp_i_unres);
         if (iscaled && !rs.job) {
             [ienc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];
             mtl4_disp_fence_armed = 1;
@@ -1953,6 +1973,7 @@ static BOOL present_mtl4_body_impl(
         }
     }
     mtl4_draw_panels(renc, at_v, at_f, rubuf, &ruused, viewport, real_retain, &real_unres);
+    mtl4_sheet_draw(renc, at_v, at_f, rubuf, &ruused, viewport, target, real_retain, &real_unres);
     if (scaled) {
         [renc updateFence:mtl4_disp_fence afterEncoderStages:MTLStageFragment];
         mtl4_disp_fence_armed = 1;

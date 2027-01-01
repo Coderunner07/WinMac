@@ -38,19 +38,22 @@ For loose Bink movie files, `WINMAC_SKIP_MOVIES=all` tells the game the files ar
 
 ## 2. The F10 settings menu
 
-Press **F10** (fn+F10 on a Mac keyboard), or a pad's **View and Menu buttons together**. Arrows or the d-pad move, Enter or A changes a value, Esc or B goes back, Tab or the shoulders change the page. While the menu is open the game gets no input.
+Press **F10** (fn+F10 on a Mac keyboard), or a pad's **View and Menu buttons together**. Up and down move, left and right change the value, Tab or the shoulders change the page, Backspace or Y puts an option back to its default, Esc or B closes. While the menu is open the game gets no input. It stands on the left, so you see what a change does, and its head shows the frame rate and what your last change made of it.
 
-Each change takes effect at once and is written at once to `settings.ini`. `default` leaves what the launcher sets. **WinMac.app** names the choices made here that the game uses in place of its own settings, and can put them back to `default` (**Clear them**). The menu holds WinMac's own options only; the title's own settings stay the title's.
+Each change takes effect at once, but for those marked `next start`, and is written to `settings.ini` a moment later. A dot marks what you have set; `default` leaves what the launcher sets. **WinMac.app** names the choices made here that the game uses in place of its own settings, and can put them back to `default` (**Clear them**). The menu holds WinMac's own options only; the title's own settings stay the title's.
 
-### Picture page
+### Speed, Picture and Stats pages
 
 | Option | Values | Notes |
 |---|---|---|
-| Upscaler (MetalFX) | temporal, spatial, bilinear | What stands in for the title's FidelityFX upscaler; temporal is the sharpest |
+| Upscaler | temporal, spatial, bilinear | What stands in for the title's FidelityFX upscaler; temporal is the sharpest |
 | Frame generation | off, on | MetalFX frame interpolation, macOS 26 or newer. Doubles the frames shown; fast pans show streaks at the edges |
-| FG motion clean-up | off, on | Mended motion vectors for frame generation: less flicker behind fast-moving things |
+| Clean-up of moving edges | off, on | Mended motion vectors for frame generation: less flicker behind fast-moving things |
 | Window scaling | nearest, linear, metalfx | How the picture is scaled to the window |
-| Frame-rate counter | off, on | The counter at the top: fps, frame time, CPU, memory, Metal pipeline progress, `FG` when frame generation runs |
+| Small counter | off, on | The counter at the top: fps, frame time, CPU, memory, Metal pipeline progress, `FG` when frame generation runs |
+| Full statistics panel | off, on | Off unless you turn it on here or with **F11**. Frame times with the slowest frames, what holds the rate back, processor, graphics, memory and loading. It stays while you play |
+| Panel background | 0 % to 100 % | How solid the panel is; its text stays solid |
+| Panel size | 50 % to 150 % | Or free the mouse (F6; F8 in the Xbox layout) and drag the panel's lower left corner |
 
 What frame generation costs: on a 24 GB M5 Pro standing in the city (1920x1080 output, a 3008x1632 window,
 one 100 s run each), frame generation took about 2.4 ms of GPU time for each real frame (32.7 ms with it off,
@@ -72,8 +75,8 @@ See [USB and Bluetooth support](dualsense.md) before enabling wired playback or 
 
 This page appears with a connected native DualSense and feedback enabled. Xbox and other Wine controllers
 keep their existing controls. Press **F10** or click the touchpad and Options together. Use **L1/R1** to
-change pages, **Cross** to edit, the D-pad to choose, and **Cross** again to apply. **Circle** cancels
-an edit. Disconnecting the pad hides the page and cancels any unfinished change.
+change pages, the D-pad to move and to change a value, **Triangle** for its default and **Circle** to
+close. Disconnecting the pad hides the page.
 After closing the panel with a native DualSense, release any held button, stick or trigger
 before using that control again. Other controls work immediately. Wine input retains the
 usual wait for all keys and pads to return to rest. Sticks and triggers within 25% of
@@ -752,7 +755,7 @@ also checks a receding plane, drifting reflections and repeating lane marks.
 
 ### Two or three generated frames (3X and 4X)
 
-Choose it in the game (**F10 → FG multiplier**: 2x, 3x or 4x, changed at once) or in **WinMac.app → Settings → Picture → Frame generation multiplier**. The first time 3x or 4x is chosen during play, two more programs are built in the background and 2x is shown until they are ready.
+Choose it in the game (**F10 → Speed → Frame generation multiplier**: 2x, 3x or 4x, changed at once) or in **WinMac.app → Settings → Picture → Frame generation multiplier**. The first time 3x or 4x is chosen during play, two more programs are built in the background and 2x is shown until they are ready.
 
 `WINMAC_METALFX_FG_FACTOR=3 WINMAC_FRAME_RATE=30` in front of a launcher shows 90 frames a second from 30 rendered ones. Applies to: Apple family 10, measured on a 24 GB M5 Pro only. Off unless set. A frame-rate limit saved in F10 wins over the variable. Frame generation can still be switched off and on during play.
 
@@ -781,7 +784,7 @@ A layer has three drawables at most, one of them on the screen, so the three pic
 
 ### A target instead of a multiplier
 
-**F10 → FG target** (`WINMAC_METALFX_FG_TARGET`) shows a fixed number of pictures a second. Each is made for its own time between two rendered frames, not at thirds or quarters, so the motion stays even while the title draws 25 or 40 a second. Applies to: Apple family 10, measured on an M5 Pro only. Off unless set.
+**F10 → Speed → Steady frame rate** (`WINMAC_METALFX_FG_TARGET`) shows a fixed number of pictures a second. Each is made for its own time between two rendered frames, not at thirds or quarters, so the motion stays even while the title draws 25 or 40 a second. Applies to: Apple family 10, measured on an M5 Pro only. Off unless set.
 
 - **How it waits.** The presenter keeps the wait that the latest frame of the last 150 needed, and gives it back slowly when none needs it. Uneven frame times are then not seen, and an even game does not pay for them.
 - **It follows the screen.** At a target that divides the refresh rate each picture is asked for in the middle between two refreshes. Asked for close to the edge, one lands on either by chance. A game that fills a screen of variable refresh is shown when it is asked for, and there this steps aside.
@@ -971,6 +974,9 @@ frame_generation_target = off
 frame_generation_cleanup = on
 present_filter = metalfx
 frame_counter = on
+full_panel = off
+panel_background = 94%
+panel_size = 100%
 
 [controls]
 mouse_speed = 1x

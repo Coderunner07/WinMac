@@ -29,14 +29,15 @@ struct WinMacApp: App {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case play = "Play", settings = "Settings", controls = "Controls", configs = "Configs", benchmarks = "Benchmarks"
+    case play = "Play", tune = "Tuning guide", settings = "Settings", controls = "Controls", configs = "Configs", benchmarks = "Benchmarks"
     case setup = "Setup", switches = "All switches", log = "Log", help = "Help"
     var id: String { rawValue }
-    static let main: [Page] = [.play, .settings, .controls, .configs, .benchmarks]
+    static let main: [Page] = [.play, .tune, .settings, .controls, .configs, .benchmarks]
     static let tools: [Page] = [.setup, .switches, .log, .help]
     var icon: String {
         switch self {
         case .play: "play.fill"
+        case .tune: "dial.medium"
         case .settings: "slider.horizontal.3"
         case .controls: "gamecontroller"
         case .configs: "square.grid.2x2"
@@ -49,6 +50,7 @@ enum Page: String, CaseIterable, Identifiable {
     }
     var subtitle: String {
         switch self {
+        case .tune: "A few settings that matter most, in the order to try them"
         case .settings: "Saved as you change them. Used the next time you play."
         case .configs: "Settings that players share"
         case .switches: "For testing and fine tuning. Most players only need Settings."
@@ -75,7 +77,7 @@ struct Launcher: View {
                 .navigationTitle((page ?? .play).rawValue)
                 .navigationSubtitle((page ?? .play).subtitle)
                 .toolbar {
-                    if [.play, .settings, .controls, .switches].contains(page) {
+                    if [.play, .tune, .settings, .controls, .switches].contains(page) {
                         ToolbarItem {
                             Button("Reset all") { reset = true }.help("Put every launch option back to its default")
                         }
@@ -148,6 +150,7 @@ struct Launcher: View {
     @ViewBuilder private var detail: some View {
         switch page ?? .play {
         case .play: PlayPage(s: s) { page = $0 }
+        case .tune: TunePage(s: s) { page = $0 }
         case .settings: SettingsPage(s: s, open: { page = $0 }, selection: $option)
         case .controls:
             PageBody {
@@ -333,10 +336,11 @@ struct Launcher: View {
             Panel {
                 Text("**The window stays black.** Look at Setup for missing parts, then turn off Retina resolution under Settings → Picture.").wraps()
                 Text("**The game stops.** Turn on “Keep a log of each session” under Settings → Game, and play again. The log says more.").wraps()
-                Text("**It runs slowly.** Choose a calmer goal on Play, or lower Render quality under Settings → Picture.").wraps()
+                Text("**It runs slowly.** Open the tuning guide: it lists what to change first.").wraps()
                 HStack {
+                    Button("Open the tuning guide") { page = .tune }
                     Button("Mac guide") { openFile("docs/macos.md") }
-                    Button("Tuning guide") { openFile("docs/tuning.md") }
+                    Button("All about tuning") { openFile("docs/tuning.md") }
                     Button("Open the log") { page = .log }
                 }
             }

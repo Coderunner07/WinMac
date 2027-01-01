@@ -207,6 +207,7 @@ pub mod mips;
 // mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.
 pub mod live;
 pub mod advisor;
+pub mod stats;
 pub mod stall;
 pub mod overlay;
 

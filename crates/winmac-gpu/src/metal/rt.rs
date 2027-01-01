@@ -65,6 +65,11 @@ static LIVE: AtomicU64 = AtomicU64::new(0);
 /// records; a call's transforms).
 static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// What ray tracing holds of the device's memory, in bytes (the statistics panel).
+pub(crate) fn live_bytes() -> u64 {
+    BYTES.load(Ordering::Relaxed) + BUFFER_BYTES.load(Ordering::Relaxed)
+}
+
 /// Monotonic epoch bumped whenever a bottom-level structure is built or refitted,
 /// so static top-level hashing invalidates whenever any referenced bottom level changes.
 static NEXT_BLAS_EPOCH: AtomicU64 = AtomicU64::new(1);

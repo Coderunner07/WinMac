@@ -104,6 +104,8 @@ struct ConfigsPage: View {
     @State private var preview: ConfigFile.Preview?
     /// The settings from before the last config was used, for Undo.
     @State private var undo: (settings: Settings, name: String)?
+    /// Switches that did harm on this kind of Mac are left out of a shared config until the player says otherwise.
+    @State private var keepHarmful = false
 
     private var list: [CommunityConfig] {
         let shown = store.configs.filter { c in
@@ -349,7 +351,7 @@ struct ConfigsPage: View {
                         Tag(fit(c))
                     }
                     HStack {
-                        Button("Use these settings") { use(c.title, c.switches) }.disabled(s.running)
+                        Button("Use these settings") { use(c.title, safe(c.switches)) }.disabled(s.running)
                             .buttonStyle(Primary()).help(s.running ? "Stop the game first." : "Your settings are kept, so you can go back")
                     }
                     HStack {
@@ -369,6 +371,7 @@ struct ConfigsPage: View {
                             if c.mine { Button("Remove from the community", role: .destructive) { Task { await store.unshare(c) } } }
                         } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More")
                     }
+                    harm(c.switches)
                     if !c.note.isEmpty { Text(c.note).wraps().textSelection(.enabled) }
                     Divider()
                     Text("Tested on").font(.headline)
@@ -382,8 +385,8 @@ struct ConfigsPage: View {
                         Fact("Added", (c.created?.formatted(date: .abbreviated, time: .omitted) ?? "") + (c.author.isEmpty ? "" : ", by \(c.author)"))
                     }
                     Divider()
-                    Changes(list: ConfigFacts.changes(applying: c.switches, to: s.settings, in: .app),
-                            beaten: beaten(ConfigMapping.apply(c.switches, to: s.settings)))
+                    Changes(list: ConfigFacts.changes(applying: safe(c.switches), to: s.settings, in: .app),
+                            beaten: beaten(ConfigMapping.apply(safe(c.switches), to: s.settings)))
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -391,6 +394,28 @@ struct ConfigsPage: View {
 
     private func beaten(_ settings: Settings) -> [F10Win] {
         s.f10Wins(over: settings).filter { !ConfigMapping.personal.contains($0.id) }
+    }
+
+    private func harmful(_ switches: [String: String]) -> [Avoided] {
+        Catalogue.app.chips.harmful(switches, family: MacHardware.familyNumber)
+    }
+
+    private func safe(_ switches: [String: String]) -> [String: String] {
+        guard !keepHarmful else { return switches }
+        let out = Set(harmful(switches).map(\.key))
+        return switches.filter { !out.contains($0.key) }
+    }
+
+    @ViewBuilder private func harm(_ switches: [String: String]) -> some View {
+        let list = harmful(switches)
+        if !list.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(list.count == 1 ? "1 switch did harm on this kind of Mac" : "\(list.count) switches did harm on this kind of Mac",
+                      systemImage: "exclamationmark.triangle.fill").font(.headline).foregroundStyle(warning)
+                ForEach(list, id: \.key) { Text("\(Catalogue.app[$0.key]?.name ?? $0.key): \($0.why)").font(.callout).wraps() }
+                Toggle("Use them anyway", isOn: $keepHarmful)
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+        }
     }
 
     private func use(_ name: String, _ switches: [String: String]) {

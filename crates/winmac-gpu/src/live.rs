@@ -74,7 +74,7 @@ pub fn watch(open: bool) {
 
 /// Whether the bridge is to be asked at the present of `frame`.
 pub(crate) fn asks_maker(frame: u64) -> bool {
-    WATCHED.load(Ordering::Acquire) && frame % LOOK == 0
+    (WATCHED.load(Ordering::Acquire) || crate::stats::on()) && frame % LOOK == 0
 }
 
 /// The bridge's answer; one that does not know the question says no to it.

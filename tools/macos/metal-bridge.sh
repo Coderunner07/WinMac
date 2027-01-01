@@ -1030,6 +1030,7 @@ static void press_down(NSEvent *event, uint32_t bit, int pressure)
             (unsigned long long)n, bit, (unsigned long long)event.associatedEventsMask, capable);
 }
 
+static BOOL sheet_mouse(NSEvent *event, NSWindow *window); // sheet.h
 static void install_mouse_monitor_main(void)
 {
     if (mouse_monitor_installed || !mouse_pad_enabled()) return;
@@ -1110,6 +1111,7 @@ static void install_mouse_monitor_main(void)
             }
             return event;
         }
+        if (!mouse_captured && sheet_mouse(event, gw)) return nil;
         if (type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp) {
             // Button 3 / 4 (back, forward) are bits 8 / 16.
             uint32_t bit = type == NSEventTypeLeftMouseUp ? 1u : type == NSEventTypeRightMouseUp ? 2u
@@ -1750,6 +1752,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         4: anti-lag (0 off, 1 on, 2 as WINMAC_ANTI_LAG says);
 //         5: pictures shown for each of the title's (2, 3 or 4, 0 as WINMAC_METALFX_FG_FACTOR says);
 //         6: pictures shown a second, whatever the title draws (0 off, 40 to 240, 1 as WINMAC_METALFX_FG_TARGET says).
+//   ops 4 to 7: the menu and the statistics, drawn here (sheet.h).
 //   op 3: changes nothing; `value` returns who really makes the pictures in between, and why (fg-maker.h).
 #include "fg-maker.h"
 static int fl_asked(void);                          // fg-late.h
@@ -1761,10 +1764,12 @@ static int panels_shown;
 // WINMAC_METAL_RT_VIEW: the map the structure view traces (K_RT_VIEW), drawn in the top left corner; nil until a view ran.
 static id<MTLTexture> rt_view_tex;
 struct panel_args { u64 op, slot, width, height, pitch, pixels, place, inset, value, ok; };
+#include "sheet.h"
 static NTSTATUS panel(void *p)
 {
     struct panel_args *a = p;
     a->ok = 0;
+    if (a->op >= 4) @autoreleasepool { return sheet_op(a); }
     @autoreleasepool {
         if (a->op == 0 && a->slot < PANELS && device && a->width && a->height && a->pixels && a->pitch >= a->width * 4) {
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -2681,6 +2686,7 @@ static NTSTATUS present(void *p)
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                                 }
                                 draw_panels(ienc, iviewport);
+                                sheet_draw(ienc, iviewport, itarget);
                                 [ienc updateFence:fence afterStages:MTLRenderStageFragment];
                                 [ienc endEncoding];
 
@@ -2832,6 +2838,7 @@ static NTSTATUS present(void *p)
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
         draw_panels(encoder, viewport);
+        sheet_draw(encoder, viewport, target);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         if (replay_request(a->frame)) {
@@ -6678,6 +6685,7 @@ static NTSTATUS submit(void *p)
                 uint32_t in_h = (uint32_t)(o[6] >> 32);
                 uint32_t out_w = (uint32_t)(o[7] & 0xffffffffull);
                 uint32_t out_h = (uint32_t)(o[7] >> 32);
+                sheet_scaler(in_w, in_h, out_w, out_h);
                 float jx = as_float(o[9] & 0xffffffffull);
                 float jy = as_float(o[9] >> 32);
                 float mvx = as_float(o[10] & 0xffffffffull);

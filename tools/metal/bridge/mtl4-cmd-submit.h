@@ -3020,6 +3020,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 uint32_t in_h = (uint32_t)(o[6] >> 32);
                 uint32_t out_w = (uint32_t)(o[7] & 0xffffffffull);
                 uint32_t out_h = (uint32_t)(o[7] >> 32);
+                sheet_scaler(in_w, in_h, out_w, out_h);
                 float jx = as_float(o[9] & 0xffffffffull), jy = as_float(o[9] >> 32);
                 float mvx = as_float(o[10] & 0xffffffffull), mvy = as_float(o[10] >> 32);
                 float pre_exp = as_float(o[11] & 0xffffffffull), sharpness = as_float(o[11] >> 32);

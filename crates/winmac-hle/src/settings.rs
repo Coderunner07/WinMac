@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use options::{MotionBlur, SETTINGS, ScreenEffect, Setting, Target};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, raw_keys};
+pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input, pad_used, raw_keys};
 
 /// An option's value: one of its choices, or `None`, its default (what its
 /// environment variable says).
@@ -94,6 +94,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
         Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
+        Target::FullPanel | Target::PanelGround | Target::PanelSize => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration if env("WINMAC_REDSTONE_FG").as_deref() == Some("1") => "3".to_owned(),
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
@@ -214,6 +215,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationTarget => live::ask(Live::FrameGenerationTarget, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::FullPanel => winmac_gpu::stats::set(number == Some(1)),
+        Target::PanelGround => winmac_gpu::stats::set_ground(number),
+        Target::PanelSize => winmac_gpu::stats::set_size(number),
         Target::Hdr(tune) => {
             winmac_gpu::hdr::ask(tune, value);
             if tune == winmac_gpu::hdr::Tune::Output {
@@ -317,7 +321,7 @@ fn the_makers_lines_fit_into_the_menu() {
     use winmac_gpu::live::FrameMaker;
     for maker in FrameMaker::ALL {
         let text = frame_maker_text(maker);
-        assert!(text.len() <= menu::LINE, "{} characters: {text}", text.len());
+        assert!(winmac_gpu::overlay::sheet::width(text, 12.0) < 540.0, "{text}");
         assert_eq!(text.starts_with("MetalFX makes the pictures:"), (FrameMaker::Prepares as u32..=FrameMaker::Cannot as u32).contains(&(maker as u32)));
     }
 }
@@ -347,7 +351,7 @@ fn ours_status(target: Target) -> String {
             (Some((3.., false)), _) => "Not here: 3x and 4x need macOS 26 and the Metal 4 presenter; 2x is shown.".to_owned(),
             (Some((3.., true)), Some((0, _))) => "Waits for Frame generation to be on.".to_owned(),
             (Some(_), _) if matches!(live::state(Live::FrameGenerationTarget), Some((1.., true))) => {
-                "FG target decides how many while it is on.".to_owned()
+                "The steady frame rate decides how many while it is on.".to_owned()
             }
             (Some((n, _)), _) => format!("{n} pictures for each of the title's."),
             (None, _) => String::new(),
@@ -445,7 +449,7 @@ fn ours_status(target: Target) -> String {
             "Map navigation is off for this launch. Click and swipes still work.".to_owned()
         }
         Target::DualSense(_) => String::new(),
-        Target::FrameCounter => String::new(),
+        Target::FrameCounter | Target::FullPanel | Target::PanelGround | Target::PanelSize => String::new(),
     }
 }
 
@@ -756,6 +760,16 @@ pub fn first_person_fov() -> Option<f32> {
             .filter(|v| (70.0..=120.0).contains(v))
     } else {
         Some(f32::from_bits(bits))
+    }
+}
+
+/// Shows or hides the full statistics panel (`F11`), as its row in the menu does.
+pub fn toggle_panel() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut().filter(|s| s.drawn) else { return };
+    if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FullPanel) {
+        let on = s.opts[o].written() == Some(1.0);
+        menu::change(s, o, Some(usize::from(!on)));
     }
 }
 

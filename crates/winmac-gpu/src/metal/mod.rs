@@ -1037,6 +1037,8 @@ struct Presenting {
     gpu_seen: u64,
     /// What [`GPU_NS`] showed at the frame before (`WINMAC_AB`).
     ab_seen: u64,
+    /// The same for the statistics panel.
+    stats_seen: u64,
     /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
     fast_verify_frames: u64,
     /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
@@ -1138,6 +1140,38 @@ static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Metal's memory as the statistics panel shows it, in bytes ([`Metal::stats_memory`]).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct StatsMemory {
+    pub(crate) allocated: u64,
+    pub(crate) limit: u64,
+    /// Where the governor starts to give memory back; 0: it is off.
+    pub(crate) line: u64,
+    pub(crate) textures: u64,
+    pub(crate) targets: u64,
+    pub(crate) buffers: u64,
+    pub(crate) rays: u64,
+    pub(crate) wrapped: u64,
+}
+
+#[cfg(windows)]
+impl StatsMemory {
+    /// The same parts with the total of `now`.
+    pub(crate) fn with(&self, now: StatsMemory) -> StatsMemory {
+        StatsMemory { allocated: now.allocated, limit: now.limit, line: now.line, ..*self }
+    }
+}
+
+/// How long the title has run.
+#[cfg(windows)]
+pub(crate) fn since_start() -> Duration {
+    epoch().elapsed()
+}
+
+#[cfg(windows)]
+pub(crate) use queue::upload_all_ns;
+
 #[cfg(windows)]
 impl Metal {
     /// mac: gives the bridge the layer's own panels that changed
@@ -1152,6 +1186,29 @@ impl Metal {
             crate::live::answered(slot, args.value, args.ok != 0);
         }
         tell_hdr(&self.bridge);
+        for (slot, news) in crate::overlay::sheet::take() {
+            use crate::overlay::sheet::News;
+            let mut args = PanelArgs { op: 5, slot, ..Default::default() };
+            let bytes;
+            if let News::Show(sheet, percent) = &news {
+                bytes = sheet.bytes();
+                args = PanelArgs {
+                    op: 4,
+                    slot,
+                    width: sheet.width as u64,
+                    height: sheet.height as u64,
+                    pitch: bytes.len() as u64,
+                    pixels: bytes.as_ptr() as u64,
+                    value: u64::from(*percent),
+                    ..Default::default()
+                };
+            }
+            // SAFETY: the entry's struct; the bridge copies the list before the call returns.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+            if args.ok == 0 {
+                crate::overlay::sheet::again(slot, news);
+            }
+        }
         for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
             let mut args = match &change.picture {
                 Some((width, height, pixels, inset)) => PanelArgs {
@@ -1199,6 +1256,36 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Memory, &mut args) };
         args
+    }
+
+    /// The size the player gave the statistics panel with the mouse since the last call, in percent.
+    pub(crate) fn sheet_dragged(&self) -> Option<u32> {
+        let mut args = PanelArgs { op: 6, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Panel, &mut args) };
+        (args.ok != 0 && args.value != 0).then_some(args.value as u32)
+    }
+
+    /// What the bridge counts for the statistics panel. On the presenting thread.
+    pub(crate) fn sheet_numbers(&self) -> Option<bridge::SheetNumbers> {
+        let mut n = bridge::SheetNumbers::default();
+        let mut args = PanelArgs {
+            op: 7,
+            pixels: &raw mut n as u64,
+            pitch: std::mem::size_of::<bridge::SheetNumbers>() as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; the bridge fills `n` in before the call returns.
+        unsafe { self.bridge.call(Call::Panel, &mut args) };
+        (args.ok != 0).then_some(n)
+    }
+
+    /// The device's memory for the statistics panel; `parts`: what it is used for too, which walks every heap.
+    pub(crate) fn stats_memory(&self, parts: bool) -> StatsMemory {
+        let line = governor::target_now();
+        let a = self.memory(line, parts);
+        let (rays, wrapped) = if parts { (rt::live_bytes(), memory::counts().0) } else { (0, 0) };
+        StatsMemory { allocated: a.allocated, limit: a.working_set, line, textures: a.tex, targets: a.rt, buffers: a.buf, rays, wrapped }
     }
 
     /// The size and alignment a private texture of `desc` takes in a heap
@@ -1315,7 +1402,7 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         // The settings menu's panel and what it changed, ahead of the present that shows them.
-        if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
+        if crate::overlay::mac::wanted() || crate::overlay::sheet::changed() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
         }
         // What the menu says of frame generation goes with what happens, not only with what was chosen.
@@ -1360,6 +1447,12 @@ impl Metal {
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
+            if crate::stats::wanted() {
+                let gpu = GPU_NS.load(Ordering::Relaxed);
+                let busy = if gpu >= p.stats_seen { gpu - p.stats_seen } else { gpu };
+                p.stats_seen = gpu;
+                crate::stats::frame(self, frame, took, busy);
+            }
             if crate::frame_budget::enabled() {
                 p.budget.intervals.push(took);
             }
@@ -1417,6 +1510,7 @@ impl Metal {
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
             p.ab_seen = 0;
+            p.stats_seen = 0;
             if crate::frame_budget::enabled() {
                 p.budget.report(frames as u32, gpu_ms, frames / seconds);
             }

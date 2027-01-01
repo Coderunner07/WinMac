@@ -35,6 +35,12 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// The full statistics panel (`winmac_gpu::stats`): 0 off, 1 on.
+    FullPanel,
+    /// How solid the panel's ground is, in percent.
+    PanelGround,
+    /// The panel's size in percent; the mouse sets it too, by the panel's corner.
+    PanelSize,
     /// The title's own frame-rate limit (its settings block, `video.frameRateLimit`): frames a second,
     /// from which the title makes its frame interval and its game clock's least step.
     FrameRate,
@@ -173,7 +179,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "upscaler",
         page: Page::Picture,
-        label: "Upscaler (MetalFX)",
+        label: "Upscaler",
         about: "What stands in for the title's FidelityFX upscaler: MetalFX temporal (sharpest, and what frame generation needs), MetalFX spatial, or bilinear.",
         target: Target::Upscaler,
         choices: &[c("temporal", 0.0), c("spatial", 1.0), c("bilinear", 2.0)],
@@ -191,7 +197,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_generation_factor",
         page: Page::Picture,
-        label: "FG multiplier",
+        label: "Frame generation multiplier",
         about: "How many pictures are shown for each one the title makes: 2x, 3x or 4x (30 becomes 60, 90 or 120). More look smoother, cost GPU time and show the title's own picture later. Use 4x on a 120 Hz screen. Measured on M5 only.",
         target: Target::FrameGenerationFactor,
         choices: &[c("2x", 2.0), c("3x", 3.0), c("4x", 4.0)],
@@ -200,7 +206,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_generation_target",
         page: Page::Picture,
-        label: "FG target (adaptive)",
+        label: "Steady frame rate",
         about: "Frame generation makes as many pictures as it takes to show this many a second, evenly, while the title's own rate goes up and down. It decides in place of the multiplier, with MetalFX and with Redstone. Measured on M5 only.",
         target: Target::FrameGenerationTarget,
         choices: &[c("off", 0.0), c("60", 60.0), c("80", 80.0), c("120", 120.0)],
@@ -209,7 +215,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_generation_cleanup",
         page: Page::Picture,
-        label: "FG motion clean-up",
+        label: "Clean-up of moving edges",
         about: "Frame generation gets mended motion vectors and the title's real camera: meant to lessen the flicker around moving objects.",
         target: Target::FrameGenerationClean,
         choices: SWITCH,
@@ -236,10 +242,44 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_counter",
         page: Page::Picture,
-        label: "Frame-rate counter",
+        label: "Small counter",
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "full_panel",
+        page: Page::Picture,
+        label: "Full statistics panel",
+        about: "Frame times, processor, graphics, memory and loading. It stays while you play, until you turn it off here.",
+        target: Target::FullPanel,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "panel_background",
+        page: Page::Picture,
+        label: "Panel background",
+        about: "How solid the full statistics panel is. Lower shows more of the game behind it; its text always stays solid.",
+        target: Target::PanelGround,
+        choices: &[
+            c("0%", 0.0), c("10%", 10.0), c("20%", 20.0), c("30%", 30.0), c("40%", 40.0), c("50%", 50.0), c("60%", 60.0),
+            c("70%", 70.0), c("80%", 80.0), c("90%", 90.0), c("94%", 94.0), c("100%", 100.0),
+        ],
+        when: When::Now,
+    },
+    Setting {
+        key: "panel_size",
+        page: Page::Picture,
+        label: "Panel size",
+        about: "The full statistics panel's size. Or free the mouse (F6, in the Xbox layout F8) and drag the panel's lower left corner.",
+        target: Target::PanelSize,
+        choices: &[
+            c("50%", 50.0), c("55%", 55.0), c("60%", 60.0), c("65%", 65.0), c("70%", 70.0), c("75%", 75.0), c("80%", 80.0),
+            c("85%", 85.0), c("90%", 90.0), c("95%", 95.0), c("100%", 100.0), c("105%", 105.0), c("110%", 110.0), c("115%", 115.0),
+            c("120%", 120.0), c("125%", 125.0), c("130%", 130.0), c("135%", 135.0), c("140%", 140.0), c("145%", 145.0), c("150%", 150.0),
+        ],
         when: When::Now,
     },
     Setting {

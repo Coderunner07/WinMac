@@ -103,7 +103,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, sheet_pipeline;
 // Drawn linear: when asked for (`filter` 1), or when MetalFX (2) made no `scaled` picture (it cannot shrink) and the
 // sizes differ. The frame generation guards read linear then too (`filter != 0`), so real and made frames match.
 static BOOL present_linear(int filter, id<MTLTexture> plane, id<MTLTexture> scaled, MTLViewport viewport)
@@ -463,6 +463,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
     "    return float4(out_colour(plane.read(at).rgb), 1);\n"
+    "}\n"
+    // A sheet (sheet.h): its colours are multiplied by their alpha already, which filtering needs and the blend undoes.
+    "fragment float4 sheet_fragment(V v [[stage_in]], texture2d<float> sheet [[texture(0)]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    float4 c = sheet.sample(s, v.uv / h.rect.zw);\n"
+    "    if (c.a <= 0.002f) discard_fragment();\n"
+    "    return float4(out_colour(saturate(c.rgb / c.a)), c.a);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -888,5 +895,8 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
     panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"sheet_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    sheet_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return hdr_pick_present(pq);
 }

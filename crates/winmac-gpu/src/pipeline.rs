@@ -1672,6 +1672,12 @@ pub(crate) fn pipeline_key(shaders: &[Arc<Shader>], graphics: Option<&host::Grap
 pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
 }
+
+/// Such uses since the start (the statistics panel).
+#[cfg(windows)]
+pub(crate) fn skips_so_far() -> u64 {
+    make::skips_so_far()
+}
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod no_depth_write;
 #[cfg(windows)]
