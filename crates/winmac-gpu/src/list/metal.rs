@@ -1343,7 +1343,9 @@ impl Recording {
                             .and_then(crate::descriptor::host::structure_location),
                         _ => None,
                     };
-                    let empty = !instances && crate::metal::rt::empty_program(&shader.hash);
+                    let empty = !instances
+                        && (crate::metal::rt::empty_program(&shader.hash)
+                            || crate::rt_throttle::empty_for_role(p.rt_role, &shader.hash));
                     let Some((header, array, kept)) = crate::metal::rt::traced(title, index, empty) else { return false };
                     if !instances && crate::mac_switches::ray_queries() {
                         crate::metal::rt::query_bound(&shader.hash, table, dword, title.is_some());
@@ -3188,6 +3190,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         {
             return;
         }
+        // Opt-in multi-frame IrradianceCache GI cadence (`WINMAC_RT_GI_CADENCE`).
+        if crate::pipeline::is_gi_cadence_shade(r.pipeline as This) && crate::rt_throttle::gi_skip_frame() {
+            return;
+        }
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
@@ -4504,6 +4510,12 @@ impl Recording {
             self.pipeline = crate::pipeline::whole_sun(self.pipeline as This) as usize;
         }
         if kind == 2 && held_back(self.pipeline as This) {
+            return true;
+        }
+        if kind == 2
+            && crate::pipeline::is_gi_cadence_shade(self.pipeline as This)
+            && crate::rt_throttle::gi_skip_frame()
+        {
             return true;
         }
         if kind == 2 {

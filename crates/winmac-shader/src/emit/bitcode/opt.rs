@@ -101,6 +101,9 @@ pub const OWN_LIGHTS_ALL: u32 = 1 << 25;
 /// Integers whose bits nothing reads, and checks the ranges of values settle ([`bits`]). Only where asked for
 /// (`WINMAC_SHADER_BITS=1`).
 pub const BITS: u32 = 1 << 26;
+/// Dominator-tree CSE of read-only buffer SRV loads across blocks where no device write can intervene
+/// (`WINMAC_SRV_LOAD_CSE=1`, off by default). Exact.
+pub const SRV_LOADS: u32 = 1 << 28;
 /// Not a pass: a cube lookup whose face, s and t the program works out of one direction is given that direction
 /// (`Lower::cube_source`, `WINMAC_CUBE_DIRECT=1`). Here because the translation's key has these bits.
 pub const CUBE_DIRECT: u32 = 1 << 27;
@@ -113,7 +116,7 @@ pub const SLOT_NULLS: u32 = 1 << 22;
 /// The bits that are not passes.
 pub const LOWERING: u32 = CUBE_DIRECT | TYPED_ONE | SLOT_NULLS;
 /// Passes with a switch of their own, not part of [`ALL`].
-pub const ASKED: u32 = OWN_LIGHTS | OWN_LIGHTS_ALL | BITS;
+pub const ASKED: u32 = OWN_LIGHTS | OWN_LIGHTS_ALL | BITS | SRV_LOADS;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES | NEED | MEET | LANES | ASKED;
 /// The passes a program gets when none are named: every pass but [`ASKED`], [`LANES`], which no Mac has measured, and
@@ -292,7 +295,7 @@ impl Module {
         // Without the old values, more of what is left is the same, and
         // conditions merged settle more of the guards.
         for _ in 0..3 {
-            if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+            if passes & (FOLD | REUSE | FACTS | LOADS | SRV_LOADS) != 0 {
                 // Values merged in one round can make two joins the same in
                 // the next (a loop's registers that only go round), and a
                 // branch that goes one way leaves blocks with one way in.
@@ -916,7 +919,72 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
+    /// Whether `v` is an immutable read-only buffer SRV handle (either a host
+    /// table or `dx.op.annotateHandle` with non-UAV `TypedBuffer`/`RawBuffer`/
+    /// `StructuredBuffer` kind `10 | 11 | 12`).
+    fn readonly_srv_handle(&self, v: V) -> bool {
+        if self.host_tables.contains(&v) {
+            return true;
+        }
+        let V::Inst(i) = v else {
+            return false;
+        };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(c)) = args.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[c as usize].1 else {
+            return false;
+        };
+        let Some(&first) = fields.first() else {
+            return false;
+        };
+        let Some(kind) = self.int_value(V::Const(first)) else {
+            return false;
+        };
+        (kind & 0x1000) == 0 && matches!(kind, 10 | 11 | 12)
+    }
+
+    /// Whether instruction `i` is a buffer load through a read-only SRV handle.
+    fn is_srv_buffer_load(&self, i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        (name.starts_with("dx.op.rawBufferLoad.") || name.starts_with("dx.op.bufferLoad."))
+            && args.len() > 1
+            && self.readonly_srv_handle(args[1])
+    }
+
+    /// Whether instruction `i` may write or synchronize device buffer memory.
+    /// LDS (`addrspace(3)`) stores/atomics, `dx.op.textureStore.*`, and pure
+    /// threadgroup-shared-memory barriers (`mode & 6 == 0`) cannot modify
+    /// device buffer SRVs.
+    fn is_device_write(&self, effects: &[Effect], i: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if effects[*f as usize] != Effect::Writes {
+            return false;
+        }
+        let name = self.funcs[*f as usize].name.as_str();
+        if name.starts_with("dx.op.textureStore.") {
+            return false;
+        }
+        if name == "dx.op.barrier"
+            && args.get(1).and_then(|&a| self.int_value(a)).is_some_and(|mode| mode & 6 == 0)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`SRV_LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -926,6 +994,65 @@ impl Module {
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
+        let srv_cse = passes & SRV_LOADS != 0;
+        let n_blocks = self.blocks.len();
+        let mut dev_write_blk = vec![false; n_blocks];
+        let mut last_dev_write: Vec<Option<usize>> = vec![None; n_blocks];
+        let mut dirty_entry = vec![false; n_blocks];
+        if srv_cse {
+            let mut work = Vec::new();
+            for &b in &tree.order {
+                for (pos, &inst_id) in self.blocks[b].body.iter().enumerate() {
+                    if self.is_device_write(&effects, inst_id) {
+                        dev_write_blk[b] = true;
+                        last_dev_write[b] = Some(pos);
+                    }
+                }
+                if dev_write_blk[b] {
+                    work.push(b);
+                }
+            }
+            while let Some(w) = work.pop() {
+                for &s in successors(self.blocks[w].term).iter() {
+                    if !dirty_entry[s] {
+                        dirty_entry[s] = true;
+                        work.push(s);
+                    }
+                }
+            }
+        }
+        let mut path_write_cache: HashMap<(usize, usize), bool> = HashMap::new();
+        let mut path_has_dev_write = |def_b: usize, b: usize| -> bool {
+            if !dirty_entry[b] {
+                return false;
+            }
+            if let Some(&res) = path_write_cache.get(&(def_b, b)) {
+                return res;
+            }
+            let mut seen = vec![false; n_blocks];
+            let mut stack: Vec<usize> = Vec::new();
+            let mut found = false;
+            for &p in &tree.preds[b] {
+                if p != def_b && !seen[p] {
+                    seen[p] = true;
+                    stack.push(p);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                if dev_write_blk[cur] {
+                    found = true;
+                    break;
+                }
+                for &p in &tree.preds[cur] {
+                    if p != def_b && !seen[p] {
+                        seen[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            path_write_cache.insert((def_b, b), found);
+            found
+        };
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
         if passes & FOLD != 0 {
@@ -965,21 +1092,33 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
+        // Read-only SRV buffer loads valid on exit from their defining block.
+        let mut known_srv: HashMap<Key, (V, usize)> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Vec<(Key, Option<(V, usize)>)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, srv_undo, learned) => {
                     for k in keys {
                         known.remove(&k);
+                    }
+                    for (k, prev) in srv_undo.into_iter().rev() {
+                        match prev {
+                            Some(v) => {
+                                known_srv.insert(k, v);
+                            }
+                            None => {
+                                known_srv.remove(&k);
+                            }
+                        }
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -991,6 +1130,8 @@ impl Module {
                 }
             };
             let mut added = Vec::new();
+            let mut srv_undo = Vec::new();
+            let mut seen_dev_write_in_b = false;
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -1040,7 +1181,7 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            for (pos, i) in body.into_iter().enumerate() {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
                     let bit = known_bit(&facts, v);
@@ -1082,6 +1223,30 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
+                // Cross-block CSE of read-only SRV buffer loads where no device
+                // write can intervene along any path from `def_b` to `b`.
+                if srv_cse
+                    && class == Effect::Reads
+                    && self.is_srv_buffer_load(i)
+                    && let Some(key) = self.key(i)
+                {
+                    if let Some(&(first, def_b)) = known_srv.get(&key) {
+                        let valid = if def_b == b {
+                            true
+                        } else {
+                            !seen_dev_write_in_b && !path_has_dev_write(def_b, b)
+                        };
+                        if valid {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    if last_dev_write[b].is_none_or(|w| pos > w) {
+                        let prev = known_srv.insert(key.clone(), (V::Inst(i), b));
+                        srv_undo.push((key, prev));
+                    }
+                }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
@@ -1097,6 +1262,9 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    if srv_cse && self.is_device_write(&effects, i) {
+                        seen_dev_write_in_b = true;
+                    }
                 }
                 kept.push(i);
             }
@@ -1105,7 +1273,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added, srv_undo, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -2425,6 +2593,7 @@ mod tests {
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,
+                ALL | SRV_LOADS,
                 LANES,
                 ALL | LANES,
             ] {
@@ -2458,5 +2627,105 @@ mod tests {
         assert!(skips > 400, "{skips} own branches");
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn srv_loads_cse_across_blocks_and_respects_writes_and_uavs() {
+        assert_eq!(ALL & SRV_LOADS, 0, "SRV_LOADS must stay opt-in");
+
+        let make = |kind: i64, write_between: Option<&str>| -> (Module, V) {
+            let mut m = Module::default();
+            let i32t = m.int(32);
+            let i8t = m.int(8);
+            let i1t = m.int(1);
+            let void = m.void();
+            let i8p = m.ptr(i8t);
+            let handle = m.named_struct("dx.types.Handle", vec![i8p]);
+            let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let t_in = m.func_ty(i32t, vec![i32t, i32t]);
+            let f_in = m.function("dx.op.threadId.i32", t_in, Some(Attr::ReadNone), false);
+            let t_heap = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+            let f_heap = m.function("dx.op.createHandleFromHeap", t_heap, Some(Attr::ReadNone), false);
+            let t_ann = m.func_ty(handle, vec![i32t, handle, props_ty]);
+            let f_ann = m.function("dx.op.annotateHandle", t_ann, Some(Attr::ReadNone), false);
+            let t_load = m.func_ty(i32t, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+            let f_load = m.function("dx.op.rawBufferLoad.i32", t_load, Some(Attr::ReadOnly), false);
+            let t_rstore = m.func_ty(void, vec![i32t, handle, i32t, i32t, i32t]);
+            let f_rstore = m.function("dx.op.rawBufferStore.i32", t_rstore, None, false);
+            let t_tstore = m.func_ty(void, vec![i32t, handle, i32t]);
+            let f_tstore = m.function("dx.op.textureStore.f32", t_tstore, None, false);
+            let t_bar = m.func_ty(void, vec![i32t, i32t]);
+            let f_bar = m.function("dx.op.barrier", t_bar, None, true);
+            let t_sink = m.func_ty(void, vec![i32t, handle, i32t]);
+            let f_sink = m.function("dx.op.bufferStore.i32", t_sink, None, false);
+
+            let b0 = m.new_block();
+            let b1 = m.new_block();
+            let b2 = m.new_block();
+            let (c218, c216, c139, c140, c93, c80, c69, c67, c0, c3, c9, c16, c4, c1) = (
+                m.i32(218), m.i32(216), m.i32(139), m.i32(140), m.i32(93), m.i32(80), m.i32(69),
+                m.i32(67), m.i32(0), m.i32(3), m.i32(9), m.i32(16), m.i32(4), m.i8(1),
+            );
+            let no = m.bool(false);
+            let tid = m.call(b0, f_in, vec![c93, c0]);
+            let cond = m.cmp(b0, pred::NE, tid, c0);
+            let raw_h = m.call(b0, f_heap, vec![c218, c0, no, no]);
+            let k_c = m.i32(kind as u32);
+            let z_c = m.i32(0);
+            let props = m.aggregate(props_ty, &[k_c, z_c]);
+            let h = m.call(b0, f_ann, vec![c216, raw_h, props]);
+            let a = m.call(b0, f_load, vec![c139, h, c16, c0, c1, c4]);
+            m.terminate(b0, Term::CondBr(cond, b1, b2));
+
+            match write_between {
+                Some("raw_store") => {
+                    m.call(b1, f_rstore, vec![c140, h, c16, c0, a]);
+                }
+                Some("tex_store") => {
+                    m.call(b1, f_tstore, vec![c67, h, a]);
+                }
+                Some("tgsm_bar") => {
+                    m.call(b1, f_bar, vec![c80, c9]);
+                }
+                Some("uav_bar") => {
+                    m.call(b1, f_bar, vec![c80, c3]);
+                }
+                _ => {}
+            }
+            m.terminate(b1, Term::Br(b2));
+
+            let b_val = m.call(b2, f_load, vec![c139, h, c16, c0, c1, c4]);
+            let sum = m.bin(b2, Bin::Add, a, b_val);
+            m.call(b2, f_sink, vec![c69, h, sum]);
+            m.terminate(b2, Term::Ret);
+            (m, f_load)
+        };
+
+        let count_loads = |m: &Module, f_load: V| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if V::Func(f) == f_load))
+                .count()
+        };
+
+        // 1. Read-only RawBuffer SRV (kind=11) with no intervening device write: 2 -> 1.
+        for between in [None, Some("tex_store"), Some("tgsm_bar")] {
+            let (mut m, fl) = make(11, between);
+            m.optimise(ALL);
+            assert_eq!(count_loads(&m, fl), 2, "without SRV_LOADS ({between:?})");
+            m.optimise(ALL | SRV_LOADS);
+            assert_eq!(count_loads(&m, fl), 1, "with SRV_LOADS ({between:?})");
+        }
+        // 2. UAV RawBuffer (kind=0x100B): never CSE'd across blocks.
+        let (mut m, fl) = make(0x100B, None);
+        m.optimise(ALL | SRV_LOADS);
+        assert_eq!(count_loads(&m, fl), 2, "UAV must not CSE across blocks");
+        // 3. Intervening rawBufferStore or UAV barrier: must NOT CSE.
+        for between in [Some("raw_store"), Some("uav_bar")] {
+            let (mut m, fl) = make(11, between);
+            m.optimise(ALL | SRV_LOADS);
+            assert_eq!(count_loads(&m, fl), 2, "must not CSE across {between:?}");
+        }
     }
 }
