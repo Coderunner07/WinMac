@@ -420,9 +420,47 @@ struct Settings: Codable {
     var exe = ""
     var folder = ""
     var profile = ""
+    var cacheDir = ""
     var keepLog = false
     var values: [String: String] = [:]
     var extra: [String: String] = [:]
+
+    init(exe: String = "", folder: String = "", profile: String = "",
+         cacheDir: String = "", keepLog: Bool = false,
+         values: [String: String] = [:], extra: [String: String] = [:]) {
+        self.exe = exe
+        self.folder = folder
+        self.profile = profile
+        self.cacheDir = cacheDir
+        self.keepLog = keepLog
+        self.values = values
+        self.extra = extra
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        exe = try c.decode(String.self, forKey: .exe)
+        folder = try c.decode(String.self, forKey: .folder)
+        profile = try c.decode(String.self, forKey: .profile)
+        cacheDir = try c.decodeIfPresent(String.self, forKey: .cacheDir) ?? ""
+        keepLog = try c.decode(Bool.self, forKey: .keepLog)
+        values = try c.decode([String: String].self, forKey: .values)
+        extra = try c.decode([String: String].self, forKey: .extra)
+    }
+
+    static func winePath(_ path: String) -> String {
+        "Z:" + path.replacingOccurrences(of: "/", with: "\\")
+    }
+
+    static func macPath(_ value: String) -> String? {
+        var raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.count >= 3, raw.first == "Z" || raw.first == "z",
+           raw[raw.index(after: raw.startIndex)] == ":" {
+            raw = String(raw.dropFirst(2)).replacingOccurrences(of: "\\", with: "/")
+        }
+        guard raw.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: raw).standardizedFileURL.path
+    }
 
     // The switch could previously be saved as a custom Advanced override.
     mutating func migrateAspectRatio() {
@@ -444,6 +482,17 @@ struct Settings: Codable {
     mutating func migrateRedstone() {
         if extra.removeValue(forKey: "WINMAC_REDSTONE_FG") == "1" { values[generatedFrames.id] = "3" }
         if let old = extra.removeValue(forKey: redstoneNeural.id), old == "0" { values[redstoneNeural.id] = old }
+    }
+
+    // Shader cache paths could previously be saved as an All switches override.
+    mutating func migrateCacheDirectory() {
+        guard let old = extra["WINMAC_CACHE_DIR"] else { return }
+        if !cacheDir.isEmpty || old.isEmpty {
+            extra.removeValue(forKey: "WINMAC_CACHE_DIR")
+        } else if let path = Self.macPath(old) {
+            cacheDir = path
+            extra.removeValue(forKey: "WINMAC_CACHE_DIR")
+        }
     }
 
     static func validCustomKey(_ name: String) -> Bool {
@@ -692,11 +741,12 @@ struct Settings: Codable {
         }
         result.removeValue(forKey: wineRuntime.id)
         if !profile.isEmpty { result["WINMAC_TITLE_PROFILE"] = profile }
-        if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
+        if !folder.isEmpty { result["WINMAC_GAME_DIR"] = Self.winePath(folder) }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         for (key, value) in extra where key == "WINEMSYNC" || Self.validCustomKey(key) {
             if !PadOptions.keys.contains(key) { result[key] = value }
         }
+        if !cacheDir.isEmpty { result["WINMAC_CACHE_DIR"] = Self.winePath(cacheDir) }
         for key in Self.onWhenSet where result[key] == "0" { result.removeValue(forKey: key) }
         if values[wineRuntime.id] == "rosetta" { for key in ["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR"] { result.removeValue(forKey: key) } }
         if let translator = arm64Translator {
@@ -754,18 +804,85 @@ struct Settings: Codable {
             + arguments.map(quote)).joined(separator: " ")
     }
 
-    func problem(root: URL) -> String? {
-        if let padProblem { return padProblem }
+    static func isInsideRepo(_ path: String, root: URL) -> Bool {
         let fm = FileManager.default
         let base = root.resolvingSymlinksInPath().path.lowercased()
-        for file in [exe, folder, profile] where !file.isEmpty {
-            let path = URL(fileURLWithPath: file).resolvingSymlinksInPath().path.lowercased()
-            if path == base || path.hasPrefix(base + "/") { return "Keep game files and profiles outside the WinMac folder." }
+        let resolvedURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let resolved = resolvedURL.path.lowercased()
+        if resolved == base || resolved.hasPrefix(base + "/") { return true }
+        var cursor = resolvedURL
+        while true {
+            if fm.fileExists(atPath: cursor.appendingPathComponent(".winmac-root").path) { return true }
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        return false
+    }
+
+    private static func isCaseSensitive(_ url: URL) -> Bool {
+        var cur = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: cur.path) {
+            let parent = cur.deletingLastPathComponent()
+            if parent.path == cur.path { break }
+            cur = parent
+        }
+        return (try? cur.resolvingSymlinksInPath().resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? false
+    }
+
+    static func pathsOverlap(_ first: String, _ second: String, caseSensitive: Bool? = nil) -> Bool {
+        let aURL = URL(fileURLWithPath: first).resolvingSymlinksInPath()
+        let bURL = URL(fileURLWithPath: second).resolvingSymlinksInPath()
+        let sensitive = caseSensitive ?? (isCaseSensitive(aURL) && isCaseSensitive(bURL))
+        let a = sensitive ? aURL.path : aURL.path.lowercased()
+        let b = sensitive ? bURL.path : bURL.path.lowercased()
+        let aPrefix = a == "/" ? "/" : a + "/"
+        let bPrefix = b == "/" ? "/" : b + "/"
+        return a == b || a.hasPrefix(bPrefix) || b.hasPrefix(aPrefix)
+    }
+
+    func cacheProblem(root: URL, savesFolder: URL? = nil) -> String? {
+        if let issue = Self.directoryProblem(cacheDir, root: root, savesFolder: savesFolder) { return issue }
+        if cacheDir.isEmpty, let legacy = extra["WINMAC_CACHE_DIR"], !legacy.isEmpty {
+            return "Saved WINMAC_CACHE_DIR override (\(legacy)) could not be mapped to a Mac folder. "
+                + "Choose a Mac folder in Setup → Shader cache, or click Use default to clear it."
+        }
+        return nil
+    }
+
+    static func directoryProblem(_ path: String, root: URL, savesFolder: URL? = nil) -> String? {
+        guard !path.isEmpty else { return nil }
+        let fm = FileManager.default
+        if isInsideRepo(path, root: root) {
+            return "Keep game files, profiles, saves and caches outside the WinMac folder."
+        }
+        if let savesFolder, pathsOverlap(path, savesFolder.path) {
+            return "Choose a cache folder separate from your saves folder."
+        }
+        var dir: ObjCBool = false
+        if !fm.fileExists(atPath: path, isDirectory: &dir) || !fm.isReadableFile(atPath: path) || !dir.boolValue {
+            return "Choose a readable folder for \(path)."
+        }
+        if !fm.isWritableFile(atPath: path) {
+            return "Choose a writable folder for \(path)."
+        }
+        return nil
+    }
+
+    func problem(root: URL, savesFolder: URL? = nil) -> String? {
+        if let padProblem { return padProblem }
+        let fm = FileManager.default
+        for (file, mustBeDir) in [(exe, false), (folder, true), (profile, false)] where !file.isEmpty {
+            if Self.isInsideRepo(file, root: root) {
+                return "Keep game files, profiles, saves and caches outside the WinMac folder."
+            }
             var dir: ObjCBool = false
-            if !fm.fileExists(atPath: file, isDirectory: &dir) || !fm.isReadableFile(atPath: file) || dir.boolValue != (file == folder) {
+            if !fm.fileExists(atPath: file, isDirectory: &dir) || !fm.isReadableFile(atPath: file) || dir.boolValue != mustBeDir {
                 return "Choose a readable path for \(file)."
             }
         }
+        if let issue = cacheProblem(root: root, savesFolder: savesFolder) { return issue }
         if environment["BRIDGE_DIR"] == "metal-speaker-trial" {
             for file in ["x86_64-unix/winmac_metal.so", "x86_64-windows/winmac_metal.dll"] {
                 if !fm.isReadableFile(atPath: root.appendingPathComponent("target/metal-speaker-trial/" + file).path) {
@@ -1249,6 +1366,7 @@ struct LaunchProfile {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         key = "settings:" + url.path
         var saved = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: url))
+        saved.migrateCacheDirectory()
         saved.migratePad()
         guard saved.padProblem == nil else { throw CocoaError(.fileReadCorruptFile) }
         seed = saved
@@ -1259,6 +1377,7 @@ struct LaunchProfile {
         saved.migrateAspectRatio()
         saved.migrateGameApp()
         saved.migrateRedstone()
+        saved.migrateCacheDirectory()
         saved.migratePad()
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         return saved
@@ -1269,6 +1388,8 @@ struct LaunchProfile {
         settings.exe = current.exe
         settings.folder = current.folder
         settings.profile = current.profile
+        settings.cacheDir = current.cacheDir
+        settings.extra["WINMAC_CACHE_DIR"] = current.cacheDir.isEmpty ? current.extra["WINMAC_CACHE_DIR"] : nil
         return settings
     }
 }

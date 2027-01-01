@@ -332,6 +332,10 @@ struct CommunityTests {
         precondition(back.extra["WINMAC_APP"] == nil && back.environment["WINMAC_APP"] == "1")
         back.values["WINMAC_APP"] = "0"
         precondition(back.environment["WINMAC_APP"] == "0")
+        var legacyCache = mine
+        legacyCache.extra["WINMAC_CACHE_DIR"] = "Z:\\Volumes\\Fast\\Cache"
+        let migratedCache = SavedConfig(name: "Legacy Cache", from: legacyCache).apply(to: mine)
+        precondition(migratedCache.cacheDir == "/Volumes/Fast/Cache" && migratedCache.extra["WINMAC_CACHE_DIR"] == nil)
         precondition(reloaded.items[0].switches["WINMAC_SET"] == "16gb")
         reloaded.remove(reloaded.items[1].id)
         precondition(SavedConfigs(defaults: defaults).items.count == 2)

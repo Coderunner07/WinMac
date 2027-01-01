@@ -77,6 +77,14 @@ struct BindingTests {
         try map.save()
         let appended = try load()
         precondition(appended.original == legacy + "\nmove_up = U")
+        precondition(SavesFolder.effective(environment: ["WINMAC_DATA_DIR": "Z:\\Volumes\\Games\\Saves"], root: root)?.path == "/Volumes/Games/Saves")
+        precondition(SavesFolder.effective(environment: ["WINEPREFIX": prefix.path, "WINMAC_DATA_DIR": "C:\\saves"], root: root)?.path
+                     == prefix.appendingPathComponent("drive_c/saves").path)
+        let cfg = prefix.appendingPathComponent("winmac.toml")
+        try "data_dir = '/Volumes/Games/From Toml'\n".write(to: cfg, atomically: true, encoding: .utf8)
+        precondition(SavesFolder.effective(environment: ["WINMAC_CONFIG": cfg.path], root: root)?.path == "/Volumes/Games/From Toml")
+        precondition(SavesFolder.effective(environment: ["WINMAC_SUPPORT_DIR": prefix.path, "WINMAC_CONFIG": "/nonexistent"], root: root)?.path
+                     == prefix.appendingPathComponent("Saves").path)
         print("Binding editor tests passed")
     }
 }
