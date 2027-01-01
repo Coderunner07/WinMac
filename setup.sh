@@ -7,6 +7,8 @@
 # CodeWeavers' CrossOver source, adds Apple's D3DMetal from the Game Porting
 # Toolkit in your Downloads folder, and builds WinMac. Run it again at any
 # time: finished steps are skipped. The first run takes about an hour.
+# WINMAC_LATER_GPTK=1 builds all the rest while the toolkit is not downloaded
+# yet, and leaves D3DMetal for the next run.
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
@@ -86,20 +88,32 @@ else
 fi
 
 # 6. D3DMetal from Apple's Game Porting Toolkit.
+gptk_steps() {
+  print
+  print -P "%F{yellow}One manual step is left.%f Apple only gives D3DMetal to people who sign in, so you have to download it yourself:"
+  print "  1. Open https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
+  print "  2. Sign in with any Apple account (a free one works) and download the newest Game Porting Toolkit .dmg"
+  print "  3. Leave it in your Downloads folder and run ./setup.sh again"
+}
+gptk_later=0
 if [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
   say "D3DMetal already added"
 else
   # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.
   downloads=("$HOME"/Downloads/Game_Porting_Toolkit*.dmg(Nom))
   dmg="${GPTK_DMG:-${downloads[1]:-}}"
-  if [[ -z $dmg || ! -f $dmg ]]; then
-    print
-    print -P "%F{yellow}One manual step is left.%f Apple only gives D3DMetal to people who sign in, so you have to download it yourself:"
-    print "  1. Open https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
-    print "  2. Sign in with any Apple account (a free one works) and download the newest Game Porting Toolkit .dmg"
-    print "  3. Leave it in your Downloads folder and run ./setup.sh again"
+  if [[ -z $dmg && ${WINMAC_LATER_GPTK:-0} == 1 ]]; then
+    gptk_later=1
+  elif [[ -z $dmg || ! -f $dmg ]]; then
+    gptk_steps
     exit 1
   fi
+fi
+if (( gptk_later )); then
+  say "no Game Porting Toolkit .dmg yet: D3DMetal is left for the next run"
+  # winmac.sh refuses to start without D3DMetal unless the backend is native Metal.
+  export WINMAC_GPU=metal
+elif [[ ! -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
   say "adding D3DMetal from ${dmg:t}"
   outer="$(mktemp -d)"; inner="$(mktemp -d)"
   # Detach both images however this step ends, so a failed run does not leave
@@ -199,6 +213,12 @@ if [[ ${WINMAC_SKIP_LAUNCHER_BUILD:-0} != 1 ]]; then
   else
     print -u2 "The launcher build failed. Retry with Build Launcher.command or use the command line below."
   fi
+fi
+
+if (( ${gptk_later:-0} )); then
+  say "everything else is built"
+  gptk_steps
+  exit 0
 fi
 
 print
