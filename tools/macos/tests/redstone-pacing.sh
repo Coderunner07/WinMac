@@ -267,7 +267,7 @@ static Row row(Title t, Screen usual, int most, double seconds)
             const double until = is_made && row ? plan_last(&plan, k + 1 < made ? p->at[k + 1] : p->real) : 1e9, drawn = fmax(fmax(thread, quick ? 0 : named), quick ? p->soon : is_made ? done : own);
             const double got = fmax(drawn, copied > 1 ? pics[copied - 2] - fmax(0, s.back) : 0) + (t.stuck && i % t.stuck == t.stuck - 1 && k == made ? .060 : 0);
             thread = got + .0002;
-            p->got[is_made ? k : PLAN_MOST] = got;
+            p->got[is_made ? k : PLAN_ROOM] = got;
             free_at[taken++] = got + .0004;
             if (is_made && ((lost && !quick) || got > until)) { left++; continue; }
             // The window's thread has something to copy it to, and only then gives the two their times.

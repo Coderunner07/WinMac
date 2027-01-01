@@ -37,9 +37,10 @@ struct rs_place {
 // All under submit_lock.
 enum { RS_IN_LINE = 3 };
 static struct rs_place rs_places[RL_PLACES];
-static struct rs_texture rs_out[RL_OUTS], rs_row[RL_OUTS][2];     // the one in the middle; and those beside it, with more than one made picture ahead of a real one
-static struct rs_texture rs_laid[RL_OUTS][PLAN_MOST];              // each of them with the HUD on top
+static struct rs_texture rs_out[RL_OUTS], rs_row[RL_OUTS][PLAN_ROOM];     // the one in the middle; and those beside it, with more than one made picture ahead of a real one
+static struct rs_texture rs_laid[RL_OUTS][PLAN_ROOM];              // each of them with the HUD on top
 static NSArray *rs_onto;                    // something to draw to for each made picture this one may have ahead of it: the window's, or WinMacLate
+static int rs_steady;                       // and those come at a steady rate (redstone-steady.h): rp_rate said how many
 static int rs_two = -1;                     // so many the plan wants (rp_two)
 static u64 rs_held;                         // how long the title waited for all that, ns
 static int rs_taken = -1;                   // the place with this picture's depth and motion, from the upscale to the present
@@ -61,7 +62,7 @@ struct rs_turn {
     BOOL asks;                              // and the network is asked for one ahead of it: Redstone's depth and motion are there
     int place, out;
     int n;                                  // so many made pictures are to be shown ahead of the title's own
-    struct { __unsafe_unretained id<MTLTexture> t; __unsafe_unretained id<CAMetalDrawable> to; u64 number; double at; } made[PLAN_MOST];    // `number`: rs_event has it when that one is done; `at`: when it is to show, 0: at once
+    struct { __unsafe_unretained id<MTLTexture> t; __unsafe_unretained id<CAMetalDrawable> to; u64 number; double at; } made[PLAN_ROOM];    // `number`: rs_event has it when that one is done; `at`: when it is to show, 0: at once
     BOOL quick;                             // the first of them is done with the network's first act
     double real_at, gap;                    // when the title's own is to show; 0: `gap` behind the made one, or at once without one
     BOOL pq;                                // PQ codes and not those of sRGB
@@ -380,11 +381,12 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     NSMutableArray *keep = [NSMutableArray new];
     const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     // More than one ahead of it, or one at another time than the middle, only where such pictures can be made (redstone_times_ready).
-    if (rs_late && fg_pictures() > 2 && rp_between >= 0) rp_between = redstone_times_ready(rs_asked_as(format), w, h);
-    const int most = !rs_late || rs_two < 1 ? 0 : (int)onto.count < 2 ? 1 : rp_between > 0 ? (int)onto.count : 0;
-    id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), beside[2] = { nil, nil };
+    if (rs_late && (fg_pictures() > 2 || fg_project_target()) && rp_between >= 0) rp_between = redstone_times_ready(rs_asked_as(format), w, h);
+    const int most = !rs_late || rs_two < 1 ? 0 : (int)onto.count < 2 && !rs_steady ? 1 : rp_between > 0 ? (int)onto.count : 0;
+    id<MTLTexture> out = rs_ensure(&rs_out[t->out], w, h, format, usage, keep), beside[PLAN_ROOM] = { nil };
     BOOL there = out != nil && (!t->apart || rs_lay_program());
-    if (most > 1) for (int i = 0; i < 2; i++) there &= (beside[i] = rs_ensure(&rs_row[t->out][i], w, h, format, usage, keep)) != nil;
+    const int places = rs_steady ? most : 2;            // for those at other times than the middle
+    if (most > 1 || rs_steady) for (int i = 0; i < places; i++) there &= (beside[i] = rs_ensure(&rs_row[t->out][i], w, h, format, usage, keep)) != nil;
     if (t->apart) for (int i = 0; i < (most > 1 ? most : 1); i++) there &= rs_ensure(&rs_laid[t->out][i], w, h, format, usage, keep) != nil;
     if (!there) { rs_anew = 1; return; }
 
@@ -421,7 +423,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
     rs_anew = 0;
 
     // The plan comes first: how far each made picture is between the two real ones is up to when it shows, and whether anybody would see it at all.
-    FGPair pair = { .many = made > 0 ? most : 0 };
+    FGPair pair = { .many = made > 0 ? most : 0, .steady = rs_steady && made > 0 };
     if (made > 0 && rs_late && rs_two > 0) {
         if (a) rn_plan(&pair, frame_id, called, rs_held, fresh);
         else { rn_left(); rp_pair(&pair, frame_id, called, rs_held, 0, fresh, NULL); }
@@ -454,9 +456,9 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
             double part = pair.part[i];
             id<MTLTexture> from = out;
             const BOOL middle = fabs(part - 0.5) < 1e-6;
-            if (pair.many < 2 || (!middle && used > 1 && fabs(part - 0.5) < 0.2)) part = 0.5;       // both places are taken: then the one in the middle, a little beside its time
+            if (pair.many < 2 || (!middle && used >= places && fabs(part - 0.5) < 0.2)) part = 0.5;       // both places are taken: then the one in the middle, a little beside its time
             else if (!middle) {
-                from = used < 2 ? beside[used++] : nil;
+                from = used < places ? beside[used++] : nil;
                 const int good = from && redstone_times(end, a ? a->way : NULL, (float)part, rs_places[before].color.t, p->color.t, out, from, last, why, sizeof why);
                 failed = good ? 0 : failed + 1;
                 if (!good) continue;                    // nobody sees that one, and all else goes on
@@ -479,7 +481,8 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
 
     // When all of it is to show.
     t->gap = rs_late && rs_two > 0 ? 0.7e-9 * atomic_load(&rp_least_ns) : fmin(fmax(fg_ema_dt * 0.35, 0.004), 0.014);
-    double until[PLAN_MOST] = { 0 };
+    double until[PLAN_ROOM] = { 0 };
+    if (pair.steady && pair.unseen && fl_is(real)) { ((WinMacLate *)(id)real)->unseen = YES; fg_note_left_out(); }
     pair.given = rl_now();
     rp_end ends = nil;
     void (^soon)(double) = nil;
@@ -489,7 +492,7 @@ static void rs_order(struct rs_turn *t, u64 drawn, id<CAMetalDrawable> real, u64
         for (int i = 0; i < n; i++) t->made[i].at = a->made_at[i];
         t->real_at = a->real_at;
     } else if (several) {
-        double at[PLAN_MOST];
+        double at[PLAN_ROOM];
         rn_row(&pair, at, until, &t->real_at);
         for (int i = 0; i < n; i++) t->made[i].at = at[i];
     } else if (made > 0) {
@@ -594,6 +597,7 @@ static int rs_presenting(int mine, int want)
     for (int n = atomic_exchange(&rs_seen, 0) + atomic_exchange(&fl_more, 0); n > 0; n--) fg_note_shown();
     rs_onto = nil;                          // what the last one did not need is nobody's any more
     rs_two = -1;
+    rs_steady = 0;
     const BOOL makes = rs_makes(&rs_choice), late = mine && makes && fl_asked() && fl_ready();
     if (late && !rs_late) { wr_drains(); rs_late = YES; rn_anew(); }
     if (!mine && rs_late) { fl_drain(); rs_late = NO; rn_anew(); }      // a picture that is recorded: Metal 3 draws it, and only to the window's own
@@ -613,7 +617,12 @@ static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong 
     rs_called = asked;
     if (!rs_late) return NO;
     int bare = 0;
-    if (want) rs_two = rp_two(asked, &bare);
+    if (want) {
+        rs_two = rp_two(asked, &bare);
+        // A steady rate decides in place of that, once the screen is known and pictures at other times than the middle can be made.
+        const int steady = rs_two >= 0 ? rp_rate(asked, fg_clean() && atomic_load(&fg_snap_valid) ? fg_snap_dt : 0, rs_before >= 0 && !rs_anew, fg_project_target()) : 0;
+        if (steady) { rs_steady = 1; rs_two = steady; bare = 0; }
+    }
     const double until = fl_until(asked * 1e-9);
     const u64 lets = fl_lets(bare, until);
     const int made = !want || !rs_two ? 0 : rs_two > 1 ? rs_two : 1, all = made > 1 ? made + 1 : 2;

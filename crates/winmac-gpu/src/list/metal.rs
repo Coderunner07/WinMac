@@ -397,6 +397,22 @@ fn append_constants(out: &mut Vec<u8>, dwords: u32) -> &mut [[u8; 4]] {
     out[base..].as_chunks_mut::<4>().0
 }
 
+/// mac: `WINMAC_METAL_LIST_BATCH_BUFFERS=1` (off unless set): defers draw-time
+/// mirroring of pure buffer descriptor slots (`CONSTANT` / `PLACED` buffer) and
+/// clears into a per-command-list batch flushed every 1,024 slots, on heap
+/// switches, and on segment close, while still mirroring texture/table/mip slots
+/// immediately for `depth_at` and `texback_at`.
+fn list_batch_buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_LIST_BATCH_BUFFERS");
+        if on {
+            tracing::info!("WINMAC_METAL_LIST_BATCH_BUFFERS=1: batching draw-time buffer descriptor mirroring per command-list segment");
+        }
+        on
+    })
+}
+
 /// One list's recording.
 pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
@@ -445,6 +461,9 @@ pub(crate) struct Recording {
     twin_uses: std::collections::HashMap<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
+    /// Deferred pure-buffer descriptor slots batched until segment close or cap (`WINMAC_METAL_LIST_BATCH_BUFFERS=1`).
+    pending_buf_twin: Option<&'static crate::descriptor::metal::MetalHeap>,
+    pending_buf_slots: Vec<(u32, u64)>,
     /// `WINMAC_TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
@@ -507,6 +526,8 @@ impl Default for Recording {
             vertex: [None; 16],
             twin_uses: std::collections::HashMap::new(),
             pending_twin_uses: Vec::new(),
+            pending_buf_twin: None,
+            pending_buf_slots: Vec::new(),
             texback_targets: Vec::new(),
             pending_clears: Vec::new(),
             pending_rt: crate::metal::rt::PendingRtBatch::default(),
@@ -584,7 +605,13 @@ impl MetalSlot {
     unsafe fn with_recording_mut<R>(&self, f: impl FnOnce(&mut Recording) -> R) -> R {
         // SAFETY: exclusive open-list recorder invariant upheld by caller.
         let slot = unsafe { &mut *self.recording.get() };
-        let r = slot.get_or_insert_with(Recording::default);
+        let r = slot.get_or_insert_with(|| {
+            let mut rec = Recording::default();
+            if list_batch_buffers_on() {
+                rec.pending_buf_slots.reserve(Recording::PENDING_BUF_FLUSH_AT);
+            }
+            rec
+        });
         f(r)
     }
 
@@ -958,7 +985,33 @@ impl Recording {
         self.current.pins = pins;
     }
 
+    const PENDING_BUF_FLUSH_AT: usize = 1024;
+
+    /// Mirrors any batched buffer descriptor slots for this recording (caller
+    /// must already be inside `memory::collecting_into`).
+    fn flush_pending_buf_sync(&mut self) {
+        if let Some(twin) = self.pending_buf_twin.take()
+            && !self.pending_buf_slots.is_empty()
+        {
+            twin.sync_indices(&mut self.pending_buf_slots);
+            self.pending_buf_slots.clear();
+        }
+    }
+
+    /// Mirrors any batched buffer descriptor slots while pinning wraps into the
+    /// current segment's `Pins` (for `with_state` callers outside `collecting_into`).
+    fn flush_pending_buf_sync_collecting(&mut self) {
+        if self.pending_buf_slots.is_empty() {
+            self.pending_buf_twin = None;
+            return;
+        }
+        let mut pins = std::mem::take(&mut self.current.pins);
+        crate::metal::memory::collecting_into(&mut pins, || self.flush_pending_buf_sync());
+        self.current.pins = pins;
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
+        self.flush_pending_buf_sync_collecting();
         self.flush_pending_rt_collecting();
         self.flush_pending_clears("close_with");
         self.discards.end();
@@ -1339,6 +1392,7 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
+        let batch_bufs = list_batch_buffers_on();
         for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
             let resolved = match last_slot {
                 Some((s, handle, start, end, step, twin)) if s == u.slot => Some((handle, start, end, step, twin)),
@@ -1362,7 +1416,23 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
-                    if twin.needs_mirror(index, at) {
+                    let mirror_kind = if batch_bufs {
+                        twin.needs_mirror_kind(index, at)
+                    } else {
+                        twin.needs_mirror(index, at).then_some(false)
+                    };
+                    if let Some(is_buf_or_clear) = mirror_kind {
+                        if is_buf_or_clear {
+                            if self.pending_buf_twin.is_some_and(|pt| !std::ptr::eq(pt, twin)) {
+                                self.flush_pending_buf_sync();
+                            }
+                            self.pending_buf_twin = Some(twin);
+                            self.pending_buf_slots.push((index, at));
+                            if self.pending_buf_slots.len() >= Self::PENDING_BUF_FLUSH_AT {
+                                self.flush_pending_buf_sync();
+                            }
+                            continue;
+                        }
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
                             if !dirty_heap.is_empty() {
@@ -1458,6 +1528,7 @@ impl Recording {
         }
         // A replaced program (`WINMAC_SHADER_REPLACE`): the views its tables hold, said once.
         if t.root_srvs.contains(&crate::shader_replace::SLOT_TABLES) && crate::shader_replace::logs_views(&shader.hash) {
+            self.flush_pending_buf_sync();
             let views: Vec<String> = translated
                 .used
                 .iter()
@@ -2460,7 +2531,15 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         let stage_args = std::mem::take(&mut r.stage_args);
         let mut arg_places = std::mem::take(&mut r.arg_places);
         arg_places.clear();
-        *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, ..Default::default() };
+        let mut pending_buf_slots = std::mem::take(&mut r.pending_buf_slots);
+        pending_buf_slots.clear();
+        if pending_buf_slots.capacity() > 4096 {
+            pending_buf_slots = Vec::new();
+        }
+        if list_batch_buffers_on() && pending_buf_slots.capacity() < Recording::PENDING_BUF_FLUSH_AT {
+            pending_buf_slots.reserve(Recording::PENDING_BUF_FLUSH_AT);
+        }
+        *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, pending_buf_slots, ..Default::default() };
     });
     if crate::mask_count::on() {
         crate::mask_count::reset(this, pipeline);
@@ -2536,6 +2615,7 @@ extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
     // SAFETY: the title passes `count` heaps.
     let hs = unsafe { std::slice::from_raw_parts(heaps, count.min(2) as usize) };
     with_state(this, |r| {
+        r.flush_pending_buf_sync_collecting();
         r.heaps = [0; 2];
         r.heap_spans = [None; 2];
         for &h in hs {

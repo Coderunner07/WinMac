@@ -131,6 +131,11 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 if [ "${WINMAC_GPU:-}" = metal ]; then
   # Wine can wake the spatial mixer before a full period fits in its buffer.
   d WINMAC_AUDIO_STEADY 1
+  # Native ARM64 Wine can also hand the title a period over 768 frames, which its own sound buffer never gets
+  # through: the picture stands still and the title ends itself half a minute later (a headset in a call, an output at
+  # 44.1 kHz). Such a period is set back to 10 ms; up to that length nothing changes. On for every Apple family, as
+  # nothing in it depends on the GPU; measured on family 10 (M5 Max) only. 0 turns it off.
+  d WINMAC_AUDIO_MAX_PERIOD 768
   # Native ARM64 Wine (WINMAC_WINE_ARM64=1): a 20 ms reserve in front of CoreAudio for the title's output stream
   # (coreaudio-underrun-cushion.patch). The stream holds one period, so one late wake under a busy CPU was heard
   # as a dropout. Measured on Apple family 10 only (24 GB M5 Pro, 19 Dec 2026, FSR 4, hardware rays): 3 underruns in
@@ -378,6 +383,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   elif [ "${WINMAC_REDSTONE_FG:-0}" = 1 ]; then
     echo "AMD Redstone was asked for and is not set up: MetalFX makes the generated frames. Setup: sh tools/macos/redstone/install.sh" >&2
   fi
+  # With 3x, 4x or a target: one made picture is left out when pictures have queued up at the display. Measured on Apple
+  # family 10 (M5 Pro) only, so on there. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_CATCH_UP 1; else d WINMAC_METALFX_FG_CATCH_UP 0; fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
   # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved
@@ -387,6 +395,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # The sun's shadow for every pixel, by the title's own programs for it: edges in the sun lose their teeth. On Apple
   # family 10 (M5, M6), where it costs little (an M6 is not measured). On the other families it comes with WINMAC_PRO_LOOK=1. 0 turns it off.
   if [ "$fg_family" = 1010 ]; then d WINMAC_FULL_SUN_SHADOWS 1; fi
+  # Shorter speaker frames for a DualSense whose Bluetooth link proves too slow for full ones. Applies to: Apple
+  # family 10 (M5, M6), measured on an M5 Pro only. The other families keep the full frames; 1 sends short ones there.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_DUALSENSE_BT_SHORT auto; fi
   # Indirect dispatches from the title's own arguments, but for the first behind a WINMAC_DRAIN_BEFORE commit (the meshlet
   # cull), which keeps the clamp (5): on for Apple family 10 (M5, M6), where far trees and buildings stayed steady in play
   # on an M5 Pro. 1 runs that one directly too and made them blink there. The other families take the clamp (0); on family 8 repro-native.sh may have set 4 before this.

@@ -173,14 +173,14 @@ int main(void)
             || run(d, lib, 11, 0, NO, 2, MARKER) || run(d, lib, 214, -18, NO, 0, MARKER) || run(d, lib, 186, -8, NO, 0, CARD)
             || run(d, lib, -340, 7, NO, 0, MARKER) || run(d, lib, 467, 32, NO, 0, MARKER)
             || run(d, lib, 467, 32, YES, 0, MARKER) || run(d, lib, -352, 0, NO, 0, CROSSING)) return 1;
-        // Two made pictures (WINMAC_METALFX_FG_FACTOR=3): the same movements at one third and at two thirds.
-        for (int part = 1; part < 3; ++part) {
-            back = 1 - part / 3.0f;
+        // Two or three made pictures (WINMAC_METALFX_FG_FACTOR=3 or 4): the same movements at thirds and at quarters.
+        for (int of = 3; of < 5; ++of) for (int part = 1; part < of; ++part) {
+            back = 1 - part / (float)of;
             if (run(d, lib, 11, 0, NO, 0, MARKER) || run(d, lib, 0, 16, NO, 0, MARKER) || run(d, lib, -13, -9, NO, 0, MARKER)
                 || run(d, lib, 0, 0, NO, 0, MARKER) || run(d, lib, 11, 0, YES, 0, MARKER) || run(d, lib, -23, 0, NO, 1, MARKER)
                 || run(d, lib, 11, 0, NO, 2, MARKER) || run(d, lib, 214, -18, NO, 0, MARKER) || run(d, lib, 186, -8, NO, 0, CARD)
                 || run(d, lib, -340, 7, NO, 0, MARKER) || run(d, lib, 467, 32, NO, 0, MARKER)
-                || run(d, lib, -351, 0, NO, 0, CROSSING)) { fprintf(stderr, "(at %d/3)\n", part); return 1; }
+                || run(d, lib, -348, 0, NO, 0, CROSSING)) { fprintf(stderr, "(at %d/%d)\n", part, of); return 1; }
         }
         puts("FG overlay checks passed");
     }

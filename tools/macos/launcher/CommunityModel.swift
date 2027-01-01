@@ -345,6 +345,7 @@ struct SavedConfig: Codable, Identifiable, Equatable {
         out.values[ConfigMapping.runtimeKey] = current.values[ConfigMapping.runtimeKey]
         out.migrateGameApp() // one saved while the switch was a custom value
         out.migrateRedstone()
+        out.migrateFrameFactor()
         return out
     }
 

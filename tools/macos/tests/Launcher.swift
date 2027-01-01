@@ -5,6 +5,70 @@ import Foundation
 #if !BENCH
 @main
 struct LauncherTests {
+    static func developerToolProbes() {
+        let path = "/Applications/Xcode Test.app/Contents/Developer"
+        var calls: [[String]] = []
+        var selected: String? = nil
+        var directoryExists = true
+        var signing: String? = "  test profile\n"
+        var metal = true
+
+        func output(_ command: String, _ arguments: [String]) -> String? {
+            calls.append([command] + arguments)
+            switch command {
+            case "/usr/bin/xcode-select": return selected
+            case "/usr/bin/python3": return signing
+            default: preconditionFailure("Unexpected tool: \(command)")
+            }
+        }
+        func succeeds(_ command: String, _ arguments: [String]) -> Bool {
+            calls.append([command] + arguments)
+            precondition(command == "/usr/bin/xcrun")
+            return metal
+        }
+        func inspect() -> SetupDeveloperTools {
+            SetupDeveloperTools(output: output, isDirectory: { $0 == path && directoryExists })
+        }
+        let selectCall = ["/usr/bin/xcode-select", "-p"]
+        for missing in [nil, "", "relative/path", "/missing/Developer"] as [String?] {
+            selected = missing
+            calls.removeAll()
+            let tools = inspect()
+            precondition(!tools.available)
+            precondition(tools.signingMatch(script: "test", udid: nil, output: output) == nil)
+            precondition(!tools.metalAvailable(succeeds: succeeds))
+            precondition(calls == [selectCall], "Passive Setup invoked a developer-tool shim without a valid toolchain")
+        }
+
+        selected = path + "\n"
+        directoryExists = false
+        calls.removeAll()
+        let stale = inspect()
+        precondition(!stale.available)
+        precondition(stale.signingMatch(script: "test", udid: nil, output: output) == nil)
+        precondition(!stale.metalAvailable(succeeds: succeeds))
+        precondition(calls == [selectCall])
+
+        // Re-check after installation; don't cache the missing status. Paths with spaces and the trailing newline work.
+        directoryExists = true
+        calls.removeAll()
+        let tools = inspect()
+        precondition(tools.available)
+        precondition(tools.signingMatch(script: "test", udid: "mac", output: output) == "test profile")
+        precondition(tools.metalAvailable(succeeds: succeeds))
+        precondition(calls == [selectCall, ["/usr/bin/python3", "-c", "test", "mac"],
+                               ["/usr/bin/xcrun", "metal", "--version"]])
+
+        // An active developer directory need not contain the optional compiler or signing profile.
+        metal = false
+        for unavailable in [nil, " \n"] as [String?] {
+            signing = unavailable
+            precondition(tools.signingMatch(script: "test", udid: nil, output: output) == nil)
+            precondition(!tools.metalAvailable(succeeds: succeeds))
+        }
+        print("Setup developer-tool probes passed")
+    }
+
     static func speakerGraphics() {
         // The live F10 speaker switch can leave the trial bridge selected
         // after a mute. Neither transition may change the chosen upscaler.
@@ -527,6 +591,7 @@ struct LauncherTests {
     }
 
     static func main() throws {
+        developerToolProbes()
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
@@ -577,6 +642,24 @@ struct LauncherTests {
         precondition(app.extra["WINMAC_APP"] == nil && app.environment["WINMAC_APP"] == "1")
         app.values["WINMAC_APP"] = "0"
         precondition(app.environment["WINMAC_APP"] == "0")
+        // The multiplier of frame generation had no menu at first either. It goes with frame generation.
+        var factor = Settings()
+        factor.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        factor.migrateFrameFactor()
+        precondition(factor.extra.isEmpty && factor.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        if Settings.frameGeneration { precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == "3") }
+        // A preset may carry the old form too: what is chosen after a reset to it has to win.
+        let preset = temp.appendingPathComponent("factor-preset.json")
+        var old = Settings()
+        old.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        try JSONEncoder().encode(old).write(to: preset)
+        var again = try LaunchProfile(path: preset.path).reset(Settings())
+        precondition(again.extra.isEmpty && again.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        again.values["WINMAC_METALFX_FG_FACTOR"] = "4"
+        if Settings.frameGeneration { precondition(again.environment["WINMAC_METALFX_FG_FACTOR"] == "4") }
+        factor.values["WINMAC_METALFX_FG"] = "0"
+        factor.values["WINMAC_METALFX_FG_TARGET"] = "120"
+        precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == nil && factor.environment["WINMAC_METALFX_FG_TARGET"] == nil)
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")

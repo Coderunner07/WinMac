@@ -2,6 +2,30 @@
 import Foundation
 import Metal
 
+/// Passive Setup checks must not launch Apple's developer-tool shims before a toolchain is selected.
+struct SetupDeveloperTools {
+    let available: Bool
+
+    init(output: (String, [String]) -> String?, isDirectory: (String) -> Bool = { path in
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+    }) {
+        // xcode-select can report the active directory without asking to install the tools.
+        let path = output("/usr/bin/xcode-select", ["-p"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        available = path.map { $0.hasPrefix("/") && isDirectory($0) } ?? false
+    }
+
+    func signingMatch(script: String, udid: String?, output: (String, [String]) -> String?) -> String? {
+        guard available, let result = output("/usr/bin/python3", ["-c", script, udid ?? ""]) else { return nil }
+        let match = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return match.isEmpty ? nil : match
+    }
+
+    func metalAvailable(succeeds: (String, [String]) -> Bool) -> Bool {
+        available && succeeds("/usr/bin/xcrun", ["metal", "--version"])
+    }
+}
+
 struct Option: Identifiable {
     let id: String
     let name: String
@@ -10,6 +34,8 @@ struct Option: Identifiable {
     var defaultLabel: String {
         switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
+        case "WINMAC_METALFX_FG_FACTOR": "2× (default)"
+        case "WINMAC_METALFX_FG_TARGET": "Off (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
         case "WINMAC_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
@@ -69,6 +95,10 @@ let display = [
     generatedFrames,
     redstoneNeural,
     redstonePictures,
+    Option("METALFX_FG_FACTOR", "MetalFX multiplier", "2:2×|3:3×|4:4×",
+           "How many frames are shown for each one the game draws: 30 becomes 60, 90 or 120. More look smoother, cost GPU time and make the controls answer a little later. Use 4× on a 120 Hz screen. Measured on M5 only. Also in the game: F10, FG multiplier."),
+    Option("METALFX_FG_TARGET", "Steady frame rate", "0:Off|60:60 a second|80:80 a second|120:120 a second",
+           "Shows this many frames a second, evenly, while the game's own rate goes up and down: more or fewer are made as needed. It decides in place of the multiplier, with MetalFX and with AMD Redstone. Best at or under your screen's refresh rate. Measured on M5 only. Also in the game: F10, FG target."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
@@ -422,6 +452,14 @@ struct Settings: Codable {
         if let old = extra.removeValue(forKey: redstoneNeural.id), old == "0" { values[redstoneNeural.id] = old }
     }
 
+    // And the multiplier of frame generation, before it had a menu.
+    mutating func migrateFrameFactor() {
+        let key = "WINMAC_METALFX_FG_FACTOR"
+        if let old = extra.removeValue(forKey: key), values[key] == nil, ["2", "3", "4"].contains(old) {
+            values[key] = old
+        }
+    }
+
     static func validCustomKey(_ name: String) -> Bool {
         name.hasPrefix("WINMAC_") && name.utf8.count > 7 && name.utf8.dropFirst(7).allSatisfy {
             (65...90).contains($0) || (48...57).contains($0) || $0 == 95
@@ -613,6 +651,9 @@ struct Settings: Codable {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
+        // The multiplier is MetalFX's: AMD Redstone has its own. The rate is for both.
+        if values[generatedFrames.id] == "3" { options.removeAll { $0.id == "WINMAC_METALFX_FG_FACTOR" } }
+        if values[generatedFrames.id] == "0" { options.removeAll { ["WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_TARGET"].contains($0.id) } }
         // Left to F10, AMD Redstone may still be chosen in the game, and the launch script allows the Neural Engine then too.
         if !options.contains(where: { $0.id == generatedFrames.id }) || !["3", nil].contains(values[generatedFrames.id]) || !neuralPossible {
             options.removeAll { $0.id == redstoneNeural.id }
@@ -1225,6 +1266,7 @@ struct LaunchProfile {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         key = "settings:" + url.path
         var saved = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: url))
+        saved.migrateFrameFactor() // reset() gives the seed back as it is
         saved.migratePad()
         guard saved.padProblem == nil else { throw CocoaError(.fileReadCorruptFile) }
         seed = saved
@@ -1235,6 +1277,7 @@ struct LaunchProfile {
         saved.migrateAspectRatio()
         saved.migrateGameApp()
         saved.migrateRedstone()
+        saved.migrateFrameFactor()
         saved.migratePad()
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         return saved
