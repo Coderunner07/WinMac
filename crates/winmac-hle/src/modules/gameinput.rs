@@ -341,8 +341,8 @@ impl MenuRelease {
 /// The host actions held before filtering, including the View + Menu chord.
 fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down, Backspace.
+    const KEYS: [(u8, u32); 11] = [
         (0x79, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -353,14 +353,16 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x08, menu::RESET),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
         (B, menu::BACK),
+        (Y, menu::RESET),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -368,6 +370,7 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    let keyboard = held;
     for pad in pads.iter().flatten() {
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // mac: View and Menu together.
@@ -380,6 +383,10 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
                 held |= action;
             }
         }
+    }
+    // The menu's hints name the keys or the buttons, by what was used last.
+    if held != 0 {
+        menu::pad_used(held != keyboard);
     }
     held
 }
@@ -1111,11 +1118,11 @@ impl Hub {
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
         if !taken {
-            // F11 (VK_F11 = 0x7A) toggles the Metal Performance Advisor panel.
+            // F11 (VK_F11 = 0x7A) shows or hides the full statistics panel.
             static F11_HELD: AtomicBool = AtomicBool::new(false);
             let f11 = keys.iter().any(|k| k.virtual_key == 0x7A);
             if f11 && !F11_HELD.swap(true, Ordering::AcqRel) {
-                winmac_gpu::advisor::toggle();
+                crate::settings::toggle_panel();
             } else if !f11 {
                 F11_HELD.store(false, Ordering::Release);
             }

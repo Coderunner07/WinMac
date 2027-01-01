@@ -333,6 +333,12 @@ pub(crate) fn made_so_far() -> u64 {
 
 /// Uses skipped because the pipeline was still being made when the frame's wait budget ran out.
 static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// The same since the start.
+static SKIPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn skips_so_far() -> u64 {
+    SKIPS.load(Ordering::Relaxed)
+}
 
 /// Such skips since the last call (for the frame summary).
 pub(crate) fn take_pending_skips() -> u64 {
@@ -366,6 +372,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+            SKIPS.fetch_add(1, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()

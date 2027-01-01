@@ -1,4 +1,5 @@
-//! Metal-adapted performance advisor (`F11`) and long-frame hitch logger (`WINMAC_HITCH_MS`).
+//! Metal-adapted performance advisor (`WINMAC_PERF_ALERTS`) and long-frame hitch logger (`WINMAC_HITCH_MS`). What the
+//! advisor looks at is shown whole by the full statistics panel (`crate::stats`, F11).
 //!
 //! Uses Apple Silicon unified memory telemetry (`metal::governor::figures()`)
 //! and per-frame timing samples to identify the active limiter and surface
@@ -113,6 +114,7 @@ impl State {
     }
 }
 
+/// An alert is on the screen.
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State::new());
 
@@ -148,24 +150,8 @@ fn metal_memory() -> MemorySnapshot {
     MemorySnapshot::default()
 }
 
-/// Toggles the `F11` Metal performance advisor panel.
-pub fn toggle() -> bool {
-    let now = !VISIBLE.fetch_xor(true, Ordering::AcqRel);
-    if !now {
-        overlay::hide_top();
-    } else {
-        let mem = metal_memory();
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let summary = state.summary(mem);
-        let hitches = state.hitch_count;
-        drop(state);
-        overlay::show_at_top(build_panel(summary, hitches));
-    }
-    now
-}
-
 /// Records one presented frame, logging hitches above `WINMAC_HITCH_MS` and
-/// refreshing the `F11` advisor panel when visible (or on auto-alert).
+/// showing the advisor panel on an alert.
 pub(crate) fn record_frame(frame: u64, present_ms: f64) {
     let now = Instant::now();
     let mem = metal_memory();
@@ -198,8 +184,10 @@ pub(crate) fn record_frame(frame: u64, present_ms: f64) {
         return;
     }
     let summary = state.summary(mem);
-    let show = VISIBLE.load(Ordering::Acquire)
-        || (auto_alerts_enabled() && summary.limiter != Limiter::Balanced);
+    let show = auto_alerts_enabled() && summary.limiter != Limiter::Balanced;
+    if VISIBLE.swap(show, Ordering::AcqRel) && !show {
+        overlay::hide_top();
+    }
     if show {
         state.last_panel = Some(now);
         let hitches = state.hitch_count;
@@ -229,7 +217,7 @@ fn build_panel(summary: Summary, hitches: u64) -> Panel {
         Row {
             band: Band::Title,
             spans: vec![
-                Span { column: 1, text: "Metal Performance Advisor (F11 to close)".to_owned(), tone: Tone::Heading },
+                Span { column: 1, text: "Metal Performance Advisor (F11: all numbers)".to_owned(), tone: Tone::Heading },
             ],
         },
         Row {

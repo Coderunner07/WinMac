@@ -1,5 +1,5 @@
 // WinMac by sahib453 and the WinMac contributors, https://github.com/sahib453/WinMac. GPL-3.0-or-later, credit required: see NOTICE.
-// swiftc tools/macos/{launcher/{Launch,CommunityModel,Catalogue,ConfigFacts},tests/CatalogueTests}.swift -o target/test-catalogue && target/test-catalogue
+// swiftc tools/macos/{launcher/{Launch,CommunityModel,Catalogue,ConfigFacts,Tune},tests/CatalogueTests}.swift -o target/test-catalogue && target/test-catalogue
 import Foundation
 
 @main
@@ -10,6 +10,8 @@ struct CatalogueTests {
         chips(c)
         tabs(c)
         goals(c)
+        plans(c)
+        guide(c)
         facts(c)
         switchesReachTheGame(c)
         optionsReachTheGame()
@@ -162,6 +164,27 @@ struct CatalogueTests {
             let wins = F10.wins(F10.read("frame_generation = \(word)\n"), over: Settings(), in: c)
             precondition(wins.map(\.chosen) == (chosen.map { [$0] } ?? []) && wins.allSatisfy { $0.asked == "MetalFX (default)" }, "\(word): \(wins)")
         }
+        // The multiplier saved in F10 is one for both makers of frames. AMD Redstone takes it over the launcher's own;
+        // MetalFX takes the launcher's. With a steady frame rate it decides nothing.
+        func multiplier(_ text: String, _ set: [String: String]) -> [String] {
+            var s = Settings()
+            for (key, value) in set { s.choose(key, value) }
+            return F10.wins(F10.read(text), over: s, in: c).filter { $0.key == "frame_generation_factor" }.map { "\($0.id) \($0.chosen), \($0.asked)" }
+        }
+        let maker = generatedFrames.id, metal = "WINMAC_METALFX_FG_FACTOR", redstone = redstonePictures.id
+        let two = "frame_generation_factor = 2x\n", three = "frame_generation_factor = 3x\n"
+        precondition(multiplier(two, [maker: "3", redstone: "3"]).map { $0.hasPrefix(redstone) } == [true])
+        precondition(multiplier(three, [maker: "3"]).map { $0.hasPrefix(redstone) } == [true])
+        precondition(multiplier(three, [maker: "3", redstone: "3"]).isEmpty, "the same on both sides")
+        precondition(multiplier("frame_generation_factor = default\n", [maker: "3", redstone: "3"]).isEmpty)
+        precondition(multiplier(three, [maker: "1"]).map { $0.hasPrefix(metal) } == [true])
+        precondition(multiplier(three, [maker: "1", metal: "2"]).isEmpty)
+        precondition(multiplier("frame_generation = Redstone\n" + three, [:]).map { $0.hasPrefix(redstone) } == [true], "the maker saved in F10")
+        precondition(multiplier(three, [maker: "0"]).isEmpty)
+        for made in ["1", "3"] {
+            precondition(multiplier(three, [maker: made, "WINMAC_METALFX_FG_TARGET": "60"]).isEmpty)
+            precondition(multiplier(three + "frame_generation_target = 60\n", [maker: made]).isEmpty)
+        }
         // The frame-rate limit is the title's own unless the launcher asks for one.
         var s = Settings()
         precondition(F10.wins(["frame_rate": "30"], over: s, in: c).isEmpty)
@@ -232,8 +255,7 @@ struct CatalogueTests {
         }
         precondition(Set(c.chips.chips.map(\.family)) == Set(c.chips.families.map(\.family)))
         for family in c.chips.families {
-            precondition(family.goals.last?.minGB == 0, "\(family.label): the last rule must fit every Mac")
-            precondition(family.goals.allSatisfy { rule in Goal.all.contains { $0.id == rule.goal } })
+            precondition(family.plans.last?.minGB == 0, "\(family.label): the last plan must fit every Mac")
         }
     }
 
@@ -410,17 +432,100 @@ struct CatalogueTests {
         var own = Settings()
         own.values["WINMAC_DRAW_SCALE"] = "1.2"
         precondition(Goal.current(own) == nil)
+    }
 
-        func pick(_ family: Int?, _ ram: Int, fanless: Bool = false) -> String {
-            Goal.recommended(chips: c.chips, family: family, ram: ram, fanless: fanless).goal.id
-        }
-        precondition(pick(10, 24) == "balanced" && pick(10, 32, fanless: true) == "cool" && pick(10, 16) == "cool")
-        precondition(pick(9, 36) == "smooth" && pick(9, 18) == "cool" && pick(7, 32) == "smooth" && pick(nil, 64) == "smooth")
+    /// The three choices of Play on every kind of Mac.
+    static func plans(_ c: Catalogue) {
+        func plan(_ family: Int?, _ ram: Int, fanless: Bool = false) -> Plan { .of(c.chips, family: family, ram: ram, fanless: fanless) }
         for family in c.chips.families {
             for ram in [8, 16, 18, 24, 32, 48, 128] {
-                let goal = Goal.recommended(chips: c.chips, family: family.family, ram: ram, fanless: false).goal
-                precondition(ram >= goal.minGB, "\(family.label) \(ram) GB")
+                for fanless in [false, true] {
+                    let p = plan(family.family, ram, fanless: fanless)
+                    let goals = Plan.Choice.allCases.map(p.goal)
+                    precondition(Set([p.fps, p.balanced, p.picture]) == Set(goals.map(\.id)), "\(family.label): a plan names a goal that is not there")
+                    precondition(Set(goals.map(\.id)).count == 3, "\(family.label) \(ram) GB: two choices do the same")
+                    precondition(goals.allSatisfy { ram >= $0.minGB || fanless }, "\(family.label) \(ram) GB")
+                    precondition(family.hardwareRays || !goals.contains(where: \.rays), "\(family.label) has no hardware rays")
+                    precondition((p.sure == .measured) == (p.on != nil), "a measured plan says on which Mac")
+                    for choice in Plan.Choice.allCases {
+                        let after = p.apply(choice, to: Settings(), ram: ram)
+                        precondition(p.choice(after) == choice)
+                        precondition((after.values[Plan.steadyKey] == "60") == (p.steady == true && choice == p.recommended))
+                        precondition(p.follows(after, ram: ram) == (choice == p.recommended))
+                        let set = after.values.merging(after.extra) { a, _ in a }
+                        precondition(c.chips.harmful(set, family: family.family).isEmpty, "\(family.label): a recommended switch did harm there")
+                    }
+                }
+            }
+            precondition(c.chips.harmful(MemoryTest.switches, family: family.family).isEmpty)
+            for item in (family.avoid ?? []) + (c.chips.avoid ?? []) {
+                precondition(c[item.key] != nil && !item.values.isEmpty && !item.why.isEmpty, item.key)
+                precondition(!item.values.contains(c[item.key]!.defaultValue(family: family.family)), "\(item.key) is the default on \(family.label)")
             }
         }
+        precondition(plan(10, 24).recommended == .balanced && plan(10, 24).goal(.balanced).id == "balanced")
+        precondition(plan(10, 32, fanless: true).recommended == .fps && plan(10, 16).goal(.fps).id == "cool")
+        precondition(plan(9, 36).goal(plan(9, 36).recommended).id == "smooth" && plan(9, 18).goal(.fps).id == "cool")
+        precondition(plan(7, 32).goal(plan(7, 32).recommended).id == "smooth" && plan(nil, 64).goal(.balanced).id == "smooth")
+
+        // A player's own frame generation stays.
+        var own = Settings()
+        own.values[generatedFrames.id] = "0"
+        precondition(plan(10, 24).apply(.balanced, to: own, ram: 24).values[Plan.steadyKey] == nil)
+        own.values = [Plan.steadyKey: "120"]
+        precondition(plan(10, 24).apply(.balanced, to: own, ram: 24).values[Plan.steadyKey] == "120")
+
+        precondition(c.chips.harmful(["WINMAC_MTL4_ALIAS_VISIBILITY": "1", "WINMAC_METAL_DEFER_LAZY": "1"], family: 9).count == 2)
+        precondition(c.chips.harmful(["WINMAC_MTL4_ALIAS_VISIBILITY": "1", "WINMAC_MTL4_ALIAS_BEFORE": "encoder"], family: 10).isEmpty)
+
+        // The memory test: on, off, and the settings are as before. It is offered on small Macs only, and never on by itself.
+        precondition(MemoryTest.switches.allSatisfy { c[$0.key] != nil })
+        for set in [nil, "16gb"] as [String?] {
+            var s = Settings()
+            s.values["WINMAC_SET"] = set
+            let on = MemoryTest.set(true, in: s), off = MemoryTest.set(false, in: on)
+            precondition(MemoryTest.on(on) && !MemoryTest.on(s) && off.values == s.values && off.extra == s.extra)
+            precondition((on.chosen("WINMAC_METAL_GOVERNOR") == "1") == (set == nil))
+        }
+        precondition(MemoryTest.offered(family: 9, ram: 18) && !MemoryTest.offered(family: 9, ram: 24) && !MemoryTest.offered(family: 7, ram: 16))
     }
+
+    /// The tuning guide names settings and values that exist, and its buttons come to an end.
+    static func guide(_ c: Catalogue) {
+        let options = Dictionary(uniqueKeysWithValues: allOptions.map { ($0.id, $0) })
+        for goal in TuneGoal.allCases {
+            let steps = TuneStep.all(goal)
+            precondition(Set(steps.map(\.id)).count == steps.count)
+            for step in steps {
+                guard case let .ladder(keys, values) = step.action else { continue }
+                for key in keys {
+                    precondition(c[key] != nil, key)
+                    for case let value? in values where value != "0" || options[key]?.choices.contains(where: { $0.0 == "0" }) == true {
+                        precondition(options[key]?.choices.contains { $0.0 == value } ?? (c[key]!.choices?.contains(value) ?? true), "\(key)=\(value)")
+                    }
+                }
+                var s = Settings()
+                s.values["WINMAC_CONSOLE"] = "series-x"
+                s = TuneStep.take(keys, values[0], in: s)
+                var presses = 0
+                while let next = TuneStep.next(keys, values, from: s) {
+                    s = TuneStep.take(keys, next, in: s)
+                    presses += 1
+                    precondition(presses < values.count, "\(step.name) has no end")
+                }
+                precondition(presses == values.count - 1, "\(goal.name), \(step.name): \(presses) presses")
+            }
+        }
+        // A value of the player's own goes to the next step in the same direction.
+        var s = Settings()
+        s.values["WINMAC_UPSCALER_MODE"] = "52%"
+        precondition(TuneStep.next(["WINMAC_UPSCALER_MODE"], ["quality", nil, "50%", "44%"], from: s) == .some("50%"))
+        precondition(TuneStep.next(["WINMAC_UPSCALER_MODE"], ["44%", "50%", nil, "quality"], from: s) == .some(nil))
+        s.values["WINMAC_OUTPUT"] = "1728x1080"
+        precondition(TuneStep.next(["WINMAC_OUTPUT"], ["3840x2160", "2304x1440", "1920x1080", "1280x720"], from: s) == .some("1280x720"))
+        let small = TuneStep.steps(.picture, plan: plan16, family: c.chips.families.first { $0.family == 8 }, ram: 16, hdr: false)
+        precondition(small.map(\.id) == ["upscaler", "render"])
+    }
+
+    private static let plan16 = Plan(minGB: 0, recommended: .fps, fps: "cool", balanced: "smooth", picture: "clear", sure: .untested)
 }

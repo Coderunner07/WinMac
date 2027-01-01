@@ -61,12 +61,47 @@ final class Session: ObservableObject {
             exit(EXIT_FAILURE)
         }
         Settings.runtimeDefault = Settings.defaultRuntime(root: root)
-        settings = profile.restore(defaults.data(forKey: profile.key))
+        let saved = defaults.data(forKey: profile.key)
+        settings = profile.restore(saved)
+        // A new installation starts with what is recommended for this Mac. A preset of the player's own stays as it is.
+        if saved == nil && !profile.isolated { settings = Self.plan.apply(Self.plan.recommended, to: settings, ram: MacHardware.ramGB) }
         // Bring the Wine prefixes' saves and controls into the saves folder before the Controls page reads them.
         if savesShared { SavesFolder.run(root: root, ["prepare"], environment: launchEnvironment) }
         savesFolder = SavesFolder.current(environment: launchEnvironment)
         readF10()
         redstone = settings.redstoneGlance()
+    }
+
+    // MARK: Settings chosen together
+
+    /// What the three choices of Play mean on this Mac.
+    static let plan = Plan.of(Catalogue.app.chips, family: MacHardware.familyNumber, ram: MacHardware.ramGB, fanless: MacHardware.fanless)
+
+    /// The settings before the last change that Play or the tuning guide made, as long as nothing was changed since.
+    struct Undo: Equatable {
+        let before: [[String: String]]
+        let after: [[String: String]]
+        let title: String
+        /// The name of the copy under Configs, when one was made.
+        let kept: String?
+    }
+    @Published private var lastChange: Undo?
+    private static func parts(_ s: Settings) -> [[String: String]] { [s.values, s.extra] }
+    var undo: Undo? { lastChange.flatMap { $0.after == Self.parts(settings) ? $0 : nil } }
+
+    /// Changes settings in one go. A mix of the player's own that would be lost is kept under Configs first.
+    func change(to new: Settings, title: String, backup: String? = nil) {
+        guard !running, new.values != settings.values || new.extra != settings.extra else { return }
+        if let backup { SavedConfigs(defaults: defaults).add(SavedConfig(name: backup, from: settings, backup: true)) }
+        lastChange = Undo(before: Self.parts(settings), after: Self.parts(new), title: title, kept: backup)
+        settings = new
+    }
+
+    func undoChange() {
+        guard !running, let undo else { return }
+        settings.values = undo.before[0]
+        settings.extra = undo.before[1]
+        lastChange = nil
     }
 
     // MARK: Choices made in the game

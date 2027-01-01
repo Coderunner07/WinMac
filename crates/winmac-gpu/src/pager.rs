@@ -121,6 +121,15 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
+/// What the title's stream pool holds and may hold, in bytes (the statistics panel); `None` where its counters are not known.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn stream_pool() -> Option<(u64, u64)> {
+    let t = TITLE.get()?;
+    // SAFETY: the title's counters in its mapped image, eight bytes each; read without its lock, to be shown.
+    let (used, budget) = unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    (budget != 0).then_some((used, budget))
+}
+
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);

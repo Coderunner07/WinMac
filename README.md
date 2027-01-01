@@ -56,7 +56,7 @@ WinMac.app always uses native Metal. On a fresh installation the **Setup** page 
 
 Setup saves a log in `bench-logs/`, and a step that stops can be started again. Native ARM64 Wine (recommended on macOS 27 or newer) and FSR 4 are further parts on the same page. ARM64 Wine comes ready-built like the engine and needs 4 GB and the Game Porting Toolkit 4.0, beta 4 or newer; FSR 4 is compiled on your Mac, so it needs Apple’s developer tools. Once ARM64 Wine is installed the app uses it by default, and Rosetta 2 can be chosen again under **Settings → Speed and memory → Wine runtime**. An update of the app offers its own ready-built engine again; an engine built from source is rebuilt as before.
 
-Once setup finishes, open **Play** and choose how the game should run. One of the four goals is recommended for your Mac. On native Metal, press **F10** or **fn + F10** in game for quick settings. Read step 5 below before the first launch.
+Once setup finishes, open **Play** and choose how the game should run. One of the three choices, **More fps**, **Balanced** or **Best picture**, is recommended for your Mac and set on a new installation; each shows what it changes first and can be undone. The **Tuning guide** page says what to try next. On native Metal, press **F10** or **fn + F10** in game for quick settings. Read step 5 below before the first launch.
 
 ## Quick start
 
@@ -138,11 +138,12 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Single game effects** | `WINMAC_TITLE_SET="volumetrics_quality=0,shadow_soft_shadows=0"` writes single settings of the game over its own preset; `WINMAC_TITLE_DUMP=1` logs every name and value. Unknown or bad entries are logged and ignored. Effects not checked in play | the game’s own |
 | **Output size** | `WINMAC_OUTPUT=1280x720` (or `1664x936`) | the title's own, 1920x1080 |
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
-| **Adaptive frame generation** | F10 > FG target (60, 80 or 120 a second), or WinMac.app > Settings > Picture. An even rate while the game's own goes up and down. Applies to: Apple family 10 (M5), measured on M5 Pro only | off |
-| **3x or 4x frame generation** | F10 > FG multiplier, or WinMac.app > Settings > Picture. Smoother, with more delay. Applies to: Apple family 10 (M5), measured on M5 Pro only | 2x |
+| **Adaptive frame generation** | F10 > Speed > Steady frame rate (60, 80 or 120 a second), or WinMac.app > Settings > Picture. An even rate while the game's own goes up and down. Applies to: Apple family 10 (M5), measured on M5 Pro only | off |
+| **3x or 4x frame generation** | F10 > Speed > Frame generation multiplier, or WinMac.app > Settings > Picture. Smoother, with more delay. Applies to: Apple family 10 (M5), measured on M5 Pro only | 2x |
 | **HDR** | F10 > HDR page: on or off, brightness, dark areas and more, or `WINMAC_HDR=1` | off |
 | **Mouse look** | Click the window to capture the mouse; **F6** or **Option+Esc** releases it. F10 > Mouse look speed | on |
-| **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
+| **Full statistics panel** | F10 > Stats, or **F11**. Frame times, what holds the rate back, processor, graphics, memory and loading. Its background and size can be changed there | off |
+| **Frame-rate counter** | F10 > Stats > Small counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
 | **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less automatically give empty Metal heaps back past 45 % of memory (not a cap) |
 
 Examples:

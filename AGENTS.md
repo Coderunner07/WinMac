@@ -162,7 +162,8 @@ To quit: the game's own menu, or close the window. If it hangs:
 - A new switch needs an entry in `tools/macos/launcher/data/switches.json`: its name in plain words, what it does, its
   default, and by Apple family where it was measured (`tested`, `effect`). WinMac.app explains switches from that file,
   and `cargo test -p xtask` fails when a launch script or guide names one that it lacks. A new chip is one line in
-  `chips.json` beside it.
+  `chips.json` beside it. That file also says what the three choices of Play set on each kind of Mac (`plans`), how sure
+  that is, and which switch values did harm there (`avoid`).
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
 - **Strict, in everything you write for this repository** (code, comments, docs, tests, commit messages, pull

@@ -51,7 +51,7 @@ ditto -x -k "$zip" unpacked
     "$work/test-community"
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
         tools/macos/launcher/CommunityModel.swift tools/macos/launcher/Catalogue.swift tools/macos/launcher/ConfigFacts.swift \
-        tools/macos/tests/CatalogueTests.swift -o "$work/test-catalogue"
+        tools/macos/launcher/Tune.swift tools/macos/tests/CatalogueTests.swift -o "$work/test-catalogue"
     "$work/test-catalogue"
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
         tools/macos/launcher/Engine.swift tools/macos/tests/EngineTests.swift -o "$work/test-engine"

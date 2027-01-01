@@ -23,9 +23,9 @@ pub enum Live {
     FrameGenerationClean = 3,
     /// Anti-lag ([`crate::anti_lag`]): 0 off, 1 on.
     AntiLag = 4,
-    /// Pictures shown for each of the title's with MetalFX: 2, 3 or 4.
+    /// Pictures shown for each of the title's, by whoever makes them: 2, 3 or 4.
     FrameGenerationFactor = 5,
-    /// Pictures shown a second with MetalFX, however many the title makes: 0 off, 40 to 240.
+    /// Pictures shown a second, however many the title makes and whoever makes the others: 0 off, 40 to 240.
     FrameGenerationTarget = 6,
 }
 
@@ -74,7 +74,7 @@ pub fn watch(open: bool) {
 
 /// Whether the bridge is to be asked at the present of `frame`.
 pub(crate) fn asks_maker(frame: u64) -> bool {
-    WATCHED.load(Ordering::Acquire) && frame % LOOK == 0
+    (WATCHED.load(Ordering::Acquire) || crate::stats::on()) && frame % LOOK == 0
 }
 
 /// The bridge's answer; one that does not know the question says no to it.

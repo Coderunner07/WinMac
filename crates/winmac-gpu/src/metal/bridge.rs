@@ -224,6 +224,36 @@ pub(crate) struct MemoryArgs {
     pub(crate) resident: u64,
 }
 
+/// What the bridge counts for the statistics panel (`struct sheet_numbers` in tools/metal/bridge/sheet.h says what each
+/// is). Sizes have their width in the high half.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SheetNumbers {
+    pub(crate) shown: f64,
+    pub(crate) cpu_all: f64,
+    pub(crate) cpu_game: f64,
+    pub(crate) cores: u64,
+    pub(crate) gpu_cores: u64,
+    pub(crate) footprint: u64,
+    pub(crate) memory: u64,
+    pub(crate) memory_used: u64,
+    pub(crate) swap: u64,
+    pub(crate) pressure: u64,
+    pub(crate) heat: i64,
+    pub(crate) scaler_in: u64,
+    pub(crate) scaler_out: u64,
+    pub(crate) window: u64,
+    pub(crate) fsr4: u64,
+    pub(crate) chip: [u8; 64],
+}
+
+impl Default for SheetNumbers {
+    fn default() -> Self {
+        // SAFETY: numbers and bytes, for which zero is a value.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 /// `placed`'s: the title's alias pool as a placement heap
 /// (`super::poolheap`). `op` 0: the size and alignment a private texture of
 /// the description takes in a heap; 1: a placement heap of `size` bytes; 2:
