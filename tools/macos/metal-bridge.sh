@@ -1752,6 +1752,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         6: pictures shown a second, whatever the title draws (0 off, 40 to 240, 1 as WINMAC_METALFX_FG_TARGET says).
 //   op 3: changes nothing; `value` returns who really makes the pictures in between, and why (fg-maker.h).
 #include "fg-maker.h"
+static int fl_asked(void);                          // fg-late.h
 #define PANELS 3
 static os_unfair_lock panel_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLTexture> panel_tex[PANELS];
@@ -1837,7 +1838,8 @@ static NTSTATUS panel(void *p)
             const int was = fg_project_target();
             atomic_store(&fg_target_asked, a->value == 1 ? -1 : (int)a->value);
             a->value = fg_project_target();
-            a->ok = mfx_fg_ok && mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled();
+            // With AMD Redstone it is that one's own clock (redstone-steady.h), which needs the window to be asked late.
+            a->ok = mfx_fg_ok && (rs_choice.wanted ? fl_asked() : mfx_fg_mtl4_ok && fg_project_enabled && fg_settle_mode() == 1 && mtl4_cmd_active() && mtl4_fx_enabled());
             if ((int)a->value != was) fprintf(stderr, "winmac_metal: FG target %llu a second (the settings)\n", a->value);
         } else if (a->op == 2 && a->slot == 5) {
             mfx_fg_init();

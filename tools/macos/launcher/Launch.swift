@@ -97,8 +97,8 @@ let display = [
     redstonePictures,
     Option("METALFX_FG_FACTOR", "MetalFX multiplier", "2:2×|3:3×|4:4×",
            "How many frames are shown for each one the game draws: 30 becomes 60, 90 or 120. More look smoother, cost GPU time and make the controls answer a little later. Use 4× on a 120 Hz screen. Measured on M5 only. Also in the game: F10, FG multiplier."),
-    Option("METALFX_FG_TARGET", "MetalFX target rate", "0:Off|60:60 a second|80:80 a second|120:120 a second",
-           "Shows this many frames a second, evenly, while the game's own rate goes up and down: more or fewer are made as needed. It decides in place of the multiplier. Best at or under your screen's refresh rate. Measured on M5 only. Also in the game: F10, FG target."),
+    Option("METALFX_FG_TARGET", "Steady frame rate", "0:Off|60:60 a second|80:80 a second|120:120 a second",
+           "Shows this many frames a second, evenly, while the game's own rate goes up and down: more or fewer are made as needed. It decides in place of the multiplier, with MetalFX and with AMD Redstone. Best at or under your screen's refresh rate. Measured on M5 only. Also in the game: F10, FG target."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
     Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
@@ -651,8 +651,9 @@ struct Settings: Codable {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
-        // MetalFX's: AMD Redstone has its own multiplier and keeps its own times.
-        if ["0", "3"].contains(values[generatedFrames.id]) { options.removeAll { ["WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_TARGET"].contains($0.id) } }
+        // The multiplier is MetalFX's: AMD Redstone has its own. The rate is for both.
+        if values[generatedFrames.id] == "3" { options.removeAll { $0.id == "WINMAC_METALFX_FG_FACTOR" } }
+        if values[generatedFrames.id] == "0" { options.removeAll { ["WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_TARGET"].contains($0.id) } }
         // Left to F10, AMD Redstone may still be chosen in the game, and the launch script allows the Neural Engine then too.
         if !options.contains(where: { $0.id == generatedFrames.id }) || !["3", nil].contains(values[generatedFrames.id]) || !neuralPossible {
             options.removeAll { $0.id == redstoneNeural.id }

@@ -201,7 +201,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation_target",
         page: Page::Picture,
         label: "FG target (adaptive)",
-        about: "Frame generation makes as many pictures as it takes to show this many a second, evenly, while the title's own rate goes up and down. It decides in place of the multiplier. Measured on M5 only.",
+        about: "Frame generation makes as many pictures as it takes to show this many a second, evenly, while the title's own rate goes up and down. It decides in place of the multiplier, with MetalFX and with Redstone. Measured on M5 only.",
         target: Target::FrameGenerationTarget,
         choices: &[c("off", 0.0), c("60", 60.0), c("80", 80.0), c("120", 120.0)],
         when: When::Now,
