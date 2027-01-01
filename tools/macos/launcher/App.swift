@@ -108,6 +108,9 @@ struct Launcher: View {
             Section("This Mac") { ForEach(Page.tools, id: \.self) { item($0) } }
             Section("WinMac") {
                 link("Community", "person.2", "https://fluxer.gg/z1ZmC3sG")
+                Link(destination: URL(string: "https://buymeacoffee.com/sahib453")!) {
+                    Label { Text("Support") } icon: { Image(systemName: "heart.fill").foregroundStyle(heartRed) }
+                }.buttonStyle(.plain).help("Opens Buy Me a Coffee in your browser")
             }
         }
         .listStyle(.sidebar)
