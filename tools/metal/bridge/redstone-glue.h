@@ -6,6 +6,7 @@
 #include "redstone.h"
 #include "redstone-net.h"
 #include "redstone-times.h"
+#include "redstone-agree.h"
 #include "redstone-engine.h"
 #include <algorithm>
 #include <atomic>
@@ -245,6 +246,8 @@ struct Pictures {
     double takes = 0;                            // what that took in Setup's test (s)
     std::shared_ptr<rsnet::Times> times;         // what makes pictures at other times than the middle; there when `timed` says 2
     std::atomic<int> timed{0};                   // 0 not asked for, 1 being made, 2 there, 3 not to be had
+    std::shared_ptr<rsnet::Agree> agree;         // the look at both real pictures (WINMAC_REDSTONE_AGREE), there when `agrees` says 2
+    std::atomic<int> agrees{0};                  // as `timed`
     ~Pictures() { rs_close(net); }
 };
 
@@ -329,6 +332,8 @@ bool neural_asked()
 }
 // WINMAC_REDSTONE_CLEAN=1 keeps every picture off the Neural Engine, whatever its size: that last step looks at the title's depth and motion, which are the next picture's by then.
 bool clean_asked() { const char *e = getenv("WINMAC_REDSTONE_CLEAN"); return e && !strcmp(e, "1"); }
+// WINMAC_REDSTONE_AGREE=1: every made picture is held against both real ones (redstone-agree.h).
+bool agree_asked() { static const bool asked = [] { const char *e = getenv("WINMAC_REDSTONE_AGREE"); return e && !strcmp(e, "1"); }(); return asked; }
 // Its library lies beside the bridge.
 std::string engine_library()
 {
@@ -546,16 +551,36 @@ std::shared_ptr<Pictures> there()
     return programs.load(std::memory_order_acquire) == 2 ? made : nullptr;
 }
 
+// What looks at a picture like `out` once the network has made it. The first question has it made in the background, and until then pictures are shown as they are. NULL: not asked for, not yet or never.
+rsnet::Agree *agree_for(const std::shared_ptr<Pictures> &with, id<MTLTexture> out)
+{
+    if (!agree_asked() || !out) return nullptr;
+    int is = 0;
+    if (!with->agrees.compare_exchange_strong(is, 1)) return is == 2 && with->agree->made.pixelFormat == out.pixelFormat ? with->agree.get() : nullptr;
+    const MTLPixelFormat format = out.pixelFormat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        std::string wrong;
+        with->agree = rsnet::agree_open(with->net, format, wrong);
+        if (with->agree) fprintf(stderr, "winmac_metal: AMD Redstone's pictures are held against both real ones (WINMAC_REDSTONE_AGREE)\n");
+        else fprintf(stderr, "winmac_metal: AMD Redstone's pictures are not held against the real ones: %s\n", wrong.c_str());
+        with->agrees.store(with->agree ? 2 : 3, std::memory_order_release);
+    });
+    return nullptr;
+}
+
 } // namespace
 
 extern "C" int redstone_make(id<MTLCommandBuffer> commands, const struct redstone_picture *p, char *why, size_t room)
 {
     const std::shared_ptr<Pictures> with = there();
     if (!with) { say(why, room, "AMD Redstone was not ready"); return -1; }
-    const Asked a = asked(with, p);
+    Asked a = asked(with, p);
+    rsnet::Agree *const agree = a.in.depth_before || !p->before ? nullptr : agree_for(with, p->out);       // our own last step looks at the real ones itself
+    if (agree) a.in.output = agree->made;
     char wrong[300] = "";
     const int got = rs_encode(with->net, commands, &a.in, &a.frame, wrong, sizeof wrong);
     if (got < 0) { say(why, room, std::string("AMD Redstone refused a picture: ") + wrong); return -1; }
+    if (got > 0 && agree && !rsnet::agree_put(with->net, *agree, commands, p->before, p->now, agree->made, p->out, p->fence)) { say(why, room, "the command buffer takes no more work"); return -1; }
     encoded(with, a, commands);
     return got;
 }
@@ -594,7 +619,13 @@ extern "C" int redstone_act(struct redstone_ahead *of, int act, id<MTLCommandBuf
 {
     char wrong[300] = "";
     of->turn.in.fence = fence;
-    if (rs_act(of->with->net, act, commands, &of->turn.in, nullptr, of->turn, wrong, sizeof wrong) == 1) return 1;
+    const RSInput in = of->turn.in;
+    rsnet::Agree *const agree = act == 2 ? agree_for(of->with, in.output) : nullptr;
+    if (agree) of->turn.in.output = agree->made;
+    if (rs_act(of->with->net, act, commands, &of->turn.in, nullptr, of->turn, wrong, sizeof wrong) == 1) {
+        if (!agree || rsnet::agree_put(of->with->net, *agree, commands, in.color_before, in.color, agree->made, in.output, fence)) return 1;
+        snprintf(wrong, sizeof wrong, "the command buffer takes no more work");
+    }
     say(why, room, std::string("AMD Redstone refused an act: ") + wrong);
     return 0;
 }
