@@ -3,7 +3,212 @@ import Foundation
 
 @main
 struct CommunityTests {
-    static func main() {
+    static func fileTests() throws {
+        let frameGeneration = Settings.frameGeneration, proLook = Settings.proLook
+        Settings.frameGeneration = true
+        defer { Settings.frameGeneration = frameGeneration; Settings.proLook = proLook }
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("graphics.json")
+        let suite = "winmac.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = try LaunchProfile()
+        let output = "WINMAC_OUTPUT"
+        let fg = "WINMAC_METALFX_FG"
+        var local = Settings(exe: "/private/game.exe", folder: "/private", profile: "/private/game.toml", keepLog: true)
+        local.values = [wineRuntime.id: "arm64-fex", "WINMAC_KEYMAP": "xbox", "WINMAC_MOUSE_SENS": "2",
+                        "WINMAC_DUALSENSE": "1", "WINMAC_SETTINGS_MENU": "0", "WINMAC_PRIVATE": "secret", fg: "0"]
+        local.extra = ["WINMAC_WINE_PATH": "/private/wine", "WINMAC_HOTKEY": "F2", "WINMAC_SECRET": "secret"]
+        let original = try JSONEncoder().encode(local)
+        defaults.set(original, forKey: profile.key)
+        var source = Settings()
+        source.values = [output: "1728x1080", upscaler.id: "fsr4-full", "RAYS": "compute", renderQuality.id: "55%"]
+        var expected = local
+        expected.values[fg] = nil
+        expected.values.merge(source.values) { _, v in v }
+        let supported = ConfigFile.Support(fsrInstalled: true, reducedGrid: true, hardwareRays: true)
+        let unsupported = ConfigFile.Support(fsrInstalled: false, reducedGrid: false, hardwareRays: false)
+        try ConfigFile.export(expected, support: supported, to: file)
+        let data = try Data(contentsOf: file)
+        try ConfigFile.export(source, support: supported, to: file)
+        let clean = try Data(contentsOf: file)
+        precondition(data == clean, "private settings leaked")
+        let exported = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let fields = exported["values"] as! [String: Any]
+        precondition(fields.count == 20 && fields[fg] is NSNull && fields["RAYS"] as? String == "compute")
+        let doc = try ConfigFile.read(file)
+        func preview(_ doc: ConfigFile, fsr: Bool = true, grid: Bool = true) throws -> ConfigFile.Preview {
+            try doc.preview(local, support: .init(fsrInstalled: fsr, reducedGrid: grid, hardwareRays: true))
+        }
+        let plan = try preview(doc)
+        precondition(Set(plan.changes.map(\.id)) == Set(source.values.keys).union([fg]))
+        // Cancelling discards this value. Opening a file and computing the diff have no side effects.
+        precondition(defaults.data(forKey: profile.key) == original)
+        func fails(line: Int = #line, _ block: () throws -> Void) {
+            do { try block(); preconditionFailure("unexpected success at line \(line)") } catch {}
+        }
+        fails { _ = try preview(doc, fsr: false) }
+        func parse(_ json: String) throws -> ConfigFile {
+            try Data(json.utf8).write(to: file)
+            return try ConfigFile.read(file)
+        }
+        func patch(_ values: String) throws -> ConfigFile {
+            try parse(#"{"version":1,"values":{\#(values)}}"#)
+        }
+        // Disabled choices can still have old values in Settings, but cannot be set by a file.
+        var dormant = local
+        dormant.values["WINMAC_METALFX_FG_CLEAN"] = "1"
+        dormant.values[upscaler.id] = "fsr4-lite"
+        try ConfigFile.export(dormant, support: supported, to: file)
+        let active = try preview(ConfigFile.read(file))
+        precondition(active.changes.isEmpty)
+
+        // Reject non-files, invalid encodings, oversized documents and malformed objects.
+        fails { _ = try ConfigFile.read(dir) }
+        let pipe = dir.appendingPathComponent("pipe.json")
+        precondition(mkfifo(pipe.path, 0o600) == 0)
+        fails { _ = try ConfigFile.read(pipe) }
+        let empty = #"{"version":1,"values":{}}"#
+        let limit = empty + String(repeating: " ", count: 65536 - empty.utf8.count)
+        let noChanges = try preview(parse(limit))
+        precondition(noChanges.changes.isEmpty)
+        fails { _ = try parse(limit + " ") }
+        for bad in [Data([0xff]), empty.data(using: .utf16LittleEndian)!] {
+            try bad.write(to: file)
+            fails { _ = try ConfigFile.read(file) }
+        }
+        for bad in [#"{"version":1,"values":[]}"#, #"{"version":1,"values":null}"#,
+                    #"{"version":1,"version":1,"values":{}}"#, #"{"version":1,"values":{},}"#,
+                    #"{"version":1.0000000000000000000001,"values":{}}"#, "{", "[]", "{}", #"{"version":1}"#, #"{"values":{}}"#, #"{"version":2,"values":{}}"#,
+                    #"{"version":true,"values":{}}"#, #"{"version":1,"values":{},"exe":"x"}"#] {
+            fails { _ = try parse(bad) }
+        }
+        for key in ConfigMapping.personal.union(ConfigMapping.machine).union(local.extra.keys)
+            .union(["WINMAC_APP", "WINMAC_SKIP_INTRO", "WINMAC_METAL_QUIT_KEY", "WINMAC_HDR", "WINMAC_PRO_LOOK",
+                    "WINMAC_FSR4_MODE", "WINMAC_DIAGNOSTICS", "WINMAC_PRIVATE", "WINMAC_SETTINGS_MENU", "extra", "folder", "profile", "keepLog"]) {
+            fails { _ = try patch("\"RAYS\":\"0\",\"\(key)\":null") }
+        }
+        for bad in [#""RAYS":false"#, #""RAYS":[] "#, #""RAYS":{}"#, #""RAYS":"0","R\u0041YS":"1""#,
+                    #""WINMAC_UPSCALER_MODE":"43%""#, #""WINMAC_FIDELITYFX_METALFX":"fsr4-lite""#, #""RAYS":"0","RAYS":"1""#,
+                    #""RAYS":"$(touch malicious)""#, #""RAYS":1"#, #""WINMAC_OUTPUT":"4000x1""#,
+                    #""WINMAC_OUTPUT":"3840x2160""#, #""WINMAC_METALFX_FG_CLEAN":"1""#,
+                    #""WINMAC_FIDELITYFX_METALFX":"fsr4-full-rg""#] {
+            fails { _ = try preview(patch(bad), grid: false) }
+        }
+
+        // A partial file changes only the keys supplied, even when clearing an explicit default.
+        let partial = try preview(patch(#""WINMAC_OUTPUT":"1280x720""#))
+        precondition(partial.changes.map(\.id) == [output] && partial.settings.values[fg] == "0")
+        let reset = try preview(patch(#""WINMAC_METALFX_FG":null"#))
+        precondition(reset.changes.map(\.id) == [fg] && reset.settings.values[fg] == nil)
+        var explicit = local
+        explicit.values["RAYS"] = "0"
+        let automatic = try patch(#""RAYS":null"#).preview(explicit, support: unsupported)
+        precondition(automatic.changes.map(\.id) == ["RAYS"] && automatic.settings.values["RAYS"] == nil)
+
+        // Match the current menu and check availability again after the preview.
+        let wide = try preview(patch(#""WINMAC_OUTPUT":"2304x1440","WINMAC_UPSCALER_MODE":"44%""#))
+        precondition(wide.settings.values[output] == "2304x1440")
+        Settings.proLook = true
+        let pro = try patch(#""WINMAC_CONSOLE":"ps5-pro","WINMAC_OUTPUT":"3840x2160""#)
+        let look = try preview(pro)
+        precondition(look.settings.environment["WINMAC_PRO_LOOK"] == "1")
+        fails { _ = try patch(#""WINMAC_CONSOLE":null"#).preview(look.settings, support: supported) }
+        Settings.proLook = false
+        fails { _ = try preview(pro) }
+        fails { _ = try look.confirmed(local, support: supported) }
+
+        // Simulate a default export on macOS 26 and its import on macOS 15.
+        let cleanup = "WINMAC_METALFX_FG_CLEAN"
+        try ConfigFile.export(Settings(), support: supported, to: file)
+        let modernDefaults = try ConfigFile.read(file)
+        let enable = try preview(patch(#""WINMAC_METALFX_FG":"1""#))
+        Settings.frameGeneration = false
+        let cleared = try modernDefaults.preview(dormant, support: unsupported)
+        precondition(Set(cleared.changes.map(\.id)) == [fg, cleanup, upscaler.id])
+        let confirmed = try cleared.confirmed(dormant, support: unsupported)
+        precondition(confirmed.settings.values[fg] == nil && confirmed.settings.values[cleanup] == nil)
+        let omitted = try patch(#""RAYS":"compute""#).preview(dormant, support: unsupported)
+        precondition(omitted.settings.values[fg] == "0" && omitted.settings.values[cleanup] == "1")
+        for key in [fg, cleanup] {
+            for value in ["\"0\"", "\"1\"", "false", "1"] {
+                fails { _ = try preview(patch("\"\(key)\":\(value)")) }
+            }
+        }
+        fails { _ = try enable.confirmed(local, support: supported) }
+        let older = try preview(doc)
+        precondition(older.settings.values == expected.values && older.changes.contains { $0.id == fg })
+        Settings.frameGeneration = true
+        fails { _ = try patch(#""RAYS":"1""#).preview(local, support: unsupported) }
+
+        // Full models round-trip at 1080p. The next larger menu size is valid only with other upscalers.
+        var boundary = source
+        for model in ["fsr4-full", "fsr4-full-exact", "fsr4-full-lossy", "fsr4-full-rg"] {
+            boundary.values[upscaler.id] = model
+            boundary.values[output] = "1920x1080"
+            try ConfigFile.export(boundary, support: supported, to: file)
+            let imported = try ConfigFile.read(file).preview(Settings(), support: supported)
+            precondition(imported.settings.values == boundary.values)
+            let savedFile = try Data(contentsOf: file)
+            boundary.values[output] = "2304x1440"
+            fails { try ConfigFile.export(boundary, support: supported, to: file) }
+            let afterFailure = try Data(contentsOf: file)
+            precondition(savedFile == afterFailure)
+            fails { _ = try preview(patch(#""WINMAC_OUTPUT":"2304x1440","WINMAC_FIDELITYFX_METALFX":"\#(model)""#)) }
+        }
+        boundary.values[upscaler.id] = "fsr4-lite-pixfix"
+        try ConfigFile.export(boundary, support: supported, to: file)
+        let lite = try ConfigFile.read(file).preview(Settings(), support: supported)
+        precondition(lite.settings.values == boundary.values)
+        fails { try ConfigFile.export(source, support: unsupported, to: file) }
+        var newer = local
+        newer.folder = "/new/location"
+        newer.extra["WINMAC_PRIVATE"] = "new"
+        let checked = try plan.confirmed(newer, support: supported)
+        precondition(checked.settings.folder == newer.folder && checked.settings.extra == newer.extra)
+        newer.values[output] = "1280x720"
+        fails { _ = try plan.confirmed(newer, support: supported) }
+        fails { _ = try plan.confirmed(local, support: unsupported) }
+
+        // A failure must keep the previous data or the absence of a profile.
+        defaults.set("unrecognized", forKey: "other")
+        fails { try plan.save(to: defaults, key: "other") }
+        precondition(defaults.string(forKey: "other") == "unrecognized")
+        fails { try plan.save(to: defaults, key: profile.key, flush: { false }) }
+        precondition(defaults.data(forKey: profile.key) == original)
+        fails { try plan.save(to: defaults, key: "absent", flush: { false }) }
+        precondition(defaults.object(forKey: "absent") == nil)
+        fails {
+            try plan.save(to: defaults, key: profile.key, flush: {
+                defaults.removeObject(forKey: profile.key)
+                return true
+            })
+        }
+        precondition(defaults.data(forKey: profile.key) == original)
+
+        try plan.save(to: defaults, key: profile.key)
+        let restored = profile.restore(defaults.data(forKey: profile.key))
+        precondition(restored.values == expected.values && restored.extra == local.extra)
+        precondition(restored.exe == local.exe && restored.folder == local.folder && restored.profile == local.profile && restored.keepLog)
+        try ConfigFile.export(restored, support: supported, to: file)
+        let roundTrip = try Data(contentsOf: file)
+        precondition(roundTrip == data)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        fails { _ = try ConfigFile.read(file) }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+        fails { try ConfigFile.export(local, support: supported, to: file) }
+        let unchanged = try Data(contentsOf: file)
+        precondition(unchanged == data)
+        print("Configuration file tests passed")
+    }
+
+    static func main() throws {
+        try fileTests()
         // The built-in sets mirror tools/community/seed.sql: ids unique, every switch shareable and shell-safe.
         precondition(!builtinConfigs.isEmpty, "built-in configs are missing")
         precondition(Set(builtinConfigs.map(\.id)).count == builtinConfigs.count, "duplicate config id")

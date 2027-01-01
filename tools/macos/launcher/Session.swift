@@ -15,9 +15,29 @@ To avoid in-game pipeline stutters altogether, use Settings → Speed and memory
 final class Session: ObservableObject {
     private let defaults: UserDefaults
     let profile: LaunchProfile
+    private var importing = false
     @Published var settings: Settings {
-        didSet { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
+        didSet {
+            if !importing { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
+        }
     }
+
+    var configSupport: ConfigFile.Support {
+        let family = Catalogue.app.chips.families.first { $0.family == MacHardware.familyNumber }
+        return .init(fsrInstalled: fsrInstalled, reducedGrid: fsrReducedGrid, hardwareRays: family?.hardwareRays == true)
+    }
+
+    func apply(_ preview: ConfigFile.Preview) throws {
+        guard !running else {
+            throw CommunityError(message: configText("Quit the game before importing.", "请先退出游戏再导入配置。"))
+        }
+        let confirmed = try preview.confirmed(settings, support: configSupport)
+        try confirmed.save(to: defaults, key: profile.key)
+        importing = true
+        defer { importing = false }
+        settings = confirmed.settings
+    }
+
     @Published var running = false
     @Published var settingUp = false
     @Published var dmg: URL?

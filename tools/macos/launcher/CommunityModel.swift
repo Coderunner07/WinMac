@@ -389,6 +389,175 @@ final class SavedConfigs {
     }
 }
 
+// MARK: - Local configuration files
+
+// Keep language selection local to file exchange.
+let configChinese = Bundle.preferredLocalizations(from: ["en", "zh-Hans"], forPreferences: Locale.preferredLanguages).first == "zh-Hans"
+
+func configText(_ english: String, _ chinese: String) -> String {
+    configChinese ? chinese : english
+}
+
+/// A patch to Settings.values. Missing keys stay local, null explicitly restores a launcher default.
+/// No paths, controls, personal preferences, runtime, Advanced overrides or future options by default.
+struct ConfigFile: Encodable {
+    private static let keys: Set<String> = [
+        "WINMAC_CONSOLE", "WINMAC_OUTPUT", "RAYS", "WINMAC_UPSCALER_MODE", "WINMAC_FIDELITYFX_METALFX",
+        "WINMAC_METALFX_FG", "WINMAC_METALFX_FG_CLEAN", "WINMAC_METAL_ASPECT_16_9", "WINMAC_METAL_PRESENT_FILTER",
+        "WINMAC_METAL_RETINA", "WINMAC_METAL_INIT_PROBE_RAYS", "WINMAC_WAIT_FOR_CULL", "WINMAC_CROWD_DENSITY",
+        "WINMAC_TRAFFIC_DENSITY", "WINMAC_DRAW_SCALE", "WINMAC_DEPTH_OF_FIELD", "WINMAC_DARK_EDGES",
+        "WINMAC_VIGNETTE", "WINMAC_HEAT_HAZE", "WINMAC_METAL_TEX_MIP_DROP"
+    ]
+    private static let options = allOptions.filter { keys.contains($0.id) && ConfigMapping.shareable($0.id) }
+    private static let allowed = Set(options.map(\.id))
+
+    struct Support: Equatable {
+        let fsrInstalled: Bool
+        let reducedGrid: Bool
+        let hardwareRays: Bool
+    }
+
+    private let version = 1
+    private let values: [String: String?]
+
+    private static func validate(_ value: String?, for option: Option) throws {
+        let choices = option.id == upscaler.id ? Settings().upscalerChoices : option.choices
+        if let value, !choices.contains(where: { $0.0 == value }) {
+            throw CommunityError(message: configText("Invalid choice for ", "选项值无效：") + option.id)
+        }
+    }
+
+    static func export(_ settings: Settings, support: Support, to url: URL) throws {
+        var values: [String: String?] = [:]
+        // The launcher keeps dormant frame-generation choices when their controls are disabled.
+        for option in settings.active where allowed.contains(option.id) {
+            let saved = settings.values[option.id]
+            let value = option.id == upscaler.id && saved == "fsr4-lite" ? nil : saved
+            try validate(value, for: option)
+            values.updateValue(value, forKey: option.id)
+        }
+        let file = ConfigFile(values: values)
+        // Only write a file that could be imported on this Mac.
+        _ = try file.preview(settings, support: support)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(file).write(to: url, options: .atomic)
+    }
+
+    static func read(_ url: URL) throws -> ConfigFile {
+        let invalid = CommunityError(message: configText("Invalid configuration JSON. Expected version and values.",
+                                                         "配置 JSON 无效。需要 version 和 values 字段。"))
+        // Check the opened file itself. A pipe must never block the main thread.
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw invalid }
+        let limit = 64 * 1024
+        let tooLarge = CommunityError(message: configText("Configuration exceeds 64 KiB.", "配置文件超过 64 KiB。"))
+        guard info.st_size <= limit else { throw tooLarge }
+        var data = Data()
+        while let chunk = try handle.read(upToCount: limit + 1 - data.count), !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= limit else { throw tooLarge }
+        }
+        // JSONSerialization also accepts UTF-16/32. Raw NUL bytes cannot occur in UTF-8 JSON.
+        guard !data.contains(0), let json = String(data: data, encoding: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = object["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
+              let fields = object["values"] as? [String: Any] else { throw invalid }
+        guard !CFNumberIsFloatType(version), version == 1 else {
+            throw CommunityError(message: configText("Unsupported configuration version. Expected version 1.",
+                                                      "不兼容的配置版本。仅支持版本 1。"))
+        }
+        let unknown = Set(object.keys).subtracting(["version", "values"]).union(Set(fields.keys).subtracting(allowed))
+        if let key = unknown.sorted().first {
+            throw CommunityError(message: configText("Unknown or protected field: ", "未知或受保护的字段：") + key.prefix(64))
+        }
+        // Foundation tolerates trailing commas and collapses duplicate keys. No valid key or choice contains ':'.
+        guard data.filter({ $0 == UInt8(ascii: ":") }).count == fields.count + 2,
+              json.range(of: #",\s*}"#, options: .regularExpression) == nil else { throw invalid }
+        var values: [String: String?] = [:]
+        for option in options {
+            guard let field = fields[option.id] else { continue }
+            guard field is String || field is NSNull else { throw invalid }
+            let value = field as? String
+            try validate(value, for: option)
+            values.updateValue(value, forKey: option.id)
+        }
+        return ConfigFile(values: values)
+    }
+
+    struct Preview: Identifiable {
+        let id = UUID()
+        let file: ConfigFile
+        let before: [String: String]
+        let support: Support
+        let settings: Settings
+        let changes: [Option]
+
+        // Merge into the live settings again on confirmation. Never restore a snapshot of private fields.
+        func confirmed(_ current: Settings, support: Support) throws -> Preview {
+            guard current.values == before, support == self.support else {
+                throw CommunityError(message: configText("Settings or available components changed. Open the file again.", "设置或可用组件已更改，请重新打开文件。"))
+            }
+            return try file.preview(current, support: support)
+        }
+
+        // UserDefaults.set has no error result. Check the flush and read-back before publishing to Session.
+        func save(to defaults: UserDefaults, key: String, flush: (() -> Bool)? = nil) throws {
+            let data = try JSONEncoder().encode(settings)
+            let previous = defaults.data(forKey: key)
+            guard previous != nil || defaults.object(forKey: key) == nil else {
+                throw CommunityError(message: configText("The current profile is not settings data.", "当前配置的存储格式无效。"))
+            }
+            defaults.set(data, forKey: key)
+            guard (flush ?? defaults.synchronize)(), defaults.data(forKey: key) == data else {
+                if let previous { defaults.set(previous, forKey: key) } else { defaults.removeObject(forKey: key) }
+                guard defaults.synchronize(), defaults.data(forKey: key) == previous else {
+                    throw CommunityError(message: configText("Could not verify the restored settings. Check write permissions and free space.",
+                                                              "无法确认原设置已恢复。请检查写入权限和可用空间。"))
+                }
+                throw CommunityError(message: configText("Could not save settings. Check write permissions and free space.",
+                                                          "无法保存设置。请检查写入权限和可用空间。"))
+            }
+        }
+    }
+
+    func preview(_ current: Settings, support: Support) throws -> Preview {
+        var next = current
+        for (key, value) in values { next.values[key] = value }
+        let changes = Self.options.filter { next.values[$0.id] != current.values[$0.id] }
+        if let size = next.values["WINMAC_OUTPUT"], !next.supportsOutput(size) {
+            throw CommunityError(message: configText("This output size requires Series X.", "此输出分辨率需要 Series X。"))
+        }
+        let active = Set(next.active.map(\.id))
+        // A null only removes a saved choice, even when its control is unavailable on this Mac.
+        for (key, value) in values where value != nil && !active.contains(key) {
+            throw CommunityError(message: configText("Unavailable with these settings: ", "当前组合无法使用：") + key)
+        }
+        if let console = next.values["WINMAC_CONSOLE"], values.keys.contains("WINMAC_CONSOLE"),
+           !next.consoleChoices.contains(where: { $0.0 == console }) {
+            throw CommunityError(message: configText("PS5 Pro look requires at least 24 GB of memory.", "PS5 Pro 画质至少需要 24 GB 内存。"))
+        }
+        if values.keys.contains("RAYS"), ["1", "hybrid"].contains(next.values["RAYS"]), !support.hardwareRays {
+            throw CommunityError(message: configText("This Mac does not support hardware rays.", "本机不支持硬件光追。"))
+        }
+        if values.keys.contains(upscaler.id) || values.keys.contains("WINMAC_OUTPUT"),
+           let value = next.values[upscaler.id], value.hasPrefix("fsr4-") {
+            guard support.fsrInstalled, !Settings.needsReducedGrid(value) || support.reducedGrid else {
+                throw CommunityError(message: configText("Install or update FSR 4 in Setup first.", "请先在设置向导中安装或更新 FSR 4。"))
+            }
+            if value.hasPrefix("fsr4-full"), let size = next.values["WINMAC_OUTPUT"],
+               let height = Int(size.split(separator: "x").last ?? ""), height > 1080 {
+                throw CommunityError(message: configText("Full FSR 4 models require output up to 1080p.", "FSR 4 完整模型的输出最高为 1080p。"))
+            }
+        }
+        return Preview(file: self, before: current.values, support: support, settings: next, changes: changes)
+    }
+}
+
 // MARK: - Server
 
 enum CommunitySort: String, CaseIterable, Identifiable {

@@ -48,6 +48,39 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
 
+### Graphics configuration files
+
+Open **Graphics JSON** in the **Configs** toolbar on either tab. **Export Configuration** saves the
+current profile’s graphics choices as UTF-8 JSON. **Import Configuration** shows each saved choice
+that would change, including a return to a default. The preview flags choices saved in the game
+with F10 that take precedence. **Cancel** leaves the profile alone. **Apply Changes** checks the
+profile and this Mac again before saving. Neither action uploads the file or edits `settings.ini`.
+
+This version 1 file changes the output size and restores the default render quality.
+Omitted keys keep their current values.
+
+```json
+{"version":1,"values":{"WINMAC_OUTPUT":"1280x720","WINMAC_UPSCALER_MODE":null}}
+```
+
+Each value is a launcher menu choice string or `null` for the launcher default. Export skips inactive
+controls and writes `null` for active choices left at default. Import can clear an inactive choice with
+`null`, even on a Mac that cannot enable it. Export checks the same combinations as import before
+writing the file. Only these graphics keys are accepted.
+
+- Console and lighting — `WINMAC_CONSOLE`, `RAYS`.
+- Display — `WINMAC_OUTPUT`, `WINMAC_UPSCALER_MODE`, `WINMAC_FIDELITYFX_METALFX`, `WINMAC_METALFX_FG`,
+  `WINMAC_METALFX_FG_CLEAN`, `WINMAC_METAL_ASPECT_16_9`, `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_RETINA`.
+- World and textures — `WINMAC_METAL_INIT_PROBE_RAYS`, `WINMAC_WAIT_FOR_CULL`, `WINMAC_CROWD_DENSITY`,
+  `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`, `WINMAC_METAL_TEX_MIP_DROP`.
+- Effects — `WINMAC_DEPTH_OF_FIELD`, `WINMAC_DARK_EDGES`, `WINMAC_VIGNETTE`, `WINMAC_HEAT_HAZE`.
+
+Paths, Wine settings, controls, shortcuts, logs, HDR and custom switches stay local. The launcher
+rejects unknown or duplicate fields, files over 64 KiB, other versions and incompatible choices.
+For example, PS5 Pro look needs 24 GB of memory, hardware rays need a supported chip and the full
+FSR 4 models need the optional component and output up to 1080p. The trusted full settings file
+for `WM_LAUNCHER_PRESET` has a separate format.
+
 ### Add-on DLLs made for Windows launchers
 
 Some add-ons for the title come as a DLL that a Windows launcher loads from the game's folder under a system library's name, `winmm.dll` most often (subtitle translations, for one). Left in the game's folder it is never loaded here: Windows looks for a program's libraries next to the program, the program is `winmac.exe`, and Wine takes its own `winmm.dll` before any other. Two steps:
