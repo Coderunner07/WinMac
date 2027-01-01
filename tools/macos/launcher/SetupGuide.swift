@@ -38,6 +38,7 @@ private struct Prerequisites: Sendable {
             guard process.terminationStatus == 0 else { return nil }
             return String(decoding: data, as: UTF8.self)
         }
+        let developerTools = SetupDeveloperTools(output: output)
         let home = URL(fileURLWithPath: NSHomeDirectory())
         let downloads = home.appendingPathComponent("Downloads")
         let dlFiles: [URL] = ((try? FileManager.default.contentsOfDirectory(
@@ -157,17 +158,14 @@ private struct Prerequisites: Sendable {
             except Exception:
                 pass
             """
-            if let match = output("/usr/bin/python3", ["-c", py, udid ?? ""])?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !match.isEmpty {
-                signingMatch = match
-            }
+            signingMatch = developerTools.signingMatch(script: py, udid: udid, output: output)
         }
         let bytes = try? root.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
-        return Self(tools: succeeds("/usr/bin/xcode-select", ["-p"]),
+        return Self(tools: developerTools.available,
                     rosetta: succeeds("/usr/bin/arch", ["-x86_64", "/usr/bin/true"]),
                     brew: Settings.baseEnvironment["PATH"]!.split(separator: ":").contains {
                         fm.isExecutableFile(atPath: String($0) + "/brew")
-                    }, metal: succeeds("/usr/bin/xcrun", ["metal", "--version"]), freeGB: bytes.map { $0 >> 30 },
+                    }, metal: developerTools.metalAvailable(succeeds: succeeds), freeGB: bytes.map { $0 >> 30 },
                     mscArm64: mscArm64, mscInstaller: mscInstaller, autoLoader: autoLoader,
                     signingMatch: signingMatch, udid: udid, autoGptk: autoGptk)
     }
