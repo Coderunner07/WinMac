@@ -206,6 +206,8 @@ pub(crate) struct Segment {
     pub(crate) after: Vec<(u64, Written, usize)>,
     /// Depth/stencil textures used in this segment, synced at submission in order.
     pub(crate) twin_uses: Vec<TwinUse>,
+    /// `WINMAC_METAL_DEPTH_COPY=check`: where its copies' constants are, and what they held.
+    pub(crate) depth_copies: Vec<(u64, [u32; 4])>,
     /// What its commands name, kept alive until then.
     keep: Vec<Arc<MetalTexture>>,
     /// Staging memory of the uploads it records (copy sources brought up
@@ -1027,9 +1029,72 @@ impl Recording {
     /// of either needs no copy.
     fn depth_thrown_away(&mut self, t: &Arc<MetalTexture>) {
         use crate::metal::texture::BOTH;
+        self.depth_replaced(t, BOTH);
+    }
+
+    /// Nothing depth texture `t` held counts any more, and side `newer` holds what it holds now: no copy is made of what
+    /// it held.
+    fn depth_replaced(&mut self, t: &Arc<MetalTexture>, newer: u8) {
         // As a first use, `BOTH` asks for no side ([`twin_submitted`]).
-        let new = || TwinUse { depth: t.clone(), first: BOTH, late: None, last: None };
-        self.twin_uses.entry(Arc::as_ptr(t) as usize).or_insert_with(new).last = Some(BOTH);
+        let new = || TwinUse { depth: t.clone(), first: crate::metal::texture::BOTH, late: None, last: None };
+        self.twin_uses.entry(Arc::as_ptr(t) as usize).or_insert_with(new).last = Some(newer);
+    }
+
+    /// `WINMAC_METAL_DEPTH_COPY` ([`super::depth_copy`]): this dispatch of the title's program that copies a shadow map, as
+    /// a copy of the texture. Otherwise why it is not one, and nothing was recorded.
+    fn depth_copy(&mut self, groups: [u32; 3], check: bool) -> Result<(), &'static str> {
+        use crate::metal::texture::DEPTH;
+        let Some(&Root::Table(table)) = self.roots[1].first() else { return Err("no table") };
+        let Some((start, _, step, twin)) = self.heap_spans.into_iter().flatten().find(|s| table >= s.0 && table < s.1) else {
+            return Err("its table is in no bound heap");
+        };
+        // Its table: the source, the target and the constants.
+        let slot = ((table - start) / step) as u32;
+        let [from_view, to_view, constants] = [0, 1, 2].map(|i| crate::descriptor::view(table + i * step));
+        let (Some((from, false)), Some((to, true))) = (twin.depth_at(slot), twin.depth_at(slot + 1)) else {
+            return Err("its textures are not a depth texture read and one written");
+        };
+        let shape = |t: &MetalTexture| (t.format, t.width, t.height, t.depth_or_layers.max(1), t.mips.max(1), t.samples);
+        let slices = from.depth_or_layers.max(1);
+        if shape(&from) != shape(&to)
+            || from.handle == to.handle
+            || from.mips.max(1) != 1
+            || from.samples != 1
+            || from.kind == crate::metal::texture::kind::THREE
+            || format::has_stencil(from.format)
+        {
+            return Err("textures a copy does not take");
+        }
+        let all = |view: &Option<crate::descriptor::ViewPin>, writes| {
+            view.as_deref().is_some_and(|v| super::depth_copy::shows_all(v, writes, slices))
+        };
+        if !all(&from_view, false) || !all(&to_view, true) {
+            return Err("views of a part");
+        }
+        let Some((at, _)) = constants.as_deref().and_then(super::depth_copy::constants).filter(|c| c.1 >= 16) else {
+            return Err("its constants are in no buffer");
+        };
+        let Some(words) = super::depth_copy::read(at) else { return Err("its constants cannot be read") };
+        if !super::depth_copy::whole(words, (from.width, from.height), slices, groups) {
+            return Err("not the whole texture");
+        }
+        if check {
+            self.current.depth_copies.push((at, words));
+        }
+        self.discards.used(from.handle);
+        self.discards.used(to.handle);
+        self.fresh(&from);
+        self.use_depth_twin(&from, DEPTH, false);
+        self.depth_replaced(&to, DEPTH);
+        let s = &mut self.current.stream;
+        emit_blit_before(s);
+        for slice in 0..slices {
+            s.copy_texture((from.handle, 0, slice), [0; 3], [from.width, from.height, 1], (to.handle, 0, slice), [0; 3]);
+        }
+        emit_blit_after(s);
+        to.gpu_wrote();
+        self.current.keep.extend([from, to]);
+        Ok(())
     }
 
     /// Applies depth/stencil descriptor uses collected by `arguments()`.
@@ -3084,6 +3149,19 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             let dst_hi = w(19) & 0xffff;
             let flag = w(21);
             if src_lo == dst_lo && src_hi == dst_hi && flag == 0 {
+                r.arg_buf = args;
+                r.arg_fixes = arg_fixes;
+                return;
+            }
+        }
+        if let (true, check) = super::depth_copy::mode()
+            && p.stages.len() == 1
+            && p.stages[0].0.hash == super::depth_copy::PROGRAM
+        {
+            let copied = r.depth_copy(groups, check);
+            super::depth_copy::count(copied);
+            if copied.is_ok() {
+                r.pending_twin_uses.clear();
                 r.arg_buf = args;
                 r.arg_fixes = arg_fixes;
                 return;
@@ -5797,6 +5875,81 @@ mod tests {
         r.twin_uses.clear();
         group_of(&mut r, &[thrown_away(d, 4, ALL_OF_IT, true)]);
         assert!(r.twin_uses.is_empty());
+    }
+
+    /// A depth texture written whole on its own side needs nothing its twin holds, and the twin is the one behind after.
+    #[test]
+    fn a_depth_texture_written_whole_needs_no_copy_of_its_other_side() {
+        use crate::metal::texture::{BOTH, DEPTH, TWIN};
+        let (mut r, [_, _, d]) = discard_recorder(Act::Leave, false);
+        let t = crate::metal::texture::texture(d).unwrap();
+        let state = |r: &Recording| {
+            let u = &r.twin_uses[&(Arc::as_ptr(&t) as usize)];
+            (u.first, u.late, u.last)
+        };
+        r.depth_replaced(&t, DEPTH);
+        r.use_depth_twin(&t, DEPTH, true); // drawn into after the copy
+        assert!(r.current.stream.is_empty());
+        let (first, late, last) = state(&r);
+        for newer in [BOTH, DEPTH, TWIN] {
+            assert_eq!(twin_submitted(first, late, last, newer), (None, DEPTH));
+        }
+        // After a use of the twin in the same segment: that use's own copy stays, and none is added.
+        r.twin_uses.clear();
+        r.use_depth_twin(&t, TWIN, true);
+        r.depth_replaced(&t, DEPTH);
+        r.use_depth_twin(&t, DEPTH, false);
+        assert!(r.current.stream.is_empty());
+        assert_eq!(state(&r), (TWIN, None, Some(DEPTH)));
+    }
+
+    /// On a real GPU: the slices of one depth texture copied into another as `WINMAC_METAL_DEPTH_COPY` copies them.
+    #[test]
+    fn the_slices_of_a_depth_texture_are_copied_into_another_on_metal() {
+        let name = "the_slices_of_a_depth_texture_are_copied_into_another_on_metal";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        use crate::metal::texture::kind::TWO;
+        let [from, to] = [(); 2].map(|()| {
+            let mut desc = crate::resource::test_texture_desc(16, 16, 55, 1, 0); // DXGI_FORMAT_D16_UNORM
+            desc.depth_or_array_size = 6;
+            crate::metal::texture::texture(crate::resource::test_texture_of(desc)).expect("depth metal texture")
+        });
+        let mut s = Stream::default();
+        for (t, value) in [(&from, 100), (&to, 200)] {
+            let plane = &t.depth_twin().expect("depth twin").planes[0];
+            for slice in 0..6 {
+                let v = plane.view((plane.format, TWO, 0, 1, slice, 1, 0)).expect("a view");
+                s.clear_uav(2, v.handle, 0, 16 | 16 << 32, 1, [value + slice, 0, 0, 0]);
+            }
+            s.barrier();
+            assert!(t.record_twin_sync(true, &mut s));
+        }
+        emit_blit_before(&mut s);
+        for slice in 0..6 {
+            s.copy_texture((from.handle, 0, slice), [0; 3], [16, 16, 1], (to.handle, 0, slice), [0; 3]);
+        }
+        emit_blit_after(&mut s);
+        assert!(to.record_twin_sync(false, &mut s));
+        s.barrier();
+        let out = m.new_buffer(65536).expect("readback");
+        let plane = &to.depth_twin().expect("depth twin").planes[0];
+        for slice in 0..6u32 {
+            s.download(plane.handle, 0, slice, [0; 3], [16, 16, 1], out.handle, u64::from(slice) * 4096, 256, 4096);
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        // SAFETY: six slices of 4 KiB; the GPU has finished.
+        let words = unsafe { std::slice::from_raw_parts(out.cpu as *const u16, 6 * 2048) };
+        for slice in 0..6 {
+            for (x, y) in [(0, 0), (15, 0), (7, 9), (0, 15), (15, 15)] {
+                assert_eq!(words[slice * 2048 + y * 128 + x], 100 + slice as u16, "slice {slice} at {x},{y}");
+            }
+        }
+        m.release(out.handle);
     }
 
     /// The textures a group takes out of unordered access, once each: not those that go into it, stay in it or
