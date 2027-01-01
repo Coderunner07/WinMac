@@ -176,7 +176,13 @@ static const char *MFX_CALM_SOURCE =
     "    }\n"
     "    if (packs) title.write(uint4(pack9(o), 0u, 0u, 0u), g); else plain.write(float4(o, 1.0f), g); }\n";
 
-struct mfx_calm_args { float out[2], in[2], mv[2], amount, keep; uint32_t fresh, edges; float uncovered; };
+// Metal's float2 gives Calm an 8-byte alignment, including four bytes of tail padding.
+struct mfx_calm_args {
+    _Alignas(8) float out[2];
+    float in[2], mv[2], amount, keep;
+    uint32_t fresh, edges;
+    float uncovered;
+};
 
 // How much to calm: 0 is off.
 static float mfx_calm_amount(void)

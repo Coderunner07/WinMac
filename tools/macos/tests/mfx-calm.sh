@@ -25,6 +25,7 @@ static int mfx_ensure_private_tex(__strong id<MTLTexture> *t, u64 *w, u64 *h, u6
     return (*t = [device newTextureWithDescriptor:d]) != nil;
 }
 #include "mfx-calm.h"
+_Static_assert(sizeof(struct mfx_calm_args) == 48, "Calm must include Metal's float2 tail padding");
 enum { IW = 96, IH = 60, W = 256, H = 160 }; // 2.67 times, as 864x540 to 2304x1440
 static id<MTLCommandQueue> q;
 static id<MTLTexture> tex(MTLPixelFormat f, int w, int h)
