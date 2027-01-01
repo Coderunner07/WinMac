@@ -725,6 +725,7 @@ impl Metal {
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
         }
+        let first_program = first;
         let (kind, first, geometry) = match first {
             Program::Vertex(v) => (1, v, None),
             Program::Mesh(m) => (2, m, None),
@@ -759,7 +760,15 @@ impl Metal {
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
         note_not_cached(a.ok);
         if a.ok != 1 {
-            return Err(bridge::text(&a.err));
+            let error = bridge::text(&a.err);
+            // A bridge from before the flag reached its graphics entry leaves it in the kind word and refuses
+            // the kind: the pipeline goes on without the checks (said once).
+            if flags & bridge::KEEP_BOUNDS != 0 && error.contains("graphics kind") {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(%error, "WINMAC_METAL_BOUNDS_FOR: the Metal bridge is older (build it again); render programs go on without bounds checks"));
+                return self.render_pipeline_with(first_program, fragment, targets, inputs, flags & !bridge::KEEP_BOUNDS);
+            }
+            return Err(error);
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");
         Ok(RenderPipeline { handle: a.handle, threads: a.threads })
@@ -769,7 +778,7 @@ impl Metal {
     /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
     /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
     #[cfg(windows)]
-    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64, flags: u64) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let mut colors = [0; 8];
         colors[0] = format::mtl::R16_FLOAT;
@@ -778,7 +787,7 @@ impl Metal {
         blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
         blend[1] = blend_word(true, [one, one, 4], [one, one, 4], 15); // MTLBlendOperationMax
         let mut a = bridge::GraphicsArgs {
-            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
+            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY | flags,
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: 0,

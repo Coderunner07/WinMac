@@ -523,7 +523,8 @@ impl MetalPipeline {
             return None;
         };
         let started = std::time::Instant::now();
-        let h = match crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology)) {
+        let keep = bounds_flag(self.stages.iter().map(|(s, _)| s));
+        let h = match crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology, keep)) {
             Some(Ok(h)) => {
                 tracing::info!(
                     first = %self.stages.first().map_or("", |(s, _)| s.hash.as_str()),
