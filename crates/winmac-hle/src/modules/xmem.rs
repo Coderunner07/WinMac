@@ -3356,6 +3356,24 @@ pub mod low_guards {
 
         static TEST: Mutex<()> = Mutex::new(());
 
+        /// Guards four free granules and gives their address. Other tests allocate at the same time, from the bottom
+        /// up, and could take the space between its release and the guard: so it is at the top, and asked for again.
+        fn guarded_hole() -> usize {
+            const MEM_TOP_DOWN: u32 = 0x10_0000;
+            for _ in 0..100 {
+                // SAFETY: a fresh reservation, released at once.
+                let hole = unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS) };
+                assert!(!hole.is_null());
+                // SAFETY: ours.
+                assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+                if guard(hole as usize, 4 * GRANULE) {
+                    guards().push((hole as usize, 4 * GRANULE));
+                    return hole as usize;
+                }
+            }
+            panic!("no free space stayed free");
+        }
+
         #[test]
         fn switch_and_wine_slack_leave_bottom_free_and_guard_top_gib() {
             assert!(enabled_from(None));
@@ -3387,15 +3405,7 @@ pub mod low_guards {
         #[test]
         fn a_refused_retry_leaves_the_guards_in_place() {
             let _one = TEST.lock().unwrap();
-            // SAFETY: a fresh reservation, released at once.
-            let hole =
-                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) };
-            assert!(!hole.is_null());
-            let first = hole as usize;
-            // SAFETY: ours.
-            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
-            assert!(guard(first, 4 * GRANULE));
-            guards().push((first, 4 * GRANULE));
+            let first = guarded_hole();
             let mut attempts = 0;
             let result = retry(4 * GRANULE, || {
                 attempts += 1;
@@ -3406,23 +3416,14 @@ pub mod low_guards {
             assert!(guards().contains(&(first, 4 * GRANULE)));
             guards().retain(|&(base, _)| base != first);
             // SAFETY: the guard the retry put back, ours.
-            assert_ne!(unsafe { VirtualFree(hole, 0, MEM_RELEASE) }, 0);
+            assert_ne!(unsafe { VirtualFree(first as *mut _, 0, MEM_RELEASE) }, 0);
         }
 
         /// A released guard is guarded again around what took part of it.
         #[test]
         fn a_released_guard_is_guarded_again_around_what_took_it() {
             let _one = TEST.lock().unwrap();
-            // A known hole of four granules: reserved, then freed.
-            // SAFETY: a fresh reservation, released at once.
-            let hole =
-                unsafe { VirtualAlloc(std::ptr::null(), 4 * GRANULE, MEM_RESERVE, PAGE_NOACCESS) }
-                    as usize;
-            assert_ne!(hole, 0);
-            // SAFETY: ours.
-            unsafe { VirtualFree(hole as *mut _, 0, MEM_RELEASE) };
-            assert!(guard(hole, 4 * GRANULE));
-            guards().push((hole, 4 * GRANULE));
+            let hole = guarded_hole();
             let taken = retry(GRANULE, || {
                 // SAFETY: a reservation of the first granule at a known address.
                 unsafe { VirtualAlloc(hole as *const _, GRANULE, MEM_RESERVE, PAGE_NOACCESS) }

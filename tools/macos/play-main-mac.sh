@@ -89,6 +89,10 @@ d WINMAC_PLACED_TWIN 1;           d WINMAC_AMBIENT_REFLECT_FLOOR 0.15
 d WINMAC_SKIP_PIPELINES '';      d WINMAC_HALVES_WHOLE_WAVE 1
 d WINMAC_ALPHA_LIGHT 0;          d WINMAC_RAY_SKIP activate,shadow
 d WINMAC_NULL_PAGE 1
+# Native ARM64 Wine (patches-wine12/ntdll-free-space-no-wait.patch): a question for a disk's free space waits 250 ms at
+# most for macOS, which at times took more than a minute while the world loaded. Applies to every Apple family;
+# measured on an M4 Max (family 9) only. 0 waits without a limit, as Wine does.
+if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then d WINMAC_FREE_SPACE_FIX 1; fi
 d WINMAC_METAL_BC_CASTS 1
 d WINMAC_DSTORAGE_ORDER 1
 d WINMAC_AMBIENT_SKY 0.36,0.01,0.4
