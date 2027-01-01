@@ -707,6 +707,7 @@ static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
 static void mtl4_fg_project_release(void);
 static int rs_presenting(int mine, int want); // fg-redstone.h, like these
+static BOOL rs_stood_in(void);
 static BOOL rs_late_drawables(u64 asked, int want, id<CAMetalDrawable> __strong *real);
 static void rs_got_drawables(id<CAMetalDrawable> made, u64 held);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
@@ -2259,7 +2260,7 @@ static NTSTATUS present(void *p)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
         // Three or four pictures a frame are drawn into textures, and a thread of their own takes the drawables (fg-triple.h).
-        BOOL triple = fg3_on() && mfx_fg_enabled && !rs_choice.wanted && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
+        BOOL triple = fg3_on() && mfx_fg_enabled && (!rs_choice.wanted || rs_stood_in()) && mfx_fg_ok && mfx_fg_mtl4_ok && a->texture && fg_project_enabled && fg_settle_mode() == 1
             && mtl4_cmd_active() && mtl4_fx_enabled() && !replay_request(a->frame) && !frame_levels_on();
         if (!triple) fg3_drain();
         if (triple) fga_next(fg_clean() && atomic_load(&fg_snap_valid) ? fg_snap_dt : 0, want_fg); else fga_on = 0;
