@@ -736,4 +736,9 @@ if xcrun -sdk macosx -f metal > /dev/null 2>&1; then
     for more in "" -DRS_PQ=1; do
         xcrun -sdk macosx metal -Wall -Werror -fmetal-math-mode=relaxed -DRS_W=1920 -DRS_H=1080 $more -c -o "$work/times.air" "$work/times.metal" || exit 1
     done
+    sed -n '/R"METAL(/,/)METAL"/p' "$here/redstone-agree.h" | sed '1d;$d' > "$work/agree.metal"
+    [ "$(grep -c '^kernel void rs_agree' "$work/agree.metal")" = 1 ] || { echo "not so: the text of redstone-agree.h"; exit 1; }
+    for more in "" -DRS_PQ=1; do
+        xcrun -sdk macosx metal -Wall -Werror -fmetal-math-mode=relaxed -DRS_W=1920 -DRS_H=1080 $more -c -o "$work/agree.air" "$work/agree.metal" || exit 1
+    done
 fi
