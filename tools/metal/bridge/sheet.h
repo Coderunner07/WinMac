@@ -16,7 +16,7 @@
 #include <sys/sysctl.h>
 
 enum { SHEETS = 2, SHEET_RING = 4 };
-enum { SH_FILL = 1, SH_STROKE = 2, SH_TEXT = 3, SH_RING = 4, SH_GRAPH = 5, SH_CLIP = 6, SH_LINE = 7 };
+enum { SH_FILL = 1, SH_STROKE = 2, SH_TEXT = 3, SH_RING = 4, SH_GRAPH = 5, SH_CLIP = 6, SH_LINE = 7, SH_EDGE = 8 };
 enum { SH_CENTRE = 1, SH_RIGHT = 2, SH_BOLD = 4, SH_HEAVY = 8, SH_WRAP = 16 };
 // The same in overlay/sheet.rs. `at` and `len`: the text's bytes or the graph's floats, after the last entry.
 struct sheet_item { uint32_t kind, colour; float x, y, w, h, r; uint32_t style, at, len; };
@@ -91,9 +91,41 @@ static void sheet_round(CGContextRef c, const struct sheet_item *i)
     CGPathRelease(path);
 }
 
+// Draws a line of text where the context's text position is. With an edge (SH_EDGE: its colour and how far it reaches) the
+// letters stand on a dark outline of their own, for a sheet whose ground lets a bright picture through.
+static void sheet_letters(CGContextRef c, CTLineRef line, const struct sheet_item *edge)
+{
+    if (edge) {
+        CGPoint at = CGContextGetTextPosition(c);
+        CGContextSaveGState(c);
+        sheet_colour(c, edge->colour, 1);
+        CGContextSetLineWidth(c, 2 * edge->r);
+        CGContextSetLineJoin(c, kCGLineJoinRound);
+        NSArray *runs = (__bridge NSArray *)CTLineGetGlyphRuns(line);
+        for (id one in runs) {
+            CTRunRef run = (__bridge CTRunRef)one;
+            CTFontRef font = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+            CFIndex n = CTRunGetGlyphCount(run);
+            for (CFIndex k = 0; k < n && font; k++) {
+                CGGlyph glyph;
+                CGPoint p;
+                CTRunGetGlyphs(run, CFRangeMake(k, 1), &glyph);
+                CTRunGetPositions(run, CFRangeMake(k, 1), &p);
+                CGAffineTransform t = CGAffineTransformMake(1, 0, 0, -1, at.x + p.x, at.y - p.y);
+                CGPathRef path = CTFontCreatePathForGlyph(font, glyph, &t);
+                if (path) { CGContextAddPath(c, path); CGPathRelease(path); }
+            }
+        }
+        CGContextStrokePath(c);
+        CGContextRestoreGState(c);
+        CGContextSetTextPosition(c, at.x, at.y);
+    }
+    CTLineDraw(line, c);
+}
+
 // A line of text with its capitals' middle at `y`, cut with an ellipsis past `w`. Wrapped, `y` is the first line's top and
 // the line count is in the style's high half.
-static void sheet_text(CGContextRef c, const struct sheet_item *i, const char *tail)
+static void sheet_text(CGContextRef c, const struct sheet_item *i, const char *tail, const struct sheet_item *edge)
 {
     NSString *s = [[NSString alloc] initWithBytes:tail + i->at length:i->len encoding:NSUTF8StringEncoding];
     if (!s.length) return;
@@ -111,7 +143,7 @@ static void sheet_text(CGContextRef c, const struct sheet_item *i, const char *t
             if (n <= 0) break;
             CTLineRef one = CTTypesetterCreateLine(setter, CFRangeMake(from, n));
             CGContextSetTextPosition(c, i->x, i->y + i->r * (0.95 + 1.35 * line));
-            CTLineDraw(one, c);
+            sheet_letters(c, one, edge);
             CFRelease(one);
             from += n;
         }
@@ -130,7 +162,7 @@ static void sheet_text(CGContextRef c, const struct sheet_item *i, const char *t
     // Without a width `x` is the edge itself the text is set against.
     double x = i->style & SH_RIGHT ? i->x + i->w - wide : i->style & SH_CENTRE ? i->x + (i->w - wide) * 0.5 : i->x;
     CGContextSetTextPosition(c, x, i->y + font.capHeight * 0.5);
-    CTLineDraw(one, c);
+    sheet_letters(c, one, edge);
     CFRelease(one);
 }
 
@@ -188,13 +220,15 @@ static void *sheet_paint(const struct sheet_list *l, size_t wide, size_t high, f
     CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1));
     CGContextSetShouldSmoothFonts(c, false); // no colour fringes: the picture is laid over another
     const char *tail = (const char *)&l->items[l->count];
+    const struct sheet_item *edge = NULL;
     for (uint32_t n = 0; n < l->count; n++) {
         const struct sheet_item *i = &l->items[n];
         switch (i->kind) {
         case SH_FILL: sheet_colour(c, i->colour, 0); sheet_round(c, i); CGContextFillPath(c); break;
         case SH_STROKE: sheet_colour(c, i->colour, 1); CGContextSetLineWidth(c, i->style / 16.0); sheet_round(c, i); CGContextStrokePath(c); break;
         case SH_CLIP: sheet_round(c, i); CGContextClip(c); break;
-        case SH_TEXT: sheet_text(c, i, tail); break;
+        case SH_TEXT: sheet_text(c, i, tail, edge); break;
+        case SH_EDGE: edge = i->r > 0 ? i : NULL; break; // for the text from here on
         case SH_GRAPH: sheet_graph(c, i, tail); break;
         case SH_RING: // the middle, the radius, the width of the line, the part of the circle from the top on
             sheet_colour(c, i->colour, 1);

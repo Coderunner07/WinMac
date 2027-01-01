@@ -139,7 +139,11 @@ struct PlayPage: View {
 
     private var choices: some View {
         let current = plan.choice(s.settings)
-        let own = ConfigFacts.own(s.settings, in: .app)
+        var own = ConfigFacts.own(s.settings, in: .app)
+        // The steady 60 came with the recommended choice, so it is none of the player's own.
+        if plan.steady == true, current == plan.recommended, s.settings.values[Plan.steadyKey] == "60" {
+            own.others.removeAll { $0.id == Plan.steadyKey }
+        }
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 Heading("How should it run?")
@@ -147,7 +151,7 @@ struct PlayPage: View {
                 Button("Change single settings") { open(.settings) }.buttonStyle(.link)
             }
             if current == nil { ownCard(own) }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 14, alignment: .top)], spacing: 14) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14, alignment: .top), count: 3), spacing: 14) {
                 ForEach(Plan.Choice.allCases) { card($0, on: $0 == current) }
             }
             recommendation
@@ -206,7 +210,7 @@ struct PlayPage: View {
                 Button("See what changes") { preview = plan.recommended }
                 Button("Use it") {
                     s.change(to: after, title: "\(plan.recommended.name) is in use.", backup: backup(plan.recommended))
-                }.buttonStyle(.borderedProminent).tint(mint).foregroundStyle(onMint)
+                }.buttonStyle(Primary())
             }
         }
         .controlSize(.large).disabled(s.running)
@@ -327,7 +331,7 @@ struct PlayPage: View {
             }
             Spacer(minLength: 8)
             if !done {
-                if next { Button(button, action: go).buttonStyle(.borderedProminent).tint(mint).foregroundStyle(onMint) }
+                if next { Button(button, action: go).buttonStyle(Primary()) }
                 else { Button(button, action: go) }
             }
         }.controlSize(.large).padding(14).frame(maxWidth: .infinity, alignment: .leading).card(selected: next && !done)

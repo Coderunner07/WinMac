@@ -312,6 +312,12 @@ fn bind_selected(s: &mut State, keys: Option<&str>) {
     s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
 }
 
+/// `text` with a capital first.
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
 /// The Keys page edits bindings (the PC layout) rather than listing keys.
 fn keys_editable(s: &State) -> bool {
     !s.menu.binds.is_empty()
@@ -650,6 +656,7 @@ fn about(def: &super::options::Setting) -> &'static str {
         "frame_rate" => "The most real frames a second. The world keeps its speed. Set it as high as your Mac holds steadily.",
         "upscaler" => "Fills the picture up to its full size. Temporal is the sharpest, and frame generation needs it.",
         "detail_distance" => "How far away things keep their detail, against the game's own 1. Lower also saves memory.",
+        "first_person_fov" => "How wide the first-person view is, in degrees. Wider shows more at the sides.",
         "anti_lag" => "What you press is on the screen sooner.",
         "present_filter" => "How the picture is fitted to the window. MetalFX works where the window is the larger one.",
         "frame_counter" => "The counter in the corner: frame rate, frame time, processor, memory, and shaders while they are made.",
@@ -667,7 +674,7 @@ fn effect(key: &str) -> Option<(&'static str, &'static str)> {
         "upscaler" => ("temporal costs the most", "temporal is the best"),
         "detail_distance" => ("faster when lower", "far things come later"),
         "anti_lag" => ("a little lower", "the same"),
-        "present_filter" => ("MetalFX costs a little", "MetalFX is the sharpest"),
+        "present_filter" => ("MetalFX costs a bit", "MetalFX is the sharpest"),
         "depth_of_field" => ("a little higher when off", "sharper when off"),
         "full_panel" => ("about the same", "covers part of it"),
         _ => return None,
@@ -698,7 +705,8 @@ enum Control {
 fn control(opt: &Opt) -> Control {
     let choices = opt.def.choices;
     let at = standing(opt);
-    let texts: Vec<&str> = choices.iter().map(|c| c.text).collect();
+    // The file has the filter's name in small letters.
+    let texts: Vec<&str> = choices.iter().map(|c| if c.text == "metalfx" { "MetalFX" } else { c.text }).collect();
     if opt.def.target == Target::TestSpeaker {
         return Control::Word("Play chime".into());
     }
@@ -854,7 +862,7 @@ fn write(s: &State) -> Sheet {
             let (name, keys, own) = match s.menu.binds.get(i) {
                 Some(b) if selected && s.menu.capture => (action_label(b.action), "press a key".to_owned(), b.own),
                 Some(b) => (action_label(b.action), keys_text(&b.keys), b.own),
-                None => key_lines().get(i).map_or_else(Default::default, |(key, what)| ((*what).to_owned(), (*key).to_owned(), false)),
+                None => key_lines().get(i).map_or_else(Default::default, |(key, what)| (capital(what), (*key).to_owned(), false)),
             };
             let left = value(&mut out, y, &Control::Word(keys));
             out.text(LEFT_EDGE, y, left - LEFT_EDGE - 12.0, 15.0, weight, TEXT_INK, &name);
@@ -886,7 +894,7 @@ fn write(s: &State) -> Sheet {
 
     // What the selected row does.
     let y = HEAD + TAB_ROW + list_h;
-    out.fill([0.0, y, W, ABOUT], 0.0, WELL);
+    out.fill([1.0, y, W - 2.0, ABOUT], 0.0, WELL);
     let selected = list.get(at).map(|&o| &s.opts[o]);
     let (text, status) = match (tab, selected) {
         (Tab::Keys, _) => match s.menu.binds.get(at) {

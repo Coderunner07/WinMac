@@ -13,6 +13,7 @@ const RING: u32 = 4;
 const GRAPH: u32 = 5;
 const CLIP: u32 = 6;
 const LINE: u32 = 7;
+const EDGE: u32 = 8;
 
 const CENTRE: u32 = 1;
 const RIGHT: u32 = 2;
@@ -96,6 +97,26 @@ impl Sheet {
     /// A part (0 to 1) of a circle from the top on, around `middle`.
     pub fn ring(&mut self, middle: [f32; 2], radius: f32, width: f32, part: f32, colour: Colour) {
         self.item(RING, colour, [middle[0], middle[1], radius, width], part.clamp(0.0, 1.0), 0);
+    }
+
+    /// The text from here on stands on a dark outline, the stronger the less solid the `ground` behind it is (percent).
+    pub fn edge(&mut self, ground: u32) {
+        if ground < 90 {
+            let clear = (90 - ground.min(90)) as f32 / 90.0;
+            self.item(EDGE, [8, 10, 14, (120.0 + 120.0 * clear) as u8], [0.0; 4], 0.7 + 0.7 * clear, 0);
+        }
+    }
+
+    /// No outline from here on: dark letters on a light field.
+    pub fn no_edge(&mut self) {
+        self.item(EDGE, [0; 4], [0.0; 4], 0.0, 0);
+    }
+
+    /// Quiet text is brighter where the ground lets the picture through: on its outline grey would be lost.
+    pub fn brighten(&mut self) {
+        for i in self.items.iter_mut().filter(|i| i.kind == TEXT && i.colour == u32::from_le_bytes(DIM)) {
+            i.colour = u32::from_le_bytes([222, 227, 234, 255]);
+        }
     }
 
     fn words(&mut self, place: [f32; 4], size: f32, style: u32, colour: Colour, text: &str) {

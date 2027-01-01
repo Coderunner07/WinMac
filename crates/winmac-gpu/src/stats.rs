@@ -313,8 +313,8 @@ impl Column<'_> {
         for (i, (name, colour, value)) in items.iter().enumerate() {
             let x = self.x.0 + if i % 2 == 0 { 0.0 } else { half + 14.0 };
             self.s.fill([x, self.y - 4.0, 8.0, 8.0], 2.0, *colour);
-            self.s.text(x + 14.0, self.y, half - 50.0, 12.0, Weight::Plain, DIM, name);
-            self.s.right(x + half, self.y, 40.0, 12.0, Weight::Bold, TEXT_INK, value);
+            self.s.text(x + 14.0, self.y, half - 44.0, 12.0, Weight::Plain, DIM, name);
+            self.s.right(x + half, self.y, 30.0, 12.0, Weight::Bold, TEXT_INK, value);
             if i % 2 == 1 || i + 1 == items.len() {
                 self.y += ROW;
             }
@@ -349,6 +349,7 @@ fn maker(f: &Facts) -> String {
 
 fn write(f: &Facts, ground: u32) -> Sheet {
     let mut s = Sheet::new(W, H, sheet::ground(ground));
+    s.edge(ground);
     let lately = &f.frames[f.frames.len().saturating_sub(GRAPH)..];
     let times = Times::of(&f.frames);
 
@@ -373,7 +374,9 @@ fn write(f: &Facts, ground: u32) -> Sheet {
     if !tag.is_empty() {
         let w = sheet::width(tag, 11.0) + 14.0;
         s.fill([A.1 - w, 40.0, w, 17.0], 5.0, AMBER);
+        s.no_edge();
         s.centre(A.1 - w, 48.5, w, 11.0, Weight::Heavy, [20, 23, 29, 255], tag);
+        s.edge(ground);
     }
 
     // The last frames, against a round number above the longest of them.
@@ -468,6 +471,9 @@ fn write(f: &Facts, ground: u32) -> Sheet {
     s.line([6.0, H - 17.0], [6.0, H - 6.0], 2.0, MINT);
     s.line([6.0, H - 6.0], [17.0, H - 6.0], 2.0, MINT);
     s.line([7.0, H - 7.0], [14.0, H - 14.0], 2.0, MINT);
+    if ground < 80 {
+        s.brighten();
+    }
     s
 }
 
