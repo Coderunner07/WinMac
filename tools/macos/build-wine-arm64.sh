@@ -153,9 +153,11 @@ if not any(s in prof_sha1s for s in sha1s):
 PY
 fi
 
-ALIAS="$HOME/Library/Caches/winmac-macos-arm64"
-mkdir -p "$ALIAS" "$ROOT/target"
-ln -sfn "$ROOT/target" "$ALIAS/target"
+# tools/macos/package-arm64.sh names other folders, so that it builds beside the Wine that is played with.
+ALIAS="${WINMAC_ARM64_CACHE:-$HOME/Library/Caches/winmac-macos-arm64}"
+TARGET="${WINMAC_ARM64_TARGET:-$ROOT/target}"
+mkdir -p "$ALIAS" "$TARGET"
+ln -sfn "$TARGET" "$ALIAS/target"
 
 SRC="$ALIAS/target/wine-arm64-src"
 OBJ="$ALIAS/target/wine-arm64-build"
@@ -165,6 +167,8 @@ WINE_ARM64_REPO="${WINE_ARM64_REPO:-https://gitlab.winehq.org/wine/wine.git}"
 LLVM_MINGW="${LLVM_MINGW:-${WINMAC_LLVM_MINGW:-$ALIAS/target/llvm-mingw}}"
 FEX_OUT="$ALIAS/target/fex-darwin-src/build/hadron-plus-perf"
 BREW="${BREW:-/opt/homebrew}"
+# Where FreeType, GnuTLS and SDL2 are: Homebrew's, or the ones tools/macos/build-deps.sh built for the package.
+DEPS="${WINMAC_ARM64_DEPS:-$BREW}"
 JOBS="$(sysctl -n hw.ncpu)"
 
 [[ -x $LLVM_MINGW/bin/arm64ec-w64-mingw32-clang ]] || {
@@ -228,9 +232,9 @@ if [[ ! -f Makefile ]]; then
         i386_CC="$LLVM_MINGW/bin/i686-w64-mingw32-clang" \
         aarch64_CC="$LLVM_MINGW/bin/aarch64-w64-mingw32-clang" \
         arm64ec_CC="$LLVM_MINGW/bin/arm64ec-w64-mingw32-clang" \
-        CFLAGS="-g -O2 -I$BREW/include" \
-        LDFLAGS="-L$BREW/lib -Wl,-rpath,$BREW/lib" \
-        PKG_CONFIG_PATH="$BREW/lib/pkgconfig" \
+        CFLAGS="-g -O2 -I$DEPS/include" \
+        LDFLAGS="-L$DEPS/lib -Wl,-rpath,$DEPS/lib" \
+        PKG_CONFIG_PATH="$DEPS/lib/pkgconfig" \
         --without-gstreamer --without-cups --without-sane --without-krb5 \
         --without-netapi --without-pcap --without-usb --without-v4l2 --without-capi \
         --without-gphoto --without-x --without-wayland --without-pulse --without-alsa \

@@ -1,9 +1,45 @@
 {
  "families": [
-  {"family": 7, "label": "M1", "hardwareRays": false, "ownFrameGeneration": false, "goals": [{"minGB": 32, "goal": "smooth"}, {"minGB": 0, "goal": "cool"}]},
-  {"family": 8, "label": "M2", "hardwareRays": false, "ownFrameGeneration": false, "goals": [{"minGB": 24, "goal": "smooth"}, {"minGB": 0, "goal": "cool"}]},
-  {"family": 9, "label": "M3 and M4", "hardwareRays": true, "ownFrameGeneration": false, "goals": [{"minGB": 24, "goal": "smooth"}, {"minGB": 0, "goal": "cool"}]},
-  {"family": 10, "label": "M5 and later", "hardwareRays": true, "ownFrameGeneration": true, "goals": [{"minGB": 24, "goal": "balanced"}, {"minGB": 0, "goal": "cool"}]}
+  {"family": 7, "label": "M1", "hardwareRays": false, "ownFrameGeneration": false,
+   "plans": [
+    {"minGB": 32, "recommended": "balanced", "fps": "cool", "balanced": "smooth", "picture": "clear", "sure": "reported"},
+    {"minGB": 0, "recommended": "fps", "fps": "cool", "balanced": "smooth", "picture": "clear", "sure": "reported"}
+   ],
+   "avoid": [
+    {"key": "WINMAC_MTL4_ALIAS_VISIBILITY", "values": ["0"], "why": "Slower on this kind of Mac."},
+    {"key": "WINMAC_METAL_DIRECT_INDIRECT_COMPUTE", "values": ["4"], "why": "Slower on this kind of Mac."},
+    {"key": "WINMAC_METAL_AMBIENT_UNROLL_AO", "values": ["1"], "why": "Slower on this kind of Mac."}
+   ]},
+  {"family": 8, "label": "M2", "hardwareRays": false, "ownFrameGeneration": false,
+   "plans": [
+    {"minGB": 24, "recommended": "balanced", "fps": "cool", "balanced": "smooth", "picture": "clear", "sure": "untested"},
+    {"minGB": 0, "recommended": "fps", "fps": "cool", "balanced": "smooth", "picture": "clear", "sure": "untested"}
+   ]},
+  {"family": 9, "label": "M3 and M4", "hardwareRays": true, "ownFrameGeneration": true,
+   "plans": [
+    {"minGB": 24, "recommended": "fps", "fps": "smooth", "balanced": "balanced", "picture": "sharp", "sure": "reported"},
+    {"minGB": 0, "recommended": "fps", "fps": "cool", "balanced": "smooth", "picture": "balanced", "sure": "reported"}
+   ],
+   "avoid": [
+    {"key": "WINMAC_MTL4_ALIAS_VISIBILITY", "values": ["1", "encoder"], "why": "It can stop the graphics chip on this kind of Mac."},
+    {"key": "WINMAC_MTL4_ALIAS_BEFORE", "values": ["1"], "why": "It gave graphics errors on this kind of Mac."},
+    {"key": "WINMAC_METAL_DIRECT_INDIRECT_COMPUTE", "values": ["5"], "why": "It can stop the graphics chip on this kind of Mac."},
+    {"key": "WINMAC_METAL_TWIN_JOIN", "values": ["1"], "why": "It gave graphics errors on this kind of Mac."},
+    {"key": "WINMAC_METAL_BLIT_SCRATCH", "values": ["1"], "why": "It gave graphics errors on this kind of Mac."},
+    {"key": "WINMAC_METAL_RT_TOP_REFIT", "values": ["12"], "why": "It gave graphics errors on this kind of Mac."},
+    {"key": "WINMAC_METAL_AMBIENT_FAST_TRIG", "values": ["1"], "why": "Slower on this kind of Mac."}
+   ]},
+  {"family": 10, "label": "M5 and later", "hardwareRays": true, "ownFrameGeneration": true,
+   "plans": [
+    {"minGB": 24, "recommended": "balanced", "fps": "smooth", "balanced": "balanced", "picture": "sharp", "sure": "measured", "on": "M5 Pro with 24 GB", "steady": true},
+    {"minGB": 0, "recommended": "fps", "fps": "cool", "balanced": "smooth", "picture": "balanced", "sure": "reported", "steady": true}
+   ]}
+ ],
+ "avoid": [
+  {"key": "WINMAC_METAL_DEFER_LAZY", "values": ["1"], "why": "Parts of the HUD can vanish."},
+  {"key": "WINMAC_METAL_ASYNC_REAP", "values": ["1"], "why": "Slower where it was tested."},
+  {"key": "WINMAC_METAL_THREAD_PRIORITY", "values": ["1"], "why": "Slower where it was tested."},
+  {"key": "WINMAC_MTL4_EARLY_COMMIT", "values": ["2"], "why": "Slower where it was tested."}
  ],
  "chips": [
   {"id": "m1", "name": "M1", "family": 7},

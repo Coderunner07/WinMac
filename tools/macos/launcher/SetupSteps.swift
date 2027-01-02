@@ -43,7 +43,12 @@ struct SetupSteps: View {
     private var macReady: Bool { mac.map { $0.rosetta && ($0.freeGB ?? 99) >= 4 } ?? false }
     private var engineReady: Bool { s.engineReady }
     private var hasToolkit: Bool { toolkit != nil || engineReady }
-    private var gameReady: Bool { !s.settings.exe.isEmpty && s.settings.problem(root: root) == nil }
+    private var gameReady: Bool {
+        var check = s.settings
+        check.cacheDir = ""
+        check.extra.removeValue(forKey: "WINMAC_CACHE_DIR")
+        return !check.exe.isEmpty && check.problem(root: root) == nil
+    }
     /// Everything is there but the Wine that the settings name, for example after moving to a new folder.
     private var runtimeMissing: Bool { current == 4 && s.settings.wineArm64 && !s.arm64Installed }
     /// The step that is open: 0 to 3, or 4 when all is done.
@@ -64,8 +69,8 @@ struct SetupSteps: View {
                 if runtimeMissing {
                     Panel(spacing: 10) {
                         line("Your settings use Native ARM64 Wine, and it is not installed in this folder", false)
-                        Text("Install it under Optional parts below, or play with Rosetta 2, which is ready.").foregroundStyle(.secondary).wraps()
-                        Button("Play with Rosetta 2") { s.settings.values[wineRuntime.id] = nil }.buttonStyle(Primary())
+                        Text("Install it under Recommended and optional parts below, or play with Rosetta 2, which is ready.").foregroundStyle(.secondary).wraps()
+                        Button("Play with Rosetta 2") { s.settings.values[wineRuntime.id] = "rosetta" }.buttonStyle(Primary())
                     }
                 } else if current == 4 {
                     HStack {

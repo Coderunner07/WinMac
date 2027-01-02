@@ -317,6 +317,73 @@ fn is_page_covered(address: u64) -> bool {
     (bits[page >> 6].load(Ordering::Acquire) & (1u64 << (page & 63))) != 0
 }
 
+/// Lock-free check for whether every 64 KiB page in `[start, start + len)` below
+/// `TOP` is currently covered in [`COVERED`]. Reduces to a single atomic load
+/// when the range lies within one 64 KiB page.
+#[inline]
+fn all_pages_covered(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len.max(1)).min(TOP);
+    if start >= end {
+        return true;
+    }
+    let first = (start >> PAGE_SHIFT) as usize;
+    let last = ((end - 1) >> PAGE_SHIFT) as usize;
+    if first == last {
+        return is_page_covered(start);
+    }
+    let Some(bits) = COVERED.get() else { return false };
+    let mut w = first >> 6;
+    let last_w = last >> 6;
+    while w <= last_w {
+        let lo_bit = if w == first >> 6 { first & 63 } else { 0 };
+        let hi_bit = if w == last_w { last & 63 } else { 63 };
+        let mask = (!0u64 >> (63 - (hi_bit - lo_bit))) << lo_bit;
+        if (bits[w].load(Ordering::Acquire) & mask) != mask {
+            return false;
+        }
+        w += 1;
+    }
+    true
+}
+
+/// Lock-free check for whether any 64 KiB page in `[start, start + len)` below
+/// `TOP` is currently covered in [`COVERED`].
+pub(crate) fn any_page_covered(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len).min(TOP);
+    if len == 0 || start >= end {
+        return false;
+    }
+    let Some(bits) = COVERED.get() else {
+        return false;
+    };
+    let first = (start >> PAGE_SHIFT) as usize;
+    let last = ((end - 1) >> PAGE_SHIFT) as usize;
+    let mut w = first >> 6;
+    let last_w = last >> 6;
+    while w <= last_w {
+        let lo_bit = if w == first >> 6 { first & 63 } else { 0 };
+        let hi_bit = if w == last_w { last & 63 } else { 63 };
+        let mask = (!0u64 >> (63 - (hi_bit - lo_bit))) << lo_bit;
+        if (bits[w].load(Ordering::Acquire) & mask) != 0 {
+            return true;
+        }
+        w += 1;
+    }
+    false
+}
+
+/// Incremented whenever any covered page transitions from covered to uncovered.
+/// Lets cached buffer descriptors skip redundant `name_holding` bitmap scans
+/// while their pages remain covered.
+static UNCOVER_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Epoch bumped whenever any page becomes uncovered (`buffer_released` or
+/// `cover(..., -1)`).
+#[inline]
+pub(crate) fn uncover_epoch() -> u64 {
+    UNCOVER_EPOCH.load(Ordering::Acquire)
+}
+
 static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     level1: Vec::new(),
     blocks: Vec::new(),
@@ -468,6 +535,7 @@ impl Owners {
     }
 
     fn cover_with(&mut self, start: u64, len: u64, delta: i32, gpu_patch: bool) {
+        let mut any_uncovered = false;
         for (page, _) in pages(start, len) {
             let Some(entry) = self.entry(page, delta > 0) else { continue };
             let count = &mut self.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
@@ -482,6 +550,7 @@ impl Owners {
                     bits[p >> 6].fetch_or(mask, Ordering::Release);
                 } else {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
+                    any_uncovered = true;
                 }
                 let named = self.named(entry);
                 if let Some((id, _)) = named
@@ -520,6 +589,9 @@ impl Owners {
                     }
                 }
             }
+        }
+        if any_uncovered {
+            UNCOVER_EPOCH.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -674,9 +746,31 @@ pub(crate) fn take_gpu_patches(stream: &mut super::Stream) -> Option<super::text
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
-    let mut o = owners();
-    if o.named.insert((start, len)) {
-        o.cover(start, len, 1);
+    // Materialize any deferred/unwired wraps intersecting this buffer before
+    // locking `OWNERS` (lock order: `WRAPS` -> `OWNERS`). Publish coverage even
+    // if a step fails restoration so successfully wrapped steps stay usable and
+    // any subsequent `translate` restore patches the page table; record a
+    // covered-page retry whenever restoration was incomplete.
+    let pre_ok = super::memory::ensure_unwired_for_pages(start, len);
+    // Record any failed pre-cover restore BEFORE exposing coverage so a
+    // concurrent lookup cannot see `covered == true` without seeing the retry.
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed(start, len);
+    }
+    let newly_covered = {
+        let mut o = owners();
+        if o.named.insert((start, len)) {
+            o.cover(start, len, 1);
+            true
+        } else {
+            false
+        }
+    };
+    if pre_ok && newly_covered {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !super::memory::ensure_unwired_for_pages(start, len) {
+            super::memory::note_covered_unwired_retry_needed(start, len);
+        }
     }
 }
 
@@ -693,20 +787,57 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 /// copies it on first use: the title buffer holding it, else a window of
 /// [`WINDOW`] bytes around it, kept for the run.
 pub(crate) fn name_holding(address: u64, len: u64) {
+    name_holding_with_defer(address, len, super::memory::defer_lazy_on());
+}
+
+fn name_holding_with_defer(address: u64, len: u64, multi_window: bool) {
     if address < 0x10000 || address >= TOP {
         return;
     }
-    if is_page_covered(address) {
+    let covered = if multi_window {
+        all_pages_covered(address, len)
+    } else {
+        is_page_covered(address)
+    };
+    if covered {
+        // Lock-free on the common path; retries if a prior post-cover
+        // restoration failed under transient memory pressure.
+        super::memory::retry_covered_unwired_if_needed(address, len.max(1));
         return;
     }
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
         name_buffer(start, len);
         return;
     }
-    let mut o = owners();
-    let start = address & !(WINDOW - 1);
-    if o.windows.insert(start) {
-        o.cover(start, WINDOW, 1);
+    let first = address & !(WINDOW - 1);
+    let (end, span) = if multi_window {
+        let end = address.saturating_add(len.max(1)).min(TOP);
+        (end, end.saturating_sub(first).next_multiple_of(WINDOW))
+    } else {
+        (first.saturating_add(WINDOW).min(TOP), WINDOW)
+    };
+    let pre_ok = super::memory::ensure_unwired_for_pages(first, span);
+    if !pre_ok {
+        super::memory::note_covered_unwired_retry_needed(first, span);
+    }
+    let newly_covered = {
+        let mut o = owners();
+        let mut any = false;
+        let mut win = first;
+        while win < end {
+            if o.windows.insert(win) {
+                o.cover(win, WINDOW, 1);
+                any = true;
+            }
+            win = win.saturating_add(WINDOW);
+        }
+        any
+    };
+    if pre_ok && newly_covered {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !super::memory::ensure_unwired_for_pages(first, span) {
+            super::memory::note_covered_unwired_retry_needed(first, span);
+        }
     }
 }
 
@@ -821,6 +952,49 @@ pub(crate) fn unmap_deferred(
         }
     }
     (true, was.exposed, true)
+}
+
+pub(crate) fn try_unmap_if_uncovered(
+    id: Option<u32>,
+    va: u64,
+    len: u64,
+    best: impl Fn(u64, u64) -> Option<(u32, u32)>,
+    on_unwired: impl FnOnce(),
+) -> Option<(bool, bool, bool)> {
+    let mut o = owners();
+    if let Some(id) = id {
+        let n = o.ids.get(id as usize).copied().flatten()?;
+        if n.exposed || n.retired {
+            return None;
+        }
+        if pages(n.va, n.len).any(|(page, _)| o.entry(page, false).is_some_and(|e| o.covered(e))) {
+            return None;
+        }
+    } else if pages(va, len).any(|(page, _)| o.entry(page, false).is_some_and(|e| o.covered(e))) {
+        return None;
+    }
+    let res = match id {
+        Some(id) => {
+            let gpu_patch = gpu_page_patch_enabled();
+            for (page, _) in pages(va, len) {
+                let Some(entry) = o.entry(page, false) else { continue };
+                if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+                    let start = page << PAGE_SHIFT;
+                    let next = best(start, start + (1 << PAGE_SHIFT))
+                        .filter(|(other, _)| o.ids.get(*other as usize).copied().flatten().is_some_and(|n| !n.retired));
+                    o.own_entry_with(entry, next, true, gpu_patch);
+                }
+            }
+            o.ids[id as usize] = None;
+            for t in o.live() {
+                t.pair(id, 0, 0);
+            }
+            (true, false, false)
+        }
+        None => (false, false, false),
+    };
+    on_unwired();
+    Some(res)
 }
 
 /// Retires a pair slot allocated by [`add_pair`], keeping its heap pair live
@@ -1160,11 +1334,32 @@ mod tests {
         let named = |a: u64| owners().covered_at(a);
         assert!(named(at) && named(0x77_1200_0000) && named(0x77_123f_0000), "the 4 MiB window around it");
         assert!(!named(0x77_1240_0000), "not past the window");
+        assert!(any_page_covered(0x77_1200_0000, 8 << 20));
+        assert!(all_pages_covered(0x77_1200_0000, WINDOW));
+        assert!(!all_pages_covered(0x77_1200_0000, 8 << 20), "second 4 MiB is uncovered");
         name_buffer(0x77_5000_8000, 0x1_0000);
         assert!(named(0x77_5000_0000) && named(0x77_5001_0000), "both pages the buffer touches");
         assert!(!named(0x77_5002_0000));
+        assert!(any_page_covered(0x77_5000_0000, 0x3_0000));
+        assert!(all_pages_covered(0x77_5000_0000, 0x2_0000));
+        assert!(!all_pages_covered(0x77_5000_0000, 0x3_0000));
         buffer_released(0x77_5000_8000, 0x1_0000);
         assert!(!named(0x77_5000_0000) && !named(0x77_5001_0000), "unnamed once released");
+        assert!(!any_page_covered(0x77_5000_0000, 0x2_0000));
+        assert!(!any_page_covered(TOP, 0x1_0000));
+        assert!(!any_page_covered(0x77_1200_0000, 0));
+
+        // Default (WINMAC_METAL_DEFER_LAZY off) preserves single-window behavior.
+        let single_base = 0x78_0000_0000u64;
+        name_holding(single_base, 10 << 20);
+        assert!(named(single_base) && !named(single_base + (4 << 20)), "single 4 MiB window by default");
+
+        // With deferred lazy wraps enabled, covers every 4 MiB window intersecting `[base, base + 10 MiB)`.
+        let span_base = 0x79_0000_0000u64;
+        name_holding_with_defer(span_base, 10 << 20, true);
+        assert!(all_pages_covered(span_base, 10 << 20));
+        assert!(named(span_base) && named(span_base + (4 << 20)) && named(span_base + (8 << 20)));
+        assert!(!named(span_base + (12 << 20)));
     }
 
     #[test]
@@ -1346,5 +1541,58 @@ mod tests {
         o.own_entry_with(e_c, Some((3, page as u32)), false, true);
         o.cover_with(va_c, page, 1, true);
         assert!(!o.gpu_patches.contains(&e_c), "covering a regular wrap must not queue GPU patch");
+    }
+
+    #[test]
+    fn try_unmap_if_uncovered_serializes_with_coverage_and_exposure() {
+        let page = 1u64 << PAGE_SHIFT;
+        let va_free = 0x7c_1000_0000u64;
+        let va_cov = 0x7c_2000_0000u64;
+        let va_exp = 0x7c_3000_0000u64;
+
+        let id_free = added(va_free, page, 0x1000_0000, None).expect("id_free");
+        let id_cov = added(va_cov, page, 0x2000_0000, None).expect("id_cov");
+        let id_exp = added(va_exp, page, 0x3000_0000, None).expect("id_exp");
+
+        // Covering `va_cov` marks its pages covered and exposes `id_cov`.
+        name_buffer(va_cov, page);
+        {
+            let mut o = owners();
+            if let Some(Some(n)) = o.ids.get_mut(id_exp as usize) {
+                n.exposed = true;
+            }
+        }
+
+        // Covered wrap must abort eviction and not invoke `on_unwired`.
+        let mut called = false;
+        assert_eq!(try_unmap_if_uncovered(Some(id_cov), va_cov, page, |_, _| None, || called = true), None);
+        assert!(!called);
+
+        // Exposed wrap must abort eviction and not invoke `on_unwired`.
+        assert_eq!(try_unmap_if_uncovered(Some(id_exp), va_exp, page, |_, _| None, || called = true), None);
+        assert!(!called);
+
+        // `id == None` over a covered page must also abort eviction.
+        assert_eq!(try_unmap_if_uncovered(None, va_cov, page, |_, _| None, || called = true), None);
+        assert!(!called);
+
+        // Uncovered, unexposed wrap commits unmap and runs `on_unwired` atomically.
+        assert_eq!(
+            try_unmap_if_uncovered(Some(id_free), va_free, page, |_, _| None, || called = true),
+            Some((true, false, false))
+        );
+        assert!(called);
+        {
+            let o = owners();
+            assert!(o.ids[id_free as usize].is_none(), "unmapped id must be cleared");
+            assert!(o.ids[id_cov as usize].is_some(), "covered id must stay live");
+            assert!(o.ids[id_exp as usize].is_some(), "exposed id must stay live");
+        }
+
+        // Clean up global page state for other tests in the process.
+        buffer_released(va_cov, page);
+        let _ = unmap_deferred(id_cov, va_cov, page, false, |_, _| None);
+        let _ = unmap_deferred(id_exp, va_exp, page, false, |_, _| None);
+        free_ids(&[id_free, id_cov, id_exp]);
     }
 }

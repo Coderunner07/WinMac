@@ -269,6 +269,10 @@ pub(crate) struct Mac {
     /// A traced ray needs finite components and a direction that is not
     /// zero (`emit::Options::ray_strict`).
     pub ray_strict: bool,
+    /// Opt-in quality-gated ray-query `TMax` parameter cap (`f32::to_bits`,
+    /// world units for unit-length ray directions; `emit::Options::ray_max_dist`,
+    /// `WINMAC_RT_MAX_DIST`).
+    pub ray_max_dist: Option<u32>,
     /// NaN tests on the bits (`emit::Options::nan_bits`, [`Lower::is_nan`]).
     pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV

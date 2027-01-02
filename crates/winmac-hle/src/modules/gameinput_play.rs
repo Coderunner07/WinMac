@@ -3,7 +3,8 @@
 //! (the wheel, the pilot's seat, the map) is [`crate::modules::title_controls`]'s, on the supported build.
 //!
 //! - At the wheel: W / S are gas / brake, A / D steer, Space the handbrake, Shift / Ctrl lean, the left button RB,
-//!   G horn, Q radio, H headlights. F5 switches the on-foot keys back on and off.
+//!   G horn, Q radio, H headlights. F5 switches the on-foot keys back on and off, until the seat is left or another
+//!   app was in front.
 //! - In a plane or helicopter: the `flight_*` keys.
 //! - 1 to 8, top row or keypad: opens the weapon wheel, points at that slot and lets go.
 //!   `WINMAC_WHEEL_SLOTS` gives the slots' angles in degrees clockwise from the top, for keys 1 to 8.
@@ -176,8 +177,13 @@ pub(super) struct Play {
     /// Where each drag has put its stick.
     left_drag: Option<(f32, f32)>,
     right_drag: Option<(f32, f32)>,
-    /// F5: the on-foot keys at the wheel and in the pilot's seat.
+    /// F5: the on-foot keys at the wheel and in the pilot's seat. Only for this ride and until the title's window has
+    /// been left: on these keys W is no gas and the left button is, and whoever pressed F5 unawares, as on the way to
+    /// a shortcut of macOS, would not know why. `keyboard_driving = 0` is for good.
     on_foot_keys: bool,
+    /// How often the window has come back to the front, as of [`Play::front`], and whether the last poll heard of it.
+    returns: u32,
+    back: bool,
     /// The aim zoom the scroll wheel has set; 0 not aiming.
     zoom: f32,
     /// What the menu key (Escape) means while it is held, fixed when it went down: `Some(true)` is back
@@ -218,6 +224,11 @@ impl Play {
         }
     }
 
+    /// Ahead of each poll: how often the title's window has come back to the front ([`super::mac::returns`]).
+    pub(super) fn front(&mut self, returns: u32) {
+        self.back |= std::mem::replace(&mut self.returns, returns) != returns;
+    }
+
     /// The pad from the keys and mouse buttons `down`, the mouse's travel `motion` since the last poll, and `pad`
     /// as the mouse left it (the look's right stick; the scroll wheel as d-pad left / right).
     pub(super) fn apply(
@@ -229,8 +240,18 @@ impl Play {
         now: u64,
     ) -> (PadState, Look) {
         let pressed = |vk: u8| down.contains(&vk) && !self.last.contains(&vk);
-        if pressed(F5) {
+        let (was, back) = (self.on_foot_keys, std::mem::take(&mut self.back));
+        // A menu or the map tells nothing of the seat.
+        let seated = title.driving || title.flying || title.map || !title.playing;
+        if back || !seated {
+            self.on_foot_keys = false;
+        }
+        // With Command (Alt here), Shift or Ctrl it is part of a shortcut.
+        if pressed(F5) && seated && !back && !down.iter().any(|vk| (0xA0..=0xA5).contains(vk) || matches!(vk, 0x5B | 0x5C)) {
             self.on_foot_keys = !self.on_foot_keys;
+        }
+        if self.on_foot_keys != was {
+            tracing::info!(on = self.on_foot_keys, "controls: on-foot keys at the wheel (F5)");
         }
         for (vk, factor) in [(BRACKET_LEFT, 1.0 / 1.15), (BRACKET_RIGHT, 1.15)] {
             // The settings menu's speed, where there is one (it is saved); else the file's, for this run.
@@ -727,6 +748,35 @@ mod tests {
         assert_eq!(context(&[], PILOT), Context::Foot);
         assert_eq!(context(&[F5], WHEEL), Context::Drive);
         assert_eq!(context(&[], FOOT), Context::Foot);
+    }
+
+    #[test]
+    fn f5_lasts_for_the_ride_and_is_no_part_of_a_shortcut() {
+        let mut play = Play::default();
+        let context = |play: &mut Play, keys: &[u8], title| play.apply(PadState::default(), keys, title, (0.0, 0.0), 0).1.context;
+        // With Command, Shift or Ctrl held it changes nothing.
+        for with in [0xA0, 0xA2, 0xA4, 0x5B] {
+            assert_eq!(context(&mut play, &[with], WHEEL), Context::Drive);
+            assert_eq!(context(&mut play, &[with, F5], WHEEL), Context::Drive);
+            assert_eq!(context(&mut play, &[], WHEEL), Context::Drive);
+        }
+        // Alone it does, a pause and the map leave it, and the next ride begins with the driving keys.
+        assert_eq!(context(&mut play, &[F5], WHEEL), Context::Foot);
+        context(&mut play, &[], Title { playing: false, ..FOOT });
+        context(&mut play, &[], Title { map: true, ..FOOT });
+        assert_eq!(context(&mut play, &[], WHEEL), Context::Foot);
+        context(&mut play, &[], FOOT);
+        assert_eq!(context(&mut play, &[], WHEEL), Context::Drive);
+        // On foot it does nothing for the ride to come.
+        context(&mut play, &[F5], FOOT);
+        context(&mut play, &[], FOOT);
+        assert_eq!(context(&mut play, &[], WHEEL), Context::Drive);
+        // Back from another app the driving keys are there, and an F5 of that very moment is not taken.
+        context(&mut play, &[F5], WHEEL);
+        play.front(1);
+        assert_eq!(context(&mut play, &[], WHEEL), Context::Drive);
+        play.front(2);
+        assert_eq!(context(&mut play, &[F5], WHEEL), Context::Drive);
     }
 
     #[test]

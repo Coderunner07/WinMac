@@ -341,8 +341,8 @@ impl MenuRelease {
 /// The host actions held before filtering, including the View + Menu chord.
 fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 10] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down, Backspace.
+    const KEYS: [(u8, u32); 11] = [
         (0x79, menu::TOGGLE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
@@ -353,14 +353,16 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x08, menu::RESET),
     ];
-    const BUTTONS: [(u32, u32); 8] = [
+    const BUTTONS: [(u32, u32); 9] = [
         (UP, menu::UP),
         (DOWN, menu::DOWN),
         (LEFT, menu::LEFT),
         (RIGHT, menu::RIGHT),
         (A, menu::CONFIRM),
         (B, menu::BACK),
+        (Y, menu::RESET),
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
@@ -368,6 +370,7 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    let keyboard = held;
     for pad in pads.iter().flatten() {
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // mac: View and Menu together.
@@ -380,6 +383,10 @@ fn menu_actions(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> u32 {
                 held |= action;
             }
         }
+    }
+    // The menu's hints name the keys or the buttons, by what was used last.
+    if held != 0 {
+        menu::pad_used(held != keyboard);
     }
     held
 }
@@ -422,6 +429,8 @@ const DEVICES: usize = PADS + 2;
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
+/// So long the title waits at most for a reading made for it ([`Hub::freshen`]); it is there after a small part of that.
+const PATIENCE: Duration = Duration::from_millis(2);
 
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
 /// lists it under Controls.
@@ -968,6 +977,11 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// How many looks of the title's were announced, and up to which one the host has been read ([`Hub::freshen`]).
+    wanted: Mutex<[u64; 2]>,
+    /// A look was announced; the host has been read for one.
+    want: Condvar,
+    read: Condvar,
 }
 
 // SAFETY: the back pointers are set before the hub is shared and never
@@ -1011,6 +1025,9 @@ impl Hub {
                 controls_watcher: bind::Watcher::default(),
             }),
             returned: Condvar::new(),
+            wanted: Mutex::new([0; 2]),
+            want: Condvar::new(),
+            read: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -1033,7 +1050,12 @@ impl Hub {
             // input the title got; a poll that panics is logged and the next one runs.
             let mut panics = 0u32;
             loop {
-                winmac_gpu::pause::sleep(POLL);
+                let wanted = if winmac_gpu::input_fresh() {
+                    hub.until_wanted()
+                } else {
+                    winmac_gpu::pause::sleep(POLL);
+                    lock(&hub.wanted)[0]
+                };
                 crate::population::look_beside_input();
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hub.poll())).is_err() {
                     panics += 1;
@@ -1041,6 +1063,8 @@ impl Hub {
                         tracing::error!(panics, "input: a poll panicked; input goes on with the next poll");
                     }
                 }
+                lock(&hub.wanted)[1] = wanted;
+                hub.read.notify_all();
             }
         });
         hub
@@ -1048,6 +1072,21 @@ impl Hub {
 
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// The poll thread's wait for the next poll: `POLL`, or until the title is about to look. The number of the look it is for.
+    fn until_wanted(&self) -> u64 {
+        let wanted = lock(&self.wanted);
+        self.want.wait_timeout_while(wanted, POLL, |w| w[0] == w[1]).unwrap_or_else(|e| e.into_inner()).0[0]
+    }
+
+    /// The title is about to look (`WINMAC_INPUT_FRESH`): has the host read now. By the poll thread, for it also runs the title's callbacks.
+    fn freshen(&self) {
+        let mut wanted = lock(&self.wanted);
+        wanted[0] += 1;
+        let mine = wanted[0];
+        self.want.notify_one();
+        let _ = self.read.wait_timeout_while(wanted, PATIENCE, |w| w[1] < mine);
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
@@ -1079,11 +1118,11 @@ impl Hub {
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
         if !taken {
-            // F11 (VK_F11 = 0x7A) toggles the Metal Performance Advisor panel.
+            // F11 (VK_F11 = 0x7A) shows or hides the full statistics panel.
             static F11_HELD: AtomicBool = AtomicBool::new(false);
             let f11 = keys.iter().any(|k| k.virtual_key == 0x7A);
             if f11 && !F11_HELD.swap(true, Ordering::AcqRel) {
-                winmac_gpu::advisor::toggle();
+                crate::settings::toggle_panel();
             } else if !f11 {
                 F11_HELD.store(false, Ordering::Release);
             }
@@ -1318,6 +1357,7 @@ impl State {
                 .map(|b| b.1),
         );
         let title = crate::modules::title_controls::look();
+        self.play.front(mac::returns());
         let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
         KEYBOARD_CONTEXT.store(look.context as u8, Ordering::Relaxed);
         #[cfg(windows)]
@@ -1513,6 +1553,9 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    // `WINMAC_ANTI_LAG`: the title begins a picture with this and is held here, before it knows any input.
+    #[cfg(windows)]
+    winmac_gpu::anti_lag::looks(winmac_gpu::input_fresh().then_some(|| hub.freshen()));
     let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]

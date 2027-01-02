@@ -21,10 +21,14 @@ struct Release: Decodable {
 
     /// The ready-built engine of this release (tools/macos/package-engine.sh), uploaded after the release is made.
     var engine: String { "WinMac-engine-\(tag_name).tar.xz" }
+    /// The ready-built Native ARM64 Wine (tools/macos/package-arm64.sh), uploaded with it.
+    var arm64: String { "WinMac-arm64-\(tag_name).tar.xz" }
     /// A Mac with the ready-built engine could not play after an update whose engine is not there yet, and it has no
     /// tools to build one. A mirror holds sources only, so it never fits such a Mac.
-    func fits(readyBuilt: Bool) -> Bool {
-        !readyBuilt || (mirror == nil && [engine, engine + ".sha256"].allSatisfy { name in assets.contains { $0.name == name } })
+    /// The same goes for the ready-built Native ARM64 Wine, which may stand beside an engine built from source.
+    func fits(readyBuilt: Bool, arm64 readyArm64: Bool = false) -> Bool {
+        let needed = (readyBuilt ? [engine, engine + ".sha256"] : []) + (readyArm64 ? [arm64, arm64 + ".sha256"] : [])
+        return needed.isEmpty || (mirror == nil && needed.allSatisfy { name in assets.contains { $0.name == name } })
     }
 
     func newer(than current: String) -> Bool {
@@ -138,6 +142,7 @@ final class Updater: ObservableObject {
         Task {
             defer { checking = false }
             let readyBuilt = FileManager.default.fileExists(atPath: root.appendingPathComponent("target/engine/engine.json").path)
+            let readyArm64 = FileManager.default.fileExists(atPath: root.appendingPathComponent("target/wine-arm64/winmac-arm64.json").path)
             guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
                 if manual { notice = "Can’t read the installed version." }
                 return
@@ -149,15 +154,15 @@ final class Updater: ObservableObject {
                 try Release.validate(response)
                 let release = try JSONDecoder().decode(Release.self, from: data)
                 let newer = release.newer(than: version)
-                available = newer && release.fits(readyBuilt: readyBuilt) ? release : nil
+                available = newer && release.fits(readyBuilt: readyBuilt, arm64: readyArm64) ? release : nil
                 if manual && available == nil {
-                    notice = newer ? "WinMac \(release.tag_name) is out, but its ready-built engine is not there yet. Try again later."
+                    notice = newer ? "WinMac \(release.tag_name) is out, but its ready-built \(readyBuilt && !release.fits(readyBuilt: true) ? "engine" : "ARM64 Wine") is not there yet. Try again later."
                         : "WinMac v\(version) is up to date."
                 }
             } catch {
                 // GitHub did not answer: ask the mirrors, in order, for a newer signed release tag. They need Git and a
-                // build, which a Mac with the ready-built engine may not have.
-                if readyBuilt {
+                // build, which a Mac with the ready-built engine or ARM64 Wine may not have.
+                if readyBuilt || readyArm64 {
                     if manual { notice = error.localizedDescription }
                     return
                 }

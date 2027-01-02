@@ -275,8 +275,9 @@ struct BenchmarksPage: View {
                     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 7) {
                         GridRow { Text(""); Text("A").bold(); Text("B").bold() }
                         figures("Frames per second", a.result.fps, b.result.fps, "%.1f")
+                        figures("1% low", a.result.low1_fps, b.result.low1_fps, "%.1f")
                         figures("Slowest 5 seconds", a.result.windows?.fps_min, b.result.windows?.fps_min, "%.1f")
-                        figures("Slowest 1% of frames", a.result.windows?.p99_ms_median, b.result.windows?.p99_ms_median, "%.0f ms")
+                        figures("99 of 100 frames under", a.result.windows?.p99_ms_median, b.result.windows?.p99_ms_median, "%.0f ms")
                         figures("GPU time", a.result.windows?.gpu_ms_mean, b.result.windows?.gpu_ms_mean, "%.1f ms")
                         figures("Hitches", a.result.windows?.hitches.map(Double.init), b.result.windows?.hitches.map(Double.init), "%.0f")
                     }.font(.callout)

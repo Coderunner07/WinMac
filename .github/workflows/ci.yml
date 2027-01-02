@@ -49,6 +49,8 @@ jobs:
         run: tools/macos/package-release.sh "v$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)"
       - name: Engine installer
         run: bash tools/macos/tests/install-engine.sh
+      - name: ARM64 Wine installer
+        run: bash tools/macos/tests/install-arm64.sh
       - name: FSR 4 installer
         run: bash tools/macos/tests/fsr4-install-tools.sh
       - name: Benchmark runner

@@ -3329,6 +3329,12 @@ pub(crate) fn test_texture_desc(width: u64, height: u32, format: u32, layout: u3
 /// [`test_texture`] with `D3D12_RESOURCE_FLAGS`-like `flags` ([`ResourceDesc::flags`]).
 #[cfg(test)]
 pub(crate) fn test_texture_with(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_texture_of(test_texture_desc(width, height, format, layout, flags))
+}
+
+/// A committed texture of `desc`.
+#[cfg(test)]
+pub(crate) fn test_texture_of(desc: ResourceDesc) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3336,7 +3342,6 @@ pub(crate) fn test_texture_with(width: u64, height: u32, format: u32, layout: u3
         creation_nodes: 0,
         visible_nodes: 0,
     };
-    let desc = test_texture_desc(width, height, format, layout, flags);
     let mut out = std::ptr::null();
     let hr = create_committed(
         std::ptr::null(),

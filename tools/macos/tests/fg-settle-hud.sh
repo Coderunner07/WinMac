@@ -304,8 +304,8 @@ int main(void) { puts("no Metal 4 in this SDK"); return 0; }
 TEST
 } > "$tmp/t.m"
 /usr/bin/clang -O1 -w -mmacosx-version-min=15.0 -fobjc-arc -iquote . -iquote tools/metal/frame-replay -iquote tools/metal/bridge "$tmp/t.m" \
-    tools/metal/bridge/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/t"
+    tools/metal/bridge/dualsense.m -x objective-c tools/metal/bridge/redstone-none.h -x none -framework CoreAudio -framework GameController -framework CoreHaptics \
+    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOKit -o "$tmp/t"
 env WINMAC_METALFX_FG_HITCH_SKIP=1 WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METAL4_CMD=1 WINMAC_METAL_CACHE=0 \
     WINMAC_METALFX_FG_SCENE=1 "$tmp/t" --table 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 # A HUD layer twice the output, as with a 3840x2400 UI over a smaller picture.

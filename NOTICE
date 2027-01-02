@@ -57,6 +57,10 @@ crates/winmac-shader/src/emit/full_reflections.rs) are adapted from work there
 by aqu1nex, Nerr, zeldapkmn, MarkPorohnja, PoolBoyVI and freyandere.
 The list of settings of the PS5 Pro look (crates/winmac-hle/src/pro_look.rs)
 is adapted from skuzadev's.
+The way over the Neural Engine for AMD Redstone's frame generation
+(tools/metal/bridge/redstone-neural.h, redstone-engine.h and redstone-turn.h, and
+tools/macos/redstone/neural.py) goes back to an idea and a first working version
+by 6e656f73.
 
 Included third-party material
 -----------------------------

@@ -74,19 +74,116 @@ struct SwitchInfo: Codable, Identifiable, Equatable {
     }
 }
 
-/// What a family of Apple chips can do, and which goal suits it.
+/// What a family of Apple chips can do, and what the three choices of Play mean there.
 struct ChipFamily: Codable, Identifiable, Equatable {
-    struct Rule: Codable, Equatable {
-        var minGB: Int
-        var goal: String
-    }
     var family: Int
     var label: String
     var hardwareRays: Bool
     var ownFrameGeneration: Bool
-    /// The first rule whose memory the Mac has is the recommended goal, for Macs with a fan.
-    var goals: [Rule]
+    /// The first plan whose memory the Mac has is used. A Mac without a fan takes the last one.
+    var plans: [Plan]
+    /// Switch values that did harm on these chips.
+    var avoid: [Avoided]?
     var id: Int { family }
+}
+
+/// What More fps, Balanced and Best picture set on a Mac, and which one is recommended. Each names a `Goal`.
+struct Plan: Codable, Equatable {
+    enum Sure: String, Codable { case measured, reported, untested }
+    var minGB: Int
+    var recommended: Choice
+    var fps: String
+    var balanced: String
+    var picture: String
+    var sure: Sure
+    /// The Mac it was measured on.
+    var on: String?
+    /// The steady frame rate of generated frames works on these chips.
+    var steady: Bool?
+
+    /// The same three names on every Mac.
+    enum Choice: String, Codable, CaseIterable, Identifiable {
+        case fps, balanced, picture
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .fps: "More fps"
+            case .balanced: "Balanced"
+            case .picture: "Best picture"
+            }
+        }
+        /// Five steps each, for the bars on the card.
+        var speed: Int { self == .fps ? 5 : self == .balanced ? 3 : 1 }
+        var look: Int { self == .fps ? 2 : self == .balanced ? 3 : 5 }
+    }
+
+    func goal(_ choice: Choice) -> Goal {
+        let id = choice == .fps ? fps : choice == .balanced ? balanced : picture
+        return Goal.all.first { $0.id == id } ?? Goal.all[0]
+    }
+
+    /// The choice these settings are, or nil for the player's own mix.
+    func choice(_ settings: Settings) -> Choice? { Choice.allCases.first { goal($0).matches(settings) } }
+
+    /// How sure the recommendation is, in the words of the app.
+    var proof: String {
+        switch sure {
+        case .measured: "Measured on an \(on ?? "Mac like this")."
+        case .reported: "From single reports of players with this kind of Mac."
+        case .untested: "Not tested on this kind of Mac yet. A benchmark of yours would help."
+        }
+    }
+
+    static let steadyKey = "WINMAC_METALFX_FG_TARGET"
+
+    /// The settings after a choice. The recommended one brings the steady 60 with it where the chip has it;
+    /// another choice leaves the frame generation as the player has it.
+    func apply(_ choice: Choice, to settings: Settings, ram: Int) -> Settings {
+        var out = goal(choice).apply(to: settings, ram: ram)
+        if steady == true, choice == recommended, out.values[generatedFrames.id] != "0", out.values[Self.steadyKey] == nil {
+            out.extra[Self.steadyKey] = nil
+            out.values[Self.steadyKey] = "60"
+        }
+        return out
+    }
+
+    /// Whether these settings are all that is recommended.
+    func follows(_ settings: Settings, ram: Int) -> Bool {
+        choice(settings) == recommended
+            && apply(recommended, to: settings, ram: ram).values[Self.steadyKey] == settings.values[Self.steadyKey]
+    }
+
+    static func of(_ chips: ChipTable, family: Int?, ram: Int, fanless: Bool) -> Plan {
+        let plans = chips.families.first { $0.family == family }?.plans ?? []
+        let fits = fanless ? plans.last : plans.first { ram >= $0.minGB }
+        return fits ?? Plan(minGB: 0, recommended: .balanced, fps: "cool", balanced: "smooth", picture: "clear", sure: .untested)
+    }
+}
+
+/// A switch value that did harm, and what it did.
+struct Avoided: Codable, Equatable {
+    var key: String
+    var values: [String]
+    var why: String
+}
+
+/// Switches against a full memory, from one player's report. Unproven, so never on by itself.
+enum MemoryTest {
+    static let switches = ["WINMAC_PAGER_STEP_MB": "8", "WINMAC_PAGER_SPLIT_SMALL": "1", "WINMAC_PAGER_DEFER_CPU_WRAP": "1",
+                           "WINMAC_METAL_LAZY_STEP_MB": "8", "WINMAC_METAL_TIGHT_SPANS": "1", "WINMAC_METAL_EVICT_LAZY_WRAPS": "1",
+                           "WINMAC_METAL_EVICT_IDLE_WRAPS": "1", "WINMAC_METAL_EVICT_SPANS": "1", "WINMAC_LEAN_SHADERS": "1"]
+    private static let governor = "WINMAC_METAL_GOVERNOR"
+
+    static func offered(family: Int?, ram: Int) -> Bool { (16...18).contains(ram) && [9, 10].contains(family) }
+    static func on(_ s: Settings) -> Bool { switches.allSatisfy { s.chosen($0.key) == $0.value } }
+
+    static func set(_ on: Bool, in settings: Settings) -> Settings {
+        var out = settings
+        for (key, value) in switches { out.choose(key, on ? value : nil) }
+        // The 16 GB set has the governor already; with 18 GB it has to be asked for.
+        if out.values["WINMAC_SET"] != "16gb" { out.choose(governor, on ? "1" : nil) }
+        return out
+    }
 }
 
 struct Chip: Codable, Identifiable, Equatable {
@@ -97,8 +194,16 @@ struct Chip: Codable, Identifiable, Equatable {
 
 struct ChipTable: Codable {
     var families: [ChipFamily]
+    /// Switch values that did harm on every chip they were tested on.
+    var avoid: [Avoided]?
     var chips: [Chip]
     static let empty = ChipTable(families: [], chips: [])
+
+    /// The switches of a config that did harm on this kind of Mac, by name, with the reason.
+    func harmful(_ switches: [String: String], family: Int?) -> [Avoided] {
+        let all = (avoid ?? []) + (families.first { $0.family == family }?.avoid ?? [])
+        return all.filter { item in switches[item.key].map(item.values.contains) ?? false }.sorted { $0.key < $1.key }
+    }
 }
 
 struct Catalogue {
@@ -135,7 +240,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 
     private static let pictureKeys = ["WINMAC_OUTPUT", "WINMAC_UPSCALER_MODE", "WINMAC_FIDELITYFX_METALFX", "RAYS", "WINMAC_COMPUTE_PACK",
-                                  "WINMAC_BVH_BRANCH", "RAYS_PLUS", "WINMAC_METALFX_FG", "WINMAC_METALFX_FG_CLEAN", "WINMAC_CONSOLE",
+                                  "WINMAC_BVH_BRANCH", "RAYS_PLUS", "WINMAC_METALFX_FG", "WINMAC_REDSTONE_NEURAL", "WINMAC_FG_PICTURES", "WINMAC_METALFX_FG_FACTOR", "WINMAC_METALFX_FG_TARGET", "WINMAC_METALFX_FG_CLEAN",
+                                  "WINMAC_CONSOLE",
                                   "WINMAC_HDR", "WINMAC_HDR_SCENE_WHITE", "WINMAC_HDR_SHADOWS", "WINMAC_METAL_ASPECT_16_9", "WINMAC_METAL_PRESENT_FILTER", "WINMAC_METAL_RETINA"]
     private static let gameKeys = ["WINMAC_SKIP_INTRO", "WINMAC_SETTINGS_MENU", "WINMAC_METAL_FPS_OVERLAY", "WINMAC_METAL_HUD_SCALE", "WINMAC_APP", "WINMAC_METAL_QUIT_KEY"]
     private static let speedKeys = ["WINMAC_WINE_RUNTIME", "WINMAC_SET", "WINMAC_PREWARM"]
@@ -168,13 +274,18 @@ extension Settings {
 
     mutating func choose(_ key: String, _ value: String?) {
         guard Self.optionKeys.contains(key) else { extra[key] = value; return }
+        // A size from an imported profile that the console profile does not offer stays as it is while other settings
+        // change. One that was offered and no longer is goes.
+        let imported = values["WINMAC_OUTPUT"].map { !supportsOutput($0) } ?? false
         if PadOptions.keys.contains(key) { selectPad(key, value) } else { values[key] = value }
+        if imported && key != "WINMAC_OUTPUT" { return }
         if let size = values["WINMAC_OUTPUT"], !supportsOutput(size) { values["WINMAC_OUTPUT"] = nil }
     }
 
     /// Why the game would not get this switch with the settings as they are, or nil when it does.
     func blocked(_ key: String) -> String? {
         if ignoredOverrides.contains(key) { return "Hardware rays decides this one, so your value is left out." }
+        if key == "WINMAC_REDSTONE_FG" { return "Choose AMD Redstone as Frame generation instead." }
         if PadOptions.keys.contains(key) {
             // The DualSense dialog says where an option is in the dialog. Here every option is in one list.
             return padDisabledReason(key)?.replacingOccurrences(of: #" (above|under [^.]*)\.$"#, with: ".", options: .regularExpression)
@@ -190,6 +301,7 @@ extension Settings {
             return hardwareRays ? "Hardware rays turns this on by itself." : "Works when Lighting is set to Hybrid."
         }
         if key == wineRuntime.id { return "Needs macOS 27." }
+        if key == redstoneNeural.id || key == redstonePictures.id { return inactiveReason(key) }
         if key.hasPrefix("WINMAC_METALFX_FG") {
             if !Self.frameGeneration { return "Needs macOS 26." }
             return values["WINMAC_METALFX_FG"] == "0" ? "Turn on Frame generation first." : "Needs FSR 4 or MetalFX temporal as the upscaler."
@@ -200,7 +312,7 @@ extension Settings {
 
 // MARK: - HDR with frame generation
 
-/// Frame generation is on by default. Where WinMac makes the frames itself (M5 and later) they show much less tearing in HDR, as
+/// Frame generation is on by default. Where WinMac makes the frames itself (M3 and later) they show much less tearing in HDR, as
 /// the HUD is kept out of them (WINMAC_METALFX_FG_SCENE), so a player who has not chosen about HDR is asked once.
 enum HDRAdvice {
     static let title = "Turn on HDR?"
@@ -211,7 +323,9 @@ enum HDRAdvice {
     /// `f10`: what is saved in settings.ini. `screen`: whether a connected screen has room for HDR.
     static func wanted(_ settings: Settings, f10: [String: String], chips: ChipTable, family: Int?, screen: Bool) -> Bool {
         guard screen, chips.families.first(where: { $0.family == family })?.ownFrameGeneration == true,
-              settings.chosen("WINMAC_HDR") == nil, f10["hdr"] == nil else { return false }
+              settings.chosen("WINMAC_HDR") == nil, f10["hdr"] == nil,
+              // Without these two the frames are made another way, which HDR does nothing for.
+              settings.chosen("WINMAC_METALFX_FG_PROJECT") != "0", settings.chosen("WINMAC_METALFX_FG_SCENE") != "0" else { return false }
         // The launcher's own choice beats F10 here, as in the game.
         let made = settings.chosen("WINMAC_METALFX_FG") ?? (["off", "0"].contains(f10["frame_generation"]?.lowercased()) ? "0" : "1")
         return made != "0" && settings.blocked("WINMAC_METALFX_FG") == nil
@@ -241,6 +355,8 @@ struct Goal: Identifiable, Equatable {
                       "WINMAC_TRAFFIC_DENSITY": "0.2", "WINMAC_DRAW_SCALE": "0.5"]),
         Goal(id: "smooth", name: "Smooth", detail: "1920 × 1080 without rays, so more frames are left for driving.",
              values: ["WINMAC_OUTPUT": "1920x1080", "RAYS": "0"]),
+        Goal(id: "clear", name: "Clear", detail: "1920 × 1080 without rays, drawn at the higher quality.",
+             values: ["WINMAC_OUTPUT": "1920x1080", "RAYS": "0", "WINMAC_UPSCALER_MODE": "quality"]),
         Goal(id: "balanced", name: "Balanced", detail: "1920 × 1080 with hardware rays.",
              values: ["WINMAC_OUTPUT": "1920x1080", "RAYS": "1"]),
         Goal(id: "sharp", name: "Sharp", detail: "2304 × 1440 fills a MacBook screen. Hardware rays, Series X.",
@@ -262,6 +378,15 @@ struct Goal: Identifiable, Equatable {
 
     static func current(_ settings: Settings) -> Goal? { all.first { $0.matches(settings) } }
 
+    /// What it sets, in a few words.
+    var sets: String {
+        let size = (Self.effective(values, "WINMAC_OUTPUT") ?? "").replacingOccurrences(of: "x", with: " × ")
+        return [size, values["RAYS"] == "1" ? "hardware rays" : "no rays", values["WINMAC_CONSOLE"] == "series-x" ? "Series X" : "Series S",
+                values["WINMAC_CROWD_DENSITY"] == nil ? nil : "calmer streets"].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    var rays: Bool { values["RAYS"] == "1" }
+
     func apply(to settings: Settings, ram: Int) -> Settings {
         var out = settings
         for key in Self.managed {
@@ -270,20 +395,5 @@ struct Goal: Identifiable, Equatable {
         }
         if ram <= 16 { out.values["WINMAC_SET"] = "16gb" }
         return out
-    }
-
-    /// The goal for a Mac, and why. Rules, not measurements: they follow the settings players share for such Macs.
-    static func recommended(chips: ChipTable, family: Int?, ram: Int, fanless: Bool) -> (goal: Goal, why: String) {
-        func goal(_ id: String) -> Goal { all.first { $0.id == id } ?? all[0] }
-        if fanless { return (goal("cool"), "Cool and quiet is recommended: this Mac has no fan, and heat slows it down in long sessions.") }
-        if ram <= 16 { return (goal("cool"), "Cool and quiet is recommended: this Mac has \(ram) GB of memory, which the game nearly fills.") }
-        let rule = chips.families.first { $0.family == family }?.goals.first { ram >= $0.minGB }
-        let picked = goal(rule?.goal ?? "smooth")
-        let label = chips.families.first { $0.family == family }?.label ?? "this chip"
-        switch picked.id {
-        case "balanced": return (picked, "Balanced is recommended for \(label) with \(ram) GB. The maintainer tested these settings on an M5 Pro.")
-        case "cool": return (picked, "Cool and quiet is recommended for \(label) with \(ram) GB. Try Smooth if it stays cool.")
-        default: return (picked, "\(picked.name) is recommended for \(label) with \(ram) GB. Rays cost many frames there.")
-        }
     }
 }

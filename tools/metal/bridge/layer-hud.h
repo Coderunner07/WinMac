@@ -79,6 +79,10 @@ static NTSTATUS make_layer(void *p)
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
+                // WINMAC_WINDOW_PLAIN=1: the window's pictures lie in memory as they are and not compressed. For one that is
+                // drawn to while the screen still reads it (window-reuse.h): what is torn then cannot be misread as well.
+                const char *plain = getenv("WINMAC_WINDOW_PLAIN");
+                if (plain && strcmp(plain, "1") == 0) layer.framebufferOnly = NO;
                 NSView *metal = (__bridge NSView *)metal_view;
                 if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
 #if defined(__aarch64__)
@@ -99,7 +103,7 @@ static NTSTATUS make_layer(void *p)
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
+static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline, sheet_pipeline;
 // Drawn linear: when asked for (`filter` 1), or when MetalFX (2) made no `scaled` picture (it cannot shrink) and the
 // sizes differ. The frame generation guards read linear then too (`filter != 0`), so real and made frames match.
 static BOOL present_linear(int filter, id<MTLTexture> plane, id<MTLTexture> scaled, MTLViewport viewport)
@@ -459,6 +463,13 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv), size - 1);\n"
     "    return float4(out_colour(plane.read(at).rgb), 1);\n"
+    "}\n"
+    // A sheet (sheet.h): its colours are multiplied by their alpha already, which filtering needs and the blend undoes.
+    "fragment float4 sheet_fragment(V v [[stage_in]], texture2d<float> sheet [[texture(0)]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    float4 c = sheet.sample(s, v.uv / h.rect.zw);\n"
+    "    if (c.a <= 0.002f) discard_fragment();\n"
+    "    return float4(out_colour(saturate(c.rgb / c.a)), c.a);\n"
     "}\n";
 
 // What the environment asks for; the settings menu changes `fps_overlay_on` while the title runs (entry 18).
@@ -519,11 +530,24 @@ static uint8_t hud_char_code(char ch)
 
 // When frame generation presented each of its last made frames, for the counter (to show the rate frame generation
 // presents at beside the title's). Written and read on the presenting thread.
-static u64 fg_shown_ts[64];
+enum { FG_SHOWN_TS = 256 };
+static u64 fg_shown_ts[FG_SHOWN_TS];
+static signed char fg_shown_more[FG_SHOWN_TS]; // 1: a picture beside the title's; -1: a frame of the title's that is not shown
 static unsigned fg_shown_head;
-static void fg_note_shown(void)
+static void fg_note(int more)
 {
-    fg_shown_ts[fg_shown_head++ & 63] = now_ns();
+    const unsigned i = fg_shown_head++ & (FG_SHOWN_TS - 1);
+    fg_shown_ts[i] = now_ns();
+    fg_shown_more[i] = (signed char)more;
+}
+static void fg_note_shown(void) { fg_note(1); }
+static void fg_note_left_out(void) { fg_note(-1); } // the title is faster than WINMAC_METALFX_FG_TARGET
+// Pictures shown a second from `oldest` to `now`, in which the title made `frames`; -1: frame generation did nothing.
+static double fg_shown_rate(u64 oldest, u64 now, int frames)
+{
+    int noted = 0;
+    for (int i = 0; i < FG_SHOWN_TS; i++) if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) { noted++; frames += fg_shown_more[i]; }
+    return noted ? (double)frames / ((double)(now - oldest) * 1e-9) : -1.0;
 }
 
 // The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
@@ -533,8 +557,9 @@ static _Atomic u64 hud_pipes_left, hud_pipes_done;
 // for pixel density and only the picture viewport for placement. Keep thin strokes at least one pixel.
 static void fit_fps_hud(struct fps_hud_uniform *hud, float width, float height, float view_w, float view_h)
 {
-    float sx = hud_window_points.width > 0 ? width / hud_window_points.width : 1.0f;
-    float sy = hud_window_points.height > 0 ? height / hud_window_points.height : 1.0f;
+    CGSize window = hud_window_points;
+    float sx = window.width > 0 ? width / window.width : 1.0f;
+    float sy = window.height > 0 ? height / window.height : 1.0f;
     float minimum = 1.0f / hud->inv_target[2];
     hud->inv_target[0] = fmaxf(minimum, 0.5f * sx) / view_w;
     hud->inv_target[1] = fmaxf(minimum, 0.5f * sy) / view_h;
@@ -600,9 +625,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
             disp_fps = (double)(n - 1) / dt;
             disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
             // The pictures shown in the same stretch: the title's and the ones frame generation made between them.
-            int made = 0;
-            for (int i = 0; i < 64; i++) if (fg_shown_ts[i] > oldest && fg_shown_ts[i] <= now) made++;
-            disp_shown = made ? (double)(n - 1 + made) / dt : -1.0;
+            disp_shown = fg_shown_rate(oldest, now, n - 1);
             last_update = now;
         }
     }
@@ -872,5 +895,8 @@ static id<MTLRenderPipelineState> make_present_pipeline(int pq)
     d.fragmentFunction = [library newFunctionWithName:@"panel_fragment"];
     d.colorAttachments[0].blendingEnabled = NO;
     panel_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    d.fragmentFunction = [library newFunctionWithName:@"sheet_fragment"];
+    d.colorAttachments[0].blendingEnabled = YES;
+    sheet_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return hdr_pick_present(pq);
 }

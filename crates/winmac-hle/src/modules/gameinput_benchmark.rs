@@ -114,6 +114,7 @@ pub(super) fn apply(now: u64, keys: &mut Vec<super::KeyState>) -> Option<PadStat
                         "benchmark frame end {}",
                         winmac_gpu::queue::last_presented().0
                     );
+                    winmac_gpu::stats::tell_frame_times();
                     tracing::info!(
                         "benchmark measured {}",
                         winmac_loader::scene::seconds() as u64 * 1_000_000

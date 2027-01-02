@@ -333,6 +333,12 @@ pub(crate) fn made_so_far() -> u64 {
 
 /// Uses skipped because the pipeline was still being made when the frame's wait budget ran out.
 static PENDING_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// The same since the start.
+static SKIPS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn skips_so_far() -> u64 {
+    SKIPS.load(Ordering::Relaxed)
+}
 
 /// Such skips since the last call (for the frame summary).
 pub(crate) fn take_pending_skips() -> u64 {
@@ -366,6 +372,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         if p.made.get().is_none() {
             PENDING_SKIPS.fetch_add(1, Ordering::Relaxed);
+            SKIPS.fetch_add(1, Ordering::Relaxed);
         }
     }
     p.made.get()?.as_ref()
@@ -451,14 +458,24 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// or if it is a screen pass and `WINMAC_SCREEN_PASS_EARLY=1`.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none()
+        && !p.shaders.is_empty()
+        && (screen_early(p.screen, screen::early_on()) || super::library::wanted_early(&p.key))
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         p.early.store(true, Ordering::Relaxed);
         start(p, false);
     }
+}
+
+/// Whether a pipeline is started at its creation though no earlier run drew
+/// with it: a screen pass, which a frame waits for to the end (`wait_long`).
+fn screen_early(screen: bool, on: bool) -> bool {
+    screen && on
 }
 
 /// Whether a worker makes `p` from the bridge's IR cache only: an early
@@ -475,6 +492,9 @@ fn cached_only(p: &Pending) -> bool {
 fn left_for_draw(p: &Arc<Pending>) {
     NOT_CACHED.fetch_add(1, Ordering::Relaxed);
     WAITING.fetch_sub(1, Ordering::Relaxed);
+    if p.screen {
+        screen::left_for_draw();
+    }
     p.taken.store(false, Ordering::Relaxed);
     p.queued.store(false, Ordering::Relaxed);
     if p.now.swap(false, Ordering::Relaxed) {
@@ -795,6 +815,15 @@ mod tests {
         // Counted as waiting by `enqueue`, never handed to a worker; `left_for_draw` took one off.
         NOT_CACHED.fetch_sub(1, Ordering::Relaxed);
         WAITING.fetch_sub(2, Ordering::Relaxed);
+    }
+
+    /// With the switch on, a screen pass starts at its creation; other
+    /// pipelines wait for the list of an earlier run or a draw.
+    #[test]
+    fn only_screen_passes_start_unlisted() {
+        assert!(screen_early(true, true));
+        assert!(!screen_early(true, false));
+        assert!(!screen_early(false, true));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

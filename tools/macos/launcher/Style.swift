@@ -13,6 +13,7 @@ let mint = adaptive(light: (0.04, 0.43, 0.33), dark: (0.38, 0.95, 0.77))
 /// Text on a mint button.
 let onMint = adaptive(light: (1, 1, 1), dark: (0.03, 0.08, 0.06))
 let warning = adaptive(light: (0.62, 0.31, 0), dark: (1, 0.72, 0.42))
+let heartRed = adaptive(light: (0.85, 0.18, 0.2), dark: (1, 0.35, 0.37))
 /// The dark tones of the panorama, the same in both modes.
 let ink = Color(red: 0.046, green: 0.057, blue: 0.083)
 let slate = Color(red: 0.085, green: 0.102, blue: 0.14)

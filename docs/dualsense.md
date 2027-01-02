@@ -57,6 +57,12 @@ enhancement** and **Controller speaker** all apply to a wireless pad. **Temporar
 - Tested on Apple family 9 (one M4, macOS 27.2.1) only: 47 reports a second without write errors, and grip
   effects felt while driving. Other Macs may put the Bluetooth link to sleep between reports, which can
   cause gaps. Use USB there.
+- macOS can keep the pad in a power-saving Bluetooth mode that is too slow for full speaker reports: the sound
+  ripples. WinMac notices that after two slow reports and changes to shorter sound frames until the game exits.
+  The detailed grip effects then pause while the controller speaker plays. Applies to: Apple family 10 (M5),
+  measured on M5 Pro only (macOS 27.3.1). Families 7 to 9 (M1 to M4) keep the full frames by default.
+  On every Mac `WINMAC_DUALSENSE_BT_SHORT=1` uses the short frames from the start and `0` never does.
+  Play in full screen: without macOS Game Mode even the short frames lose about a quarter of the sound there.
 - The speaker uses the top of the pad's own range with its +6 dB amplifier, because macOS has no volume
   control for it. Start with **Speaker volume** at 3.
 - Nothing is sent after two seconds without grip effects or controller sounds.

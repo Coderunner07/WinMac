@@ -30,6 +30,10 @@
 //! turns all of this off: no pipeline is a screen pass then, and no extra
 //! worker starts.
 //!
+//! `WINMAC_SCREEN_PASS_EARLY=1` starts them when the title creates them,
+//! during loading, not only those an earlier run drew with: on a first
+//! drive the frame that first draws one waits for it.
+//!
 //! shortcut: the budget and the worker count are guesses; a pass the title
 //! runs once whose pipeline takes longer than the budget is still lost.
 
@@ -57,6 +61,12 @@ fn parse(value: Option<&str>) -> Option<Duration> {
         .and_then(|v| v.trim().parse().ok())
         .map_or(DEFAULT, |s| Duration::from_secs(s).min(LONGEST));
     (!wait.is_zero()).then_some(wait)
+}
+
+/// `WINMAC_SCREEN_PASS_EARLY=1`: screen passes start at their creation.
+pub(super) fn early_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_SCREEN_PASS_EARLY"))
 }
 
 /// Where the long wait stands.
@@ -103,6 +113,12 @@ impl Waits {
         self.open = self.open.saturating_sub(1);
         self.open == 0 && std::mem::take(&mut self.late)
     }
+
+    /// A queued screen pass was not made and is off the queue again.
+    fn left_for_draw(&mut self) {
+        self.total = self.total.saturating_sub(1);
+        self.made();
+    }
 }
 
 static WAITS: Mutex<Waits> = Mutex::new(Waits {
@@ -139,6 +155,12 @@ pub(super) fn made() {
     if waits().made() {
         tracing::info!("screen-pass pipelines all made: they have their long wait again");
     }
+}
+
+/// An early start was not made and waits for a draw: not queued any more,
+/// and counted again when that draw queues it.
+pub(super) fn left_for_draw() {
+    waits().left_for_draw();
 }
 
 /// A wait for a screen pass ended without its pipeline.
@@ -227,6 +249,19 @@ mod tests {
         assert_eq!(w.left(1, t + s(15), budget, true), None);
         assert_eq!(w.left(2, t + s(16), budget, false), None);
         assert_eq!(w.left(2, t + s(16), budget, true), Some(budget));
+    }
+
+    /// An early start left for a draw is not open any more: a late spell
+    /// still ends once the others are made.
+    #[test]
+    fn an_early_start_left_for_a_draw_ends_no_long_waits() {
+        let mut w = new();
+        (w.open, w.total) = (2, 2);
+        assert!(w.ran_out());
+        w.left_for_draw();
+        assert_eq!((w.open, w.total, w.late), (1, 1, true));
+        assert!(w.made());
+        assert!(!w.late);
     }
 
     /// A pipeline made just as its wait ends leaves nothing late.

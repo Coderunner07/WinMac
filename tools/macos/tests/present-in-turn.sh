@@ -15,7 +15,7 @@ trap 'rm -rf "$TMP"' EXIT
 #include <unistd.h>
 typedef uint64_t u64;
 OBJC
-    sed -n '/^static int present_when_done(void)/,/^}/p; /^static void present_in_turn(/,/^}/p' "$REPO/tools/metal/bridge/mtl4-fx.h"
+    sed -n '/^static int present_when_done(void)/,/^}/p; /^static _Atomic int present_line_has;/p; /^static dispatch_queue_t present_line(void)/,/^}/p; /^static void present_in_turn(/,/^}/p' "$REPO/tools/metal/bridge/mtl4-fx.h"
     cat <<'OBJC'
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
 int main(void)
@@ -47,6 +47,8 @@ int main(void)
         present_in_turn(ev, 100, 1, ^{ at[3] = now(); atomic_store(&shown, 4); });
         while (atomic_load(&shown) < 4 && now() - t < 4) usleep(1000);
         assert(atomic_load(&shown) == 4 && at[3] - t > 0.9 && at[3] - t < 2.0);
+        usleep(1000);
+        assert(atomic_load(&present_line_has) == 0);
         puts("present-in-turn: PASS");
     }
     return 0;

@@ -466,6 +466,7 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
         "WINMAC_KEEP_LEGACY_ZERO",
         "WINMAC_LIGHT_LIMITS",
         "WINMAC_LANE_BRANCHES",
+        "WINMAC_RT_MAX_DIST",
         "WINMAC_GPU",
         "WINMAC_PREWARM_METAL",
         "WINMAC_METAL_MTL4_COMPILER",
@@ -481,7 +482,12 @@ fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
         "WINMAC_HEAT_HAZE",
     ] {
         key.update(&[0]);
-        if let Some(value) = std::env::var_os(name) {
+        // The switches with a title default: their effective value, not only the environment's.
+        let value = match name {
+            "WINMAC_METAL_BOUNDS_FOR" => winmac_gpu::title_defaults::switch(name).map(std::ffi::OsString::from),
+            _ => std::env::var_os(name),
+        };
+        if let Some(value) = value {
             if matches!(name, "WINMAC_SHADER_REPLACE_DIR" | "WINMAC_TITLE_PROFILE") {
                 let norm = winmac_gpu::pipeline::canonical_path_for_hash(&value.to_string_lossy());
                 key.update(norm.as_bytes());

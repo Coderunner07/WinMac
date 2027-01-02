@@ -12,7 +12,7 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 fsr_stale() {
     local input
     for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
-                 "$REPO/tools/macos/fsr4/simd_kernels.py" "$REPO/tools/metal/fsr4"/* \
+                 "$REPO/tools/macos/fsr4"/*.py "$REPO/tools/metal/fsr4"/* \
                  "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
                  "$REPO/tools/metal/bridge/msc-worker.c" \
                  "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
@@ -128,6 +128,10 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
         else
             CC_WIN="arm64ec-w64-mingw32-clang"
         fi
+        if [ -f "$REPO/target/wine-arm64/winmac-arm64.json" ] && ! command -v "$CC_WIN" > /dev/null 2>&1; then
+            echo "The ready-built ARM64 Wine is of another version than WinMac. Install it again: WinMac.app, Setup, Native ARM64 Wine (or tools/macos/install-arm64.sh)." >&2
+            exit 1
+        fi
         WINMAC_BRIDGE_ARCH=arm64 sh "$REPO/tools/macos/metal-bridge.sh" "$bridge_root" "$CC_WIN" || exit 1
     fi
     d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\$WIN_SUB\\winmac_metal.dll"
@@ -136,6 +140,9 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     if [ -z "${WINMAC_MSC_LIB:-}" ]; then
         if [ -f /usr/local/lib/libmetalirconverter.dylib ] && file -bL /usr/local/lib/libmetalirconverter.dylib 2>/dev/null | head -n 1 | grep -q 'arm64'; then
             export WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib
+        elif [ -f "$REPO/target/wine-arm64/lib/external/libmetalirconverter.dylib" ]; then
+            # The one of the Game Porting Toolkit, which tools/macos/install-arm64.sh takes from the player's .dmg.
+            export WINMAC_MSC_LIB="$REPO/target/wine-arm64/lib/external/libmetalirconverter.dylib"
         else
             for _cx_app in "/Applications/CrossOver Preview.app" "${HOME:+$HOME/Applications/CrossOver Preview.app}"; do
                 [ -n "$_cx_app" ] || continue
@@ -200,6 +207,11 @@ if { [ "${WINMAC_SET:-}" = m4max-seriesx ] || [ "${WINMAC_APPLE9_MAX:-0}" = 1 ];
     esac
 fi
 d WINMAC_METAL_TEX_MIP_DROP 0
+# M2 and M5: Rosetta runs the reverb's loops slower in AVX2 than in SSE2. Not tried on other chips, so not on an M6 or a
+# newer chip, which report family 10 as well.
+case "$("$REPO/target/$BRIDGE_DIR/gpu-family" 2>/dev/null) $(sysctl -n machdep.cpu.brand_string 2>/dev/null)" in
+    "1008 Apple M2"*|"1010 Apple M5"*) d WINMAC_AUDIO_AVX2 0 ;;
+esac
 # A relative game path is made absolute before the cd; a Z:\ path names no file here and passes as it is.
 case "$exe" in /*) ;; *) [ -f "$exe" ] && exe="$PWD/$exe" ;; esac
 case "${WINMAC_APP_ICON:-}" in ''|/*) ;; *) WINMAC_APP_ICON="$PWD/$WINMAC_APP_ICON" ;; esac
@@ -211,6 +223,17 @@ if [ "${WINMAC_PRO_LOOK:-0}" = 1 ]; then
         echo "WinMac: the PS5 Pro look (WINMAC_PRO_LOOK) is meant for Macs with 24 GB of memory or more" >&2
     fi
 fi
+# FSR 4 on Apple families 7 to 9 (M1 to M4): the forms of its steps that install.sh found faster on this Mac, with the same picture
+# (tools/macos/fsr4/tune.sh). Measured with the Lite model, so only that one takes them. A WINMAC_FSR4_WAYS of your own wins.
+case "$BRIDGE_DIR/${WINMAC_FSR4_MODE:-lite}" in
+    metal-fsr4/lite|metal-arm64-fsr4/lite)
+        if [ -z "${WINMAC_FSR4_WAYS+x}" ] && [ -f "$REPO/target/$BRIDGE_DIR/fsr4-ways.json" ]; then
+            # Without an output size the Series X profile has its own, which is larger than 1920x1080.
+            case "${WINMAC_OUTPUT:-}/${WINMAC_CONSOLE:-series-s} $*" in /*series-x*|/*pro*) fsr_size=3840x2160 ;; /*) fsr_size=1920x1080 ;; *) fsr_size=$WINMAC_OUTPUT ;; esac
+            fsr_ways=$(sh "$REPO/tools/macos/fsr4/chosen.sh" "$REPO/target/$BRIDGE_DIR/fsr4-ways.json" "${WINMAC_FSR4_ROOT:-}" "$fsr_size")
+            [ -z "$fsr_ways" ] || export WINMAC_FSR4_WAYS="$fsr_ways"
+        fi ;;
+esac
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
 exec bash tools/macos/play-main-mac.sh "$exe" --console "${WINMAC_CONSOLE:-series-s}" "$@"

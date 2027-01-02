@@ -3,7 +3,9 @@
 # way: the newest copy is used, every other copy that differs is kept in Backups/, a prefix's own copy stays.
 set -eu
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-work=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/saves folder.XXXXXX")" && pwd -P)  # A space, as in Application Support.
+# (Two steps: `cd ""` stays in this checkout, and the trap below would delete it.)
+work=$(mktemp -d "${TMPDIR:-/tmp}/saves folder.XXXXXX")  # A space, as in Application Support.
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 

@@ -46,7 +46,8 @@ for target in "$@"; do
   case "$target" in
     -j*) ;;
     server/wineserver|dlls/ntdll/ntdll.so|dlls/ntdll/x86_64-windows/ntdll.dll|dlls/winebus.sys/winebus.so| \
-    dlls/winecoreaudio.drv/winecoreaudio.so|dlls/winemac.drv/winemac.so|dlls/mmdevapi/x86_64-windows/mmdevapi.dll| \
+    dlls/winebus.sys/x86_64-windows/winebus.sys|dlls/winecoreaudio.drv/winecoreaudio.so|dlls/win32u/win32u.so|dlls/winemac.drv/winemac.so| \
+    dlls/mmdevapi/x86_64-windows/mmdevapi.dll| \
     dlls/setupapi/x86_64-windows/setupapi.dll)
       mkdir -p "$(dirname "$target")"
       printf 'rebuilt %s\n' "$target" > "$target" ;;
@@ -70,6 +71,7 @@ run_build upgrade || { cat "$tmp/upgrade/log"; fail "upgrade failed"; }
 prefix="$tmp/upgrade/target/wine-cx"
 [[ -f $prefix/lib/wine/x86_64-unix/winebus.so ]] || fail "existing Wine did not gain the SDL controller bus"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winebus.so")" == 'rebuilt dlls/winebus.sys/winebus.so' ]] || fail "wrong controller bus installed"
+[[ "$(< "$prefix/lib/wine/x86_64-windows/winebus.sys")" == 'rebuilt dlls/winebus.sys/x86_64-windows/winebus.sys' ]] || fail "wrong controller bus driver installed"
 [[ -f $prefix/lib/wine/x86_64-unix/winecoreaudio.so ]] || fail "existing Wine did not gain the patched CoreAudio driver"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winecoreaudio.so")" == 'rebuilt dlls/winecoreaudio.drv/winecoreaudio.so' ]] || fail "wrong CoreAudio driver installed"
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"

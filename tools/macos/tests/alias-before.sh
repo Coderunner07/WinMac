@@ -34,6 +34,18 @@ int main(void)
     want(alias_named_needs(0, 1, 1) == ALIAS_AFTER_RENDER, "a render pass");
     want(alias_named_needs(0, 0, 0) == ALIAS_INSIDE, "work of the same encoder");
 
+    want(alias_before_mode_encoder_only(NULL) == 0, "NULL is not encoder-only");
+    want(alias_before_mode_encoder_only("1") == 0, "1 is not encoder-only");
+    want(alias_before_mode_encoder_only("0") == 0, "0 is not encoder-only");
+    want(alias_before_mode_encoder_only("encoder") == 1, "encoder selects intra-encoder mode");
+    want(alias_before_mode_encoder_only(" encoder ") == 1, "trimmed encoder selects intra-encoder mode");
+    want(alias_before_mode_encoder_only("encoder:4fb416369fc50b6e") == 1, "encoder:<list> selects intra-encoder mode");
+    want(alias_before_mode_encoder_only("encoderx") == 0, "non-matching prefix is not encoder-only");
+
+    want(alias_named_needs_mode(1, 1, 1, 1) == 0, "encoder mode never asks for cross-encoder queue barriers");
+    want(alias_named_needs_mode(1, 1, 0, 1) == ALIAS_INSIDE, "encoder mode asks only for intra-encoder barrier");
+    want(alias_named_needs_mode(1, 1, 0, 0) == (ALIAS_AFTER_COMPUTE | ALIAS_AFTER_RENDER | ALIAS_INSIDE), "full mode preserves queue + intra-encoder barriers");
+
     // Random streams of commands: a named program sees every write before it; the others ask for nothing.
     unsigned seed = 42;
     for (int run = 0; run < 100000; run++) {

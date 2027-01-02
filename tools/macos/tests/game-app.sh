@@ -3,7 +3,9 @@
 # without running Wine.
 set -eu
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
-fixture="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/winmac-game-app.XXXXXX")" && pwd -P)"
+# (Two steps: `cd ""` stays in this checkout, and the trap below would delete it.)
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/winmac-game-app.XXXXXX")
+fixture=$(cd "$fixture" && pwd -P)
 trap 'rm -rf "$fixture"' EXIT
 mkdir -p "$fixture/tools/macos"
 cp "$root/tools/macos/game-app.sh" "$fixture/tools/macos/"

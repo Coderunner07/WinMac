@@ -301,6 +301,59 @@ static int settle(id<MTLDevice> d, id<MTLLibrary> lib, enum Cases test)
     if (gone) fprintf(stderr, "the road shows through a car that stays still: %d pixels\n", gone);
     return gone != 0;
 }
+// kernel dim, for 8-bit pictures or for HDR10 codes
+static id<MTLComputePipelineState> dim_step(id<MTLDevice> d, bool codes)
+{
+    NSError *e = nil;
+    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+    const int reach = 8; const bool no = false;
+    [v setConstantValue:&reach type:MTLDataTypeInt atIndex:0]; [v setConstantValue:&codes type:MTLDataTypeBool atIndex:1]; [v setConstantValue:&no type:MTLDataTypeBool atIndex:2];
+    id<MTLFunction> f = [[d newLibraryWithSource:FG_FLOW_SOURCE options:nil error:&e] newFunctionWithName:@"dim" constantValues:v error:&e];
+    id<MTLComputePipelineState> run = f ? [d newComputePipelineStateWithFunction:f error:&e] : nil;
+    if (!run) fprintf(stderr, "dim: %s\n", e.localizedDescription.UTF8String);
+    return run;
+}
+// HDR10 codes, dark ground on the left and something bright on the right: on foot only the dark gets darker towards the edges,
+// in a car both do. What is found must fit both, else the strip of sky that one picture shows is a dark rectangle.
+static int edges_dark_hdr(id<MTLDevice> d)
+{
+    enum { W = 1024, H = 640 };
+    static uint32_t pic[2][W * H]; static float mv[W * H * 2];
+    static const float law[2][2] = { { 0, -0.9f }, { -0.9f, -0.4f } };
+    id<MTLComputePipelineState> run = dim_step(d, true);
+    if (!run) return 1;
+    for (int n = 0; n < 2; n++) {
+        for (int k = 0; k < 2; k++) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            float u = 2.0f * (x + 0.5f) / W - 1, w = 2.0f * (y + 0.5f) / H - 1, r = 0.5f * (u * u + w * w);
+            int road = y + (k ? 90 : 0);
+            float l = (x < W / 2 ? 0.18f : 0.6f) * (1 + 0.1f * sinf(x * 0.05f) * cosf(road * 0.04f));
+            l *= expf(r * (law[n][0] + law[n][1] * 0.04f / (l * l + 0.01f)));
+            uint32_t c = (uint32_t)(l * 1023 + 0.5f);
+            pic[k][y * W + x] = c | c << 10 | c << 20 | 3u << 30;
+            mv[(y * W + x) * 2 + 1] = -90;
+        }
+        id<MTLTexture> t[3];
+        for (int i = 0; i < 3; i++) {
+            t[i] = [d newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:i == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGB10A2Unorm width:W height:H mipmapped:NO]];
+            [t[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:i == 2 ? (void *)mv : (void *)pic[i] bytesPerRow:W * (i == 2 ? 8 : 4)];
+        }
+        id<MTLBuffer> scene = [d newBufferWithLength:256 options:0];
+        float one[2] = { 1, 1 };
+        id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:run]; [ce setTextures:t withRange:NSMakeRange(0, 3)]; [ce setBuffer:scene offset:0 atIndex:0]; [ce setBytes:one length:8 atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (cb.error) { fprintf(stderr, "dim: %s\n", cb.error.localizedDescription.UTF8String); return 1; }
+        const float *f = (const float *)scene.contents + 48;
+        for (int i = 0; i < 2; i++) { // what a pixel gets that comes from r = 0.4 to r = 0.55, as at a side edge in a turn: by its code there, as in wmSettle
+            float l = i ? 0.6f : 0.18f, by = law[n][0] + law[n][1] * 0.04f / (l * l + 0.01f), c = l * expf(0.4f * by), real = 0.15f * by, got = 0.15f * (f[0] + f[1] * 0.04f / (c * c + 0.01f));
+            printf("%s, code %.2f: darker by %.3f, found %.3f\n", n ? "in a car" : "on foot", c, -real, -got);
+            if (!(fabsf(got - real) < 0.02f)) { fprintf(stderr, "dim, HDR10 codes: %.3f %.3f, not %.3f %.3f\n", f[0], f[1], law[n][0], law[n][1]); return 1; }
+        }
+    }
+    return 0;
+}
 // One road in two pictures that darken towards their edges by a known amount: kernel dim must find out how much.
 static int edges_dark(id<MTLDevice> d)
 {
@@ -320,9 +373,8 @@ static int edges_dark(id<MTLDevice> d)
         t[i] = [d newTextureWithDescriptor:q];
         [t[i] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:i == 2 ? (void *)mv : (void *)pic[i] bytesPerRow:W * (i == 2 ? 8 : 4)];
     }
-    NSError *e = nil;
-    id<MTLComputePipelineState> run = [d newComputePipelineStateWithFunction:[[d newLibraryWithSource:FG_FLOW_SOURCE options:nil error:nil] newFunctionWithName:@"dim"] error:&e];
-    if (!run) { fprintf(stderr, "dim: %s\n", e.localizedDescription.UTF8String); return 1; }
+    id<MTLComputePipelineState> run = dim_step(d, false);
+    if (!run) return 1;
     id<MTLBuffer> scene = [d newBufferWithLength:256 options:0];
     float one[2] = { 1, 1 };
     id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];
@@ -753,7 +805,7 @@ int main(void)
                 return 1;
             }
         }
-        if (edges_dark(d) || scene_check(d, NO) || scene_check(d, YES)) return 1;
+        if (edges_dark(d) || edges_dark_hdr(d) || scene_check(d, NO) || scene_check(d, YES)) return 1;
         id<MTLLibrary> lib = [d newLibraryWithSource:projection() options:nil error:nil];
         if (shadow_check(0.5f, d, lib) || shadow_check(1.0f, d, lib)) return 1;
         if (settle(d, lib, CAR) || settle(d, lib, ROAD) || settle(d, lib, OUTLINE) || unified_borders_check(d, lib)) return 1;
@@ -878,46 +930,58 @@ static float cut_seen(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MT
     go(q, cb, done);
     return *(const float *)b.contents;
 }
-// WINMAC_METALFX_FG_FACTOR=3: two pictures a call, at one and two thirds, by the bridge's own encoder.
+// WINMAC_METALFX_FG_FACTOR=3 or 4: two or three pictures a call, evenly spread, by the bridge's own encoder.
+enum { OUTS = 1 + FG_PROJECT_MORE };
 typedef struct { __unsafe_unretained id<MTLTexture> cur, prev, ui, depth, motion; BOOL reset, layered; } Pair;
 static void pair(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
-                 dispatch_semaphore_t done, Pair p, id<MTLTexture> first, id<MTLTexture> second)
+                 dispatch_semaphore_t done, Pair p, id<MTLTexture> const out[OUTS])
 {
     [al reset];
     [cb beginCommandBufferWithAllocator:al];
     size_t used = 0;
-    fg_project_second = second;
-    BOOL ok = fg_project_encode_mtl4(cb, at, numbers, &used, p.cur, p.prev, p.ui, first, p.depth, p.motion, 1.0f, 1.0f, 60.0f, YES, p.reset, [NSMutableArray new], YES, p.layered);
-    assert(ok && !fg_project_second);
+    for (int i = 1; i < fg_project_factor() - 1; i++) fg_project_more[i - 1] = out[i];
+    if (fg_project_target()) { fg_project_at[0] = .125f; fg_project_at[1] = .375f; fg_project_at[2] = .875f; }
+    BOOL ok = fg_project_encode_mtl4(cb, at, numbers, &used, p.cur, p.prev, p.ui, out[0], p.depth, p.motion, 1.0f, 1.0f, 60.0f, YES, p.reset, [NSMutableArray new], YES, p.layered);
+    assert(ok && !fg_project_more[0] && !fg_project_more[1]);
     [cb endCommandBuffer];
     go(q, cb, done);
 }
 static void dressed(uint32_t *px) { for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) px[y * OW + x] = pixel(0.9f); }
-static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
+static void parts(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> numbers,
                    dispatch_semaphore_t done, id<MTLTexture> const pic[3], id<MTLTexture> const depth[3], id<MTLTexture> const motion[3], id<MTLTexture> ui, int was)
 {
     const NSUInteger row = OW * 4;
+    const int of = fg_project_factor(), made = of - 1;
+    // (with a target: four eighths that are not evenly spread)
+    static const float TIMES[OUTS] = { .125f, .375f, .875f };
+    const BOOL timed = fg_project_target() > 0;
+#define WAY(I) (timed ? (int)(TIMES[I] * STEP) : ((I) + 1) * STEP / of)
     const MTLRegion all = MTLRegionMake2D(0, 0, OW, OH), drawn = MTLRegionMake2D(0, 0, W, H);
-    id<MTLTexture> out[2] = { picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH) }, twin = picture(ui.pixelFormat, OW, OH), bare = picture(ui.pixelFormat, OW, OH);
+    id<MTLTexture> out[OUTS] = { picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH), picture(ui.pixelFormat, OW, OH) }, twin = picture(ui.pixelFormat, OW, OH), bare = picture(ui.pixelFormat, OW, OH);
     uint32_t *px = malloc(row * OH), *want = malloc(row * OH);
     float *m = malloc(W * H * 8);
 #define READ(T, TO) [(T) getBytes:(TO) bytesPerRow:row fromRegion:all mipmapLevel:0]
 #define HUD(T) (READ(T, want), dressed(want), [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row])
 #define BOX(LEFT) off(px, (LEFT) + 12, (LEFT) + BOX_W - 12, (LEFT))
-    // Forward, without and with a history before it: the box a third and two thirds of the way, the HUD in its place.
+    // Forward, without and with a history before it: the box so far on its way, the HUD in its place.
+    const u64 reuse_before = fg_flow_luma_reuse_hits;
     for (int part = 0; part < 2; part++) {
         HUD(pic[part + 1]);
-        pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out[0], out[1]);
-        for (int i = 0; i < 2; i++) {
+        fg_flow_begin_frame((u64)(100 + part), 0, 0);
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[part + 1], pic[part], bare, depth[part + 1], motion[part + 1], !part, NO }, out);
+        for (int i = 0; i < made; i++) {
             READ(out[i], px);
-            const int left = was + (part - 1) * STEP + (i + 1) * STEP / 3;
-            const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / 3);
-            printf("fg-settle: %d/3%s: off by %.4f in the box, %.4f if it were the other third\n", i + 1, part ? "" : " without a history", here, other);
-            assert(here < 0.01 && other > 0.05);
+            const int left = was + (part - 1) * STEP + WAY(i);
+            const double here = BOX(left), other = BOX(left + (i ? -1 : 1) * STEP / of);
+            printf("fg-settle: %d/%d%s: off by %.4f in the box, %.4f if it were the one beside it\n", i + 1, of, part ? "" : " without a history", here, other);
+            assert(here < 0.01 && other > (timed ? 0.02 : 0.05));
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) if (hud(x, y)) assert(px[y * OW + x] == pixel(0.9f));
         }
     }
-    // Backward: what was at one third is at two thirds.
+    assert(fg_flow_luma_reuse_hits == reuse_before + (fg_flow_luma_reuse_on() ? 1 : 0));
+    // Backward: what was first is last.
+    // (without a history the last STEP of the box behind its edge is in doubt, at the middle too, and more so towards the new
+    // picture: three made ones get a little more room there, and the rest of the box has to be right)
     id<MTLTexture> back = picture(MTLPixelFormatRG32Float, W, H);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         const int in = 2 * x >= was && 2 * x < was + BOX_W && 2 * y >= BOX_Y && 2 * y < BOX_Y + BOX_H;
@@ -925,8 +989,9 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
     }
     [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
     HUD(pic[1]);
-    pair(q, al, cb, at, numbers, done, (Pair){ pic[1], pic[2], bare, depth[1], back, YES, NO }, out[0], out[1]);
-    for (int i = 0; i < 2; i++) { READ(out[i], px); const double e = BOX(was + (2 - i) * STEP / 3); assert(e < 0.01); }
+    pair(q, al, cb, at, numbers, done, (Pair){ pic[1], pic[2], bare, depth[1], back, YES, NO }, out);
+    for (int i = 0; i < made; i++) { READ(out[i], px); const double e = BOX(was + STEP - WAY(i)); const int left = was + STEP - WAY(i); const double sure = off(px, left + 12, left + BOX_W - STEP - 12, left);
+        printf("fg-settle: backward %d/%d: off by %.4f, %.4f without the edge it leaves\n", i + 1, of, e, sure); assert(e < (of == 3 ? 0.01 : 0.012) && sure < 0.003); }
     // Two pictures alike and motion that is no number, or off the screen: the same picture, untouched.
     READ(pic[1], want);
     [twin replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
@@ -935,23 +1000,30 @@ static void thirds(id<MTL4CommandQueue> q, id<MTL4CommandAllocator> al, id<MTL4C
     for (int k = 0; k < 4; k++) {
         for (int i = 0; i < W * H * 2; i++) m[i] = bad[k];
         [back replaceRegion:drawn mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
-        pair(q, al, cb, at, numbers, done, (Pair){ pic[1], twin, bare, depth[1], back, !k, NO }, out[0], out[1]);
-        for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
+        pair(q, al, cb, at, numbers, done, (Pair){ pic[1], twin, bare, depth[1], back, !k, NO }, out);
+        for (int i = 0; i < made; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
     }
-    // A hard cut: both are the new picture.
+    // A hard cut: all are the new picture.
     for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) want[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
     [twin replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
     [bare replaceRegion:all mipmapLevel:0 withBytes:want bytesPerRow:row];
-    pair(q, al, cb, at, numbers, done, (Pair){ twin, pic[2], bare, depth[0], motion[0], NO, NO }, out[0], out[1]);
-    for (int i = 0; i < 2; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
+    pair(q, al, cb, at, numbers, done, (Pair){ twin, pic[2], bare, depth[0], motion[0], NO, NO }, out);
+    for (int i = 0; i < made; i++) { READ(out[i], px); assert(!memcmp(px, want, row * OH)); }
     // Nothing is kept: 200 calls more leave the GPU's memory as it was.
     const NSUInteger held = device.currentAllocatedSize;
-    for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out[0], out[1]); }
+    for (int k = 0; k < 200; k++) @autoreleasepool { pair(q, al, cb, at, numbers, done, (Pair){ pic[1 + (k & 1)], pic[2 - (k & 1)], ui, depth[1], motion[1], NO, NO }, out); }
     printf("fg-settle: 200 pairs: %lld KiB more\n", ((long long)device.currentAllocatedSize - (long long)held) / 1024);
     assert(device.currentAllocatedSize <= held + (1 << 20));
-    // Without the pipelines for the thirds the middle one stays.
+    // Without the pipelines for the thirds the middle one stays. 2x may have been chosen again by the time they are built:
+    // the failure is noticed all the same.
+    const int asked = atomic_exchange(&fg_factor_asked, 2), goal = atomic_exchange(&fg_target_asked, 0);
+    assert(fg_project_factor() == 2);
     fg_settle_third_pso[1] = nil;
     fg_settle_check_thirds();
+    atomic_store(&fg_factor_asked, 3);
+    assert(!fg_settle_thirds_ready(device));
+    atomic_store(&fg_factor_asked, asked);
+    atomic_store(&fg_target_asked, goal);
     assert(fg_settle_third_failed && !fg_settle_third_pso[0] && fg_settle_pso && fg_settle_layered_pso);
 #undef READ
 #undef BOX
@@ -1006,6 +1078,7 @@ int main(void)
             [cb beginCommandBufferWithAllocator:al];
             size_t used = 0;
             if (part < 2) {
+                fg_flow_begin_frame((u64)(part + 1), 0, 0);
                 assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui, made, depth[part + 1], motion[part + 1], 1.0f, 1.0f,
                                               60.0f, YES, !part, [NSMutableArray new], YES, NO));
             } else {
@@ -1017,7 +1090,23 @@ int main(void)
             [cb endCommandBuffer];
             go(q, cb, done);
         }
+        assert(fg_flow_luma_reuse_hits == (fg_flow_luma_reuse_on() ? 1 : 0));
         [made getBytes:px bytesPerRow:OW * 4 fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
+        const char *dump = getenv("FG_SETTLE_DUMP");
+        if (dump) {
+            FILE *fp = fopen(dump, "wb");
+            assert(fp && fwrite(px, 1, OW * OH * 4, fp) == OW * OH * 4 && !fclose(fp));
+        }
+        const char *cmp = getenv("FG_SETTLE_CMP");
+        if (cmp) {
+            uint32_t *ref = malloc(OW * OH * 4);
+            FILE *fp = fopen(cmp, "rb");
+            assert(fp && fread(ref, 1, OW * OH * 4, fp) == OW * OH * 4 && !fclose(fp));
+            assert(!memcmp(px, ref, OW * OH * 4));
+            free(ref);
+            printf("fg-settle: flow 1/%lu: luma reuse matches full rebuild byte for byte (hits=%llu)\n",
+                   (unsigned long)fg_flow_div(), (unsigned long long)fg_flow_luma_reuse_hits);
+        }
         const int mid = was + STEP / 2;
         double box = off(px, mid + 12, mid + BOX_W - 12, mid), behind = off(px, was, mid - 6, mid), ahead = off(px, mid + BOX_W + 6, is + BOX_W, mid);
         // What the same places would be off by in a picture that only repeats the one before or the one after.
@@ -1040,7 +1129,7 @@ int main(void)
             box_cells += key != AT(0, 0) || thin != key;
         }
         assert(box_cells > 100); // the picture has places where it matters
-        if (fg_project_thirds()) { thirds(q, al, cb, at, numbers, done, pic, depth, motion, ui, was); return 0; }
+        if (fg_project_factor() > 2) { parts(q, al, cb, at, numbers, done, pic, depth, motion, ui, was); return 0; }
         // A hard cut, to a brighter place: no mix of the two, the new picture as it is. Without one it was not taken for one.
         const float calm = cut_seen(q, al, cb, done);
         for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(0.45f + 1.2f * grain(x + y / 3, y + 40));
@@ -1056,13 +1145,46 @@ int main(void)
         [made getBytes:got_px bytesPerRow:OW * 4 fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
         printf("fg-settle: flow 1/%lu: %.3f for the box, %.3f for a hard cut (over 0.22 is one)\n", (unsigned long)fg_flow_div(), calm, cut);
         assert(calm < 0.22f && cut > 0.22f && !memcmp(got_px, px, OW * OH * 4));
+        if (fg_flow_luma_reuse_on()) {
+            // Invalidation guards: fault, reset, qgen mismatch, and unarmed calls must never reuse;
+            // a consecutive armed frame with matching state must reuse again.
+            id<MTLTexture> d1 = depth[1], m1 = motion[1];
+            void (^step_once)(id<MTLTexture>, id<MTLTexture>, BOOL, BOOL, u64, uint32_t) =
+                ^(id<MTLTexture> cur, id<MTLTexture> prev, BOOL reset, BOOL arm, u64 fid, uint32_t qg) {
+                [al reset];
+                [cb beginCommandBufferWithAllocator:al];
+                size_t u = 0;
+                if (arm) fg_flow_begin_frame(fid, 0, qg);
+                assert(fg_project_encode_mtl4(cb, at, numbers, &u, cur, prev, ui, made, d1, m1, 1.0f, 1.0f, 60.0f, YES, reset, [NSMutableArray new], YES, NO));
+                [cb endCommandBuffer];
+                go(q, cb, done);
+            };
+            const u64 base_hits = fg_flow_luma_reuse_hits;
+            step_once(pic[1], pic[0], YES, YES, 10, 0);
+            assert(fg_flow_luma_reuse_hits == base_hits);
+            fg_flow_note_fault();
+            step_once(pic[2], pic[1], NO, YES, 11, 0);
+            assert(fg_flow_luma_reuse_hits == base_hits); // blocked by fault
+            step_once(pic[1], pic[2], YES, YES, 12, 0);
+            assert(fg_flow_luma_reuse_hits == base_hits); // blocked by reset
+            step_once(pic[2], pic[1], NO, YES, 13, 1);
+            assert(fg_flow_luma_reuse_hits == base_hits); // blocked by qgen change
+            step_once(pic[1], pic[2], NO, YES, 14, 1);
+            assert(fg_flow_luma_reuse_hits == base_hits + 1); // matching consecutive armed frame reuses
+            step_once(pic[2], pic[1], NO, NO, 0, 1);
+            assert(fg_flow_luma_reuse_hits == base_hits + 1); // unarmed call does not reuse
+        }
     }
     return 0;
 }
 STEP
 clang -Wall -Wno-unused-function -Wno-unused-variable -fobjc-arc -mmacosx-version-min=26.0 -I. -I"$root/x" -framework Foundation -framework Metal "$root/step.m" -o "$root/step"
 for div in 2 4; do
-    WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
-    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=3 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
+    WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div FG_SETTLE_DUMP="$root/off-$div.bin" "$root/step"
+    WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=1 FG_SETTLE_CMP="$root/off-$div.bin" "$root/step"
+    for factor in 3 4; do for reuse in 0 1; do
+        MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_FACTOR=$factor WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div WINMAC_METALFX_FG_LUMA_REUSE=$reuse "$root/step"
+    done; done
+    MTL_DEBUG_LAYER=1 WINMAC_METALFX_FG_TARGET=80 WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
 done
 echo 'FG settle checks passed'

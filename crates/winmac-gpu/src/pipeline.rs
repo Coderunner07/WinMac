@@ -110,6 +110,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // Opt-in RT throttling (`WINMAC_RT_GI_CADENCE`, `WINMAC_RT_SKIP_ALPHA`;
+                // nothing while both are off).
+                #[cfg(windows)]
+                crate::rt_throttle::note_program(stage, &full.to_hex()[..16], bytes);
                 // mac: the program `WINMAC_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]
@@ -629,6 +633,12 @@ fn with_resources(
     {
         crate::shader_replace::note_walks(&blake3::hash(container).to_hex()[..16]);
     }
+    // mac (`WINMAC_CLOUD_MOTION`): whether it is the one that lays the title's clouds over the picture. Here, as this is
+    // passed for every program in use, translated now or read from the cache.
+    #[cfg(windows)]
+    if let Some(p) = &program {
+        crate::cloud_motion::note_program(container, p);
+    }
     // mac (`WINMAC_SHADER_REPLACE`): a named program's replacement has its host-computed
     // user-data words after the console layout's own.
     if crate::shader_replace::on()
@@ -922,6 +932,9 @@ struct Pipeline {
     /// counts (always false while it is off).
     #[cfg(windows)]
     wind_step: bool,
+    /// Opt-in RT throttling role bits (`crate::rt_throttle`; 0 while off).
+    #[cfg(windows)]
+    rt_role: u8,
     /// mac: whether its program is the one `WINMAC_ALPHA_LIGHT` works
     /// after ([`alpha_light`]; always false while it is off).
     #[cfg(windows)]
@@ -1067,6 +1080,13 @@ pub(crate) fn held_back(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn is_wind_step(this: This) -> bool {
     !this.is_null() && pipeline(this).wind_step
+}
+
+/// Whether `this` is an `IrradianceCache` shade/integrate/filter pass skipped
+/// on off-cadence frames under `WINMAC_RT_GI_CADENCE`.
+#[cfg(windows)]
+pub(crate) fn is_gi_cadence_shade(this: This) -> bool {
+    !this.is_null() && (pipeline(this).rt_role & crate::rt_throttle::ROLE_IC_SHADE) != 0
 }
 
 /// Whether a dispatch with the title pipeline is left out: it is one of
@@ -1366,6 +1386,8 @@ fn hand_out(
     let wind_step = crate::wind_steps::keep().is_some()
         && shaders.iter().any(|s| s.hash.starts_with(crate::wind_steps::PROGRAM));
     #[cfg(windows)]
+    let rt_role = crate::rt_throttle::pipeline_role(shaders.iter().map(|s| s.hash.as_str()));
+    #[cfg(windows)]
     let (half_sun, sun) = match &shaders[..] {
         [s] if s.stage == "compute" => (crate::sun_shadows::half(&s.hash), Some(s.hash.clone())),
         _ => (0, None),
@@ -1389,6 +1411,8 @@ fn hand_out(
         alpha_light,
         #[cfg(windows)]
         wind_step,
+        #[cfg(windows)]
+        rt_role,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1647,6 +1671,12 @@ pub(crate) fn pipeline_key(shaders: &[Arc<Shader>], graphics: Option<&host::Grap
 #[cfg(windows)]
 pub(crate) fn take_pending_skips() -> u64 {
     make::take_pending_skips()
+}
+
+/// Such uses since the start (the statistics panel).
+#[cfg(windows)]
+pub(crate) fn skips_so_far() -> u64 {
+    make::skips_so_far()
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod no_depth_write;

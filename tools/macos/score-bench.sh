@@ -1,5 +1,7 @@
 #!/bin/sh
 # Scores the 5 s windows of a bench log: min, p5, p10, median, mean and the share of windows at 20, 25 and 30 fps.
+# "1% low" is of single frames, not of windows: the average rate of the slowest hundredth of all rendered frames in the log
+# ("metal frame times"). Generated frames do not count. Logs from before that line, or of fewer than 100 frames, have none.
 #   tools/macos/score-bench.sh [--buckets] [--detail] [--require-frames] <bench log>...
 #   BUCKETS=1 (or --buckets) also summarizes ms buckets (frame/gpu/cpu_gap/upload/present/unmap/worst,
 #             plus WINMAC_METAL_STATS Rust phases/percentiles and WINMAC_METAL_CPU_TIMES bridge stats when present).
@@ -48,6 +50,17 @@ for log in "$@"; do
       for (i = 1; i <= count; i++) tot += arr[i]
       return tot / count
     }
+    # The slowest hundredth of the frames, from the longest down.
+    function low1(    left, all, t, k) {
+      all = left = int(timed / 100)
+      if (!all) return ""
+      for (t = longest; t > 0 && left > 0; t--) if (t in took) {
+        k = took[t] < left ? took[t] : left
+        low_sum += k * t
+        left -= k
+      }
+      return sprintf(" 1%% low=%.1f", 10000 * all / low_sum)
+    }
     {
       gsub(/\033\[[0-9;]*m/, "")
       sub(/\r$/, "")
@@ -79,6 +92,17 @@ for log in "$@"; do
       if (ge > gpu_err_max) gpu_err_max = ge
       sum_fps += f[n]
       if ("frame" in kv) frame_to_idx[kv["frame"]] = n
+      next
+    }
+    /metal frame times/ {
+      for (k = 1; k <= NF; k++) if (index($k, "tenths_ms=") == 1) {
+        m = split(substr($k, 11), one, ",")
+        for (i = 1; i <= m; i++) if (one[i] ~ /^[0-9]+$/) {
+          took[one[i] + 0]++
+          timed++
+          if (one[i] + 0 > longest) longest = one[i] + 0
+        }
+      }
       next
     }
     /texture copy-back \(WINMAC_TEXTURE_BACK\):/ {
@@ -171,7 +195,7 @@ for log in "$@"; do
       for (i = 2; i <= n; i++) { v = s[i]; j = i - 1; while (j > 0 && s[j] > v) { s[j + 1] = s[j]; j-- } s[j + 1] = v }
       for (i = 1; i <= n; i++) { if (f[i] >= 20) a++; if (f[i] >= 25) b++; if (f[i] >= 30) c++ }
       med = (n % 2) ? s[(n + 1) / 2] : (s[n / 2] + s[n / 2 + 1]) / 2
-      printf "%s: n=%d min=%.1f p5=%.1f p10=%.1f med=%.1f mean=%.1f >=20:%.0f%% >=25:%.0f%% >=30:%.0f%%\n", name, n, s[1], s[int(n * .05) + 1], s[int(n * .1) + 1], med, sum_fps / n, 100 * a / n, 100 * b / n, 100 * c / n
+      printf "%s: n=%d min=%.1f p5=%.1f p10=%.1f med=%.1f mean=%.1f >=20:%.0f%% >=25:%.0f%% >=30:%.0f%%%s\n", name, n, s[1], s[int(n * .05) + 1], s[int(n * .1) + 1], med, sum_fps / n, 100 * a / n, 100 * b / n, 100 * c / n, low1()
       if (buckets || detail) {
         tb_str = (tb_n > 0) ? sprintf(" texback=%.2f", tb_sum / tb_n) : ""
         printf "  buckets (ms/frame): frame med/mean=%.1f/%.1f gpu med/mean=%.1f/%.1f cpu_gap med/mean=%.1f/%.1f upload=%.2f present=%.2f worst med/max=%.0f/%.0f hitches=%d gpu_errors=%d%s\n", median(fm, n), mean(fm, n), median(g, n), mean(g, n), median(cgap, n), mean(cgap, n), mean(up, n), mean(pr, n), median(wm, n), wm_max, hitches_tot, gpu_err_max, tb_str

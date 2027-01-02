@@ -25,6 +25,8 @@ The workspace also builds natively on macOS (aarch64), for development. The Wind
 
 Run `./setup.sh` from the top of the repository (the requirements are in the [README](../README.md#requirements)). It checks the Mac, installs the Homebrew tools, builds checksum-verified x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2, builds CrossOver Wine into `target/wine-cx` (`tools/macos/build-crossover-wine.sh`), adds D3DMetal from the Game Porting Toolkit `.dmg` in your Downloads folder, and builds WinMac. The only manual step is downloading the toolkit from Apple. The first run takes about an hour and needs about 15 GB; later runs skip finished steps.
 
+Without the toolkit, setup stops after Wine and asks for it. `WINMAC_LATER_GPTK=1 ./setup.sh` builds WinMac, the Metal bridge and the app first and asks for the toolkit at the end; run `./setup.sh` again once the `.dmg` is in Downloads to add D3DMetal. The game needs that second run before it can start.
+
 Wine built with a macOS 27 SDK used to crash on macOS 26 at its first start, in `server_pipe`: configure found `pipe2`, which only macOS 27 exports (of the 33 functions Wine's configure checks for, it is the only one that macOS 27 has and the macOS 26.5 SDK lacks). `build-crossover-wine.sh` tells configure that `pipe2` is missing, so Wine falls back to `pipe` and `fcntl`. A Wine that crashes this way has to be built again: remove `target/crossover/build` and `target/wine-cx`, then run `./setup.sh`.
 
 ### What `tools/macos/winmac.sh` does
@@ -47,6 +49,39 @@ Every launcher ends in `tools/macos/winmac.sh`, which takes `winmac.exe`'s argum
 - `tools/macos/bench-native.sh` and `tools/macos/score-bench.sh` time a run; see [REPRODUCE.md](REPRODUCE.md).
 
 [tuning.md](tuning.md) says which launcher to pick and what each setting trades.
+
+### Graphics configuration files
+
+Open **Graphics JSON** in the **Configs** toolbar on either tab. **Export Configuration** saves the
+current profile’s graphics choices as UTF-8 JSON. **Import Configuration** shows each saved choice
+that would change, including a return to a default. The preview flags choices saved in the game
+with F10 that take precedence. **Cancel** leaves the profile alone. **Apply Changes** checks the
+profile and this Mac again before saving. Neither action uploads the file or edits `settings.ini`.
+
+This version 1 file changes the output size and restores the default render quality.
+Omitted keys keep their current values.
+
+```json
+{"version":1,"values":{"WINMAC_OUTPUT":"1280x720","WINMAC_UPSCALER_MODE":null}}
+```
+
+Each value is a launcher menu choice string or `null` for the launcher default. Export skips inactive
+controls and writes `null` for active choices left at default. Import can clear an inactive choice with
+`null`, even on a Mac that cannot enable it. Export checks the same combinations as import before
+writing the file. Only these graphics keys are accepted.
+
+- Console and lighting — `WINMAC_CONSOLE`, `RAYS`.
+- Display — `WINMAC_OUTPUT`, `WINMAC_UPSCALER_MODE`, `WINMAC_FIDELITYFX_METALFX`, `WINMAC_METALFX_FG`,
+  `WINMAC_METALFX_FG_CLEAN`, `WINMAC_METAL_ASPECT_16_9`, `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_RETINA`.
+- World and textures — `WINMAC_METAL_INIT_PROBE_RAYS`, `WINMAC_WAIT_FOR_CULL`, `WINMAC_CROWD_DENSITY`,
+  `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`, `WINMAC_METAL_TEX_MIP_DROP`.
+- Effects — `WINMAC_DEPTH_OF_FIELD`, `WINMAC_DARK_EDGES`, `WINMAC_VIGNETTE`, `WINMAC_HEAT_HAZE`.
+
+Paths, Wine settings, controls, shortcuts, logs, HDR and custom switches stay local. The launcher
+rejects unknown or duplicate fields, files over 64 KiB, other versions and incompatible choices.
+For example, PS5 Pro look needs 24 GB of memory, hardware rays need a supported chip and the full
+FSR 4 models need the optional component and output up to 1080p. The trusted full settings file
+for `WM_LAUNCHER_PRESET` has a separate format.
 
 ### Add-on DLLs made for Windows launchers
 
@@ -109,7 +144,7 @@ After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys, for this ride and until you switch to another app; `keyboard_driving = 0` does it for good.
 
 Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
 
@@ -700,6 +735,12 @@ With the patch, a failed address asks `mach_vm_region` for the mapping in the wa
 
 `WINMAC_WINE_ADDR=1` (off by default, not measured on a Mac) avoids those scans on an unpatched Wine as well: under Wine `xmem::low_guards` leaves 2.75 GiB of bottom-up slack below 4 GiB (keeping the top ~1 GiB below 4 GiB reserved for 32-bit `XMemVirtualAlloc` requests; `WINMAC_LOW_GUARDS=0` disables the low-address guards), and DirectStorage's whole-section and fallback `xmem` views ask for addresses at or above 2 TiB through `MapViewOfFile3`.
 
+### `wineserver-priority.patch`: the server runs ahead of its clients
+
+One thread of Wine's server answers every request, and the thread that made one waits for the answer. macOS runs the server's thread at rank 31, while Wine ranks the title's threads from 0 to 63 by their Windows priorities: `NORMAL` in a process above normal (`WINMAC_PROCESS_PRIORITY`) is 40, and the title's 13 job threads, which ask for `HIGHEST`, get 49. While those fill the cores, a request can wait until one of them gives its core up. With `WINMAC_SERVER_PRIORITY=1` the thread has rank 63, the highest that is not real-time, as msync gives the thread that carries its messages. It sleeps between requests. Off by default, because it was not measured in the title.
+
+**Measured on a MacBook Air M5 only**, through Wine and not in the title: making and closing an event (two requests) beside 14 busy threads. Most requests take the same time either way, 18 µs. Without the switch about one in a hundred waited 50 to 100 ms, 174 ms at most over four runs, which makes 1.1 to 5.3 ms on average with the busy threads at `HIGHEST` and 0.6 to 1.1 ms with them at `BELOW_NORMAL`. With it the average was 19 µs and the longest wait 70 µs. With nothing else running it took 46 µs both ways.
+
 ### `ntdll-futex-lock-sleeps.patch`: a held wait-on-address lock no longer stops the game
 
 Wine keeps the waiters of `WaitOnAddress` (which Rust's mutexes and condition variables, SRW locks and Windows condition variables all use) in 256 queues, each behind a lock that only spins. Wine gives a thread of idle priority the lowest macOS priority, so when such a thread is taken off its core with the lock held, the threads waiting for the lock keep the cores busy and it is not run again. On an M4 Pro a title thread of idle priority was caught in `RtlWakeAddressSingle`, waking a DirectStorage worker, with 12 to 14 of the 14 DirectStorage workers in `spin_lock` for the same queue: no frame for about 60 s with every core busy, and 30 s in the title crashed in its own code (`write 0x0` in `crashes.log`). It was caught twice in an hour of play, once during a Time Machine backup and once with none running.
@@ -725,9 +766,29 @@ With `WINMAC_SHORT_YIELD=1` a yield is `swtch()`: threads of the same priority g
 
 The native ARM64 Wine yields with `swtch()` already, so there a yield keeps its place without the switch. What it lacks is the nap: `patches-wine12/ntdll-short-yield.patch` adds that to it, behind the same switch.
 
+### `winebus-input-report-queue.patch`: controller input no longer piles up
+
+Wine's `winebus.sys` added every HID input report to an unbounded queue, and
+the SDL backend queued a full report for each changed axis of a pad poll. A
+moving Bluetooth controller could send several reports per poll; when they
+arrived faster than XInput read them, the queue grew and the title saw older
+and older input (delayed, then queued, until the pad stopped). The patch keeps
+at most 32 unread reports (dropping the oldest, as native HID's 32-report ring
+does) and coalesces consecutive SDL absolute-axis events per device into one
+report before the bus returns reports. Buttons, hats and relative motion keep
+their order. Measured on Apple family 9 (M4 Pro, 24 GB, macOS 27.3) only: with a
+Gulikit TT Max in XInput mode, the delayed and queued controller input
+stopped. `./setup.sh` rebuilds and installs `winebus.sys` and `winebus.so`.
+
 ### `setupapi-devinst-lock.patch`: a crash when a controller appears
 
 Wine's setupapi keeps its table of device ids without a lock. Both XInput modules enumerate from threads of their own, so when a controller first appeared one could read the table while the other was making it, and the game ended with `0xc0000005` in `setupapi.dll`. The patch puts a lock around the table. With 24 threads enumerating at once in a fresh process, 6 of 48 processes ended before and 0 of 48 after (M5 Pro, macOS 27.0.1).
+
+### `winemac-display-change-no-wait.patch`: coming back to the game does not freeze it
+
+Each time a Wine process becomes the active app, `winemac.drv` makes up a "displays changed" event. Whichever thread looks for driver events next handles it (`GetAsyncKeyState` looks for them too): it reads all displays and their modes again and sends `WM_DISPLAYCHANGE` to the desktop window, which belongs to `explorer.exe`, and waits for the answer without a limit. WinMac's input thread calls `GetAsyncKeyState` with its input lock held, so the title's rumble call waited for that lock and the title's main thread for the rumble. The picture stood still for 3 to 50 s with CPU and GPU idle, 3 to 16 s after a return from other apps.
+
+With the patch the desktop window is told without waiting for its answer, and an activation with the same displays, places and modes as the last one sends nothing. A real change is still sent, and `explorer.exe` gets macOS's own notification of it as before.
 
 ### `coreaudio-follow-default-output.patch`: sound follows the default output
 
@@ -763,6 +824,12 @@ winmac_coreaudio: stream 0x... ran dry 4 times in the last 5 s (4 in all, 128 fr
 
 `WINMAC_AUDIO_CUSHION_MS=<1 to 100>` is off unless set. With it an event-driven shared playback stream waits at its start, and again after it ran dry, until that many milliseconds are held beyond one callback (or that long has passed), and its buffer is that much longer than the size the client is told, so a full period still fits on top. It adds that much latency. With 20, two runs on a 24 GB M5 Pro had no `ran dry` line where runs without it had 2 to 10; whether it helps a Mac whose sound crackles has not been measured. Unset or 0, playback is exactly Wine's.
 
+### `coreaudio-z-level.patch`: a full buffer comes down again
+
+For streams with `WINMAC_AUDIO_CUSHION_MS`. After the Mac held the game back for a moment, the stream's timer makes up for the ticks it missed, and the client writes more than the device has room for. Both then run at the same rate, so the buffer stays full, and the title's sound waits for room at period after period. When the buffer has held more than one callback, the cushion and one period for four ticks in a row, the driver leaves one tick out. `WINMAC_AUDIO_LEVEL=0` turns that off; with `WINMAC_AUDIO_DIAG=1` a line every 5 s says how many ticks were left out.
+
+Measured on an M5 Pro only, with a test program that writes silence as the title's stream does, not in the game. Twelve freezes of 30 to 90 ms, eight runs each: with a cushion of 10 ms and `WINMAC_AUDIO_LEVEL=0`, 8 to 733 of the 1001 periods after the last freeze still waited for room; with the patch none did, in any run. Neither had a dropout; without a cushion there were 4 to 16. With a hold-up of 35 ms every 2 s for 22 s, a cushion of 10 ms had 9 dropouts and none had 32 to 38. 20 ms did no better than 10.
+
 **Experimental adaptive output.** Set `WINMAC_SPATIAL_QUEUE=1` to try a WinMac
 output worker for 48 kHz static float objects. Leave it unset to use the usual
 spatial stream. This path uses shared WASAPI and requires no custom Wine audio
@@ -790,15 +857,13 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 | In the log | What it means | What to try |
 |---|---|---|
 | `audio diag` lines with `mixer_hz` under 187 (summarize with `python3 tools/macos/mixer-summary.py < run.log`) | The title's mixer made fewer than its 187.5 blocks a second: other work held it back | Check that `WINMAC_SLEEP_DIRECT` is not `0` (on by default on native Metal: Wine's yield before each `Sleep` held the mixer's pacing back while the CPU was busy). `WINMAC_AUDIO_PRIORITY` and `WINMAC_PROCESS_PRIORITY` are on by default on native Metal; check for the `audio thread priority elevated` line, quit other programs, and try `WINMAC_DSTORAGE_WORKERS=4` |
-| `winmac_coreaudio: ... ran dry` lines that keep coming | The output buffer had too little for CoreAudio | `WINMAC_AUDIO_CUSHION_MS=20` |
+| `winmac_coreaudio: ... ran dry` lines that keep coming | The output buffer had too little for CoreAudio | `WINMAC_AUDIO_CUSHION_MS=10`, then `20` |
 | `spatial audio diag` with `returned_full` above 0 | A full buffer was not free again within 40 ms | Report it with the log |
 | None of these | The gaps are in what the title mixed (decoding), not in its timing | Report it with the log |
 
 ### Rebuilding after a patch changes
 
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
-
-`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver) and `winemac.so` (the Mac driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those five. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/winecoreaudio.drv/coreaudio.c` and `dlls/winemac.drv/window.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
+`./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `ntdll.dll`, `winebus.so` (the HID bus), `winecoreaudio.so` (the CoreAudio driver), `win32u.so`, `winemac.so` (the Mac driver), `mmdevapi.dll` and `setupapi.dll` rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of these. A patch that changes anything outside `server/`, `dlls/ntdll/unix/`, `dlls/ntdll/sync.c`, `dlls/setupapi/`, `dlls/winecoreaudio.drv/coreaudio.c`, `dlls/mmdevapi/spatialaudio.c`, `dlls/win32u/sysparams.c` and the Mac driver's `window.c` and `display.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
 
 `tools/macos/patches-optional` holds patches applied only on request (`WINMAC_WINE_XBOX_BLE=1`, `WINMAC_WINE_GAME_MODE=1`, below).
 

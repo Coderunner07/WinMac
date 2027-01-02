@@ -875,6 +875,7 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
+    let came = crate::anti_lag::on().then(std::time::Instant::now);
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
@@ -886,6 +887,10 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if came.is_some() && planes > 0 && !plane_parameters.is_null() {
+        // SAFETY: the title passes `planes` planes.
+        crate::anti_lag::presents(frame, unsafe { (*plane_parameters).token }, came);
+    }
     // mac: the frame's draws, for `WINMAC_KEYS=menu:` (`last_presented`).
     #[cfg(windows)]
     note_last_frame(

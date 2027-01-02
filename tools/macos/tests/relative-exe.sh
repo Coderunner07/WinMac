@@ -3,7 +3,9 @@
 # WINMAC_APP_ICON reaches game-app.sh so. Wine, cargo and game-app.sh are stubs.
 set -eu
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-work=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/relative exe.XXXXXX")" && pwd -P)
+# (Two steps: `cd ""` stays in this checkout, and the trap below would delete it.)
+work=$(mktemp -d "${TMPDIR:-/tmp}/relative exe.XXXXXX")
+work=$(cd "$work" && pwd -P)
 trap 'rm -rf "$work"' EXIT
 root="$work/check out"
 mkdir -p "$root/tools/macos" "$work/bin" "$work/wine/bin" "$work/wine/lib/external/D3DMetal.framework" "$work/games/sub"
