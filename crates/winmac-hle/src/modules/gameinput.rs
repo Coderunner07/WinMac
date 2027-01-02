@@ -1357,6 +1357,7 @@ impl State {
                 .map(|b| b.1),
         );
         let title = crate::modules::title_controls::look();
+        self.play.front(mac::returns());
         let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
         KEYBOARD_CONTEXT.store(look.context as u8, Ordering::Relaxed);
         #[cfg(windows)]

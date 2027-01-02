@@ -144,7 +144,7 @@ After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE
 
 With no weapon out, the left button also presses X to fight (F10's "Left click fights").
 
-**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys, for this ride and until you switch to another app; `keyboard_driving = 0` does it for good.
 
 Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
 
