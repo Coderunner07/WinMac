@@ -830,9 +830,9 @@ struct Settings: Codable {
         var cursor = resolvedURL
         while true {
             if fm.fileExists(atPath: cursor.appendingPathComponent(".winmac-root").path) { return true }
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path { break }
-            cursor = parent
+            // Ask for the root itself: on macOS 15 the step above "/" is "/..", then "/../..", without an end.
+            if cursor.path == "/" { break }
+            cursor = cursor.deletingLastPathComponent()
         }
         return false
     }
