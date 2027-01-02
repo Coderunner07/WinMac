@@ -4292,27 +4292,14 @@ mod tests {
 
     /// The views of one unmap are joined into runs.
     #[test]
-    fn a_step_the_page_tables_make_resident_is_no_longer_waiting() {
-        let counted = |h| WAITING_STEPS.lock().unwrap().contains_key(&h);
-        let (named, dropped) = (u64::MAX - 7, u64::MAX - 8);
-        now_waiting(named, 64);
-        now_waiting(dropped, 32);
-        resident_now(named, 1);
-        assert!(!counted(named) && counted(dropped));
-        no_longer_waiting(named);
-        no_longer_waiting(dropped);
-        assert!(!counted(dropped));
-    }
-
-    #[test]
     fn a_step_waits_until_it_is_used_or_goes() {
-        let step = |lazy| {
+        let step = |handle, lazy| {
             if lazy {
-                WAITING.fetch_add(4096, Ordering::Relaxed);
+                now_waiting(handle, 4096);
             }
             Wrap {
                 len: 4096,
-                handle: 0,
+                handle,
                 base_offset: 0,
                 gpu: 0,
                 id: None,
@@ -4324,8 +4311,14 @@ mod tests {
             }
         };
         let before = waiting_bytes();
-        let (used, unused, resident) = (step(true), step(true), step(false));
-        assert_eq!(waiting_bytes(), before + 8192);
+        let id = |n| u64::MAX - n;
+        let (used, unused, resident) = (step(id(1), true), step(id(2), true), step(id(3), false));
+        let named = step(id(4), true);
+        assert_eq!(waiting_bytes(), before + 3 * 4096);
+        resident_now(named.handle, 1);
+        assert_eq!(waiting_bytes(), before + 8192, "named in the page tables: resident");
+        drop(named);
+        assert_eq!(waiting_bytes(), before + 8192, "and not counted off again");
         used.used();
         used.used();
         assert_eq!(waiting_bytes(), before + 4096, "counted off once, at its first use");
