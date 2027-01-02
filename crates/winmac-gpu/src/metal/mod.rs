@@ -1006,6 +1006,34 @@ impl FrameTimes {
     }
 }
 
+#[cfg(any(windows, test))]
+/// What each of the title's frames took since the last line, in tenths of a millisecond, for the log. A rate such as the 1 % low
+/// is one of single frames over a whole run: it cannot be had from the averages or the percentiles of five seconds.
+#[derive(Default)]
+struct FrameList(Vec<u32>);
+
+#[cfg(any(windows, test))]
+impl FrameList {
+    fn push(&mut self, ns: u64) {
+        self.0.push(u32::try_from((ns + 50_000) / 100_000).unwrap_or(u32::MAX));
+    }
+
+    /// The frames in order, the one before the line last; `None` without any. The list begins anew.
+    fn take(&mut self) -> Option<(usize, String)> {
+        use std::fmt::Write;
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut line = String::with_capacity(self.0.len() * 4);
+        for (i, tenths) in self.0.iter().enumerate() {
+            let _ = write!(line, "{}{tenths}", if i == 0 { "" } else { "," });
+        }
+        let count = self.0.len();
+        self.0.clear();
+        Some((count, line))
+    }
+}
+
 #[cfg(windows)]
 /// The window's layer and what presenting cost.
 #[derive(Default)]
@@ -1043,6 +1071,8 @@ struct Presenting {
     fast_verify_frames: u64,
     /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
     frame_times: FrameTimes,
+    /// Every frame since the last line of them.
+    frame_list: FrameList,
 }
 
 /// mac, diagnostics: `WINMAC_METAL_HITCH_MS=<n>` (off unless set) writes a
@@ -1447,6 +1477,7 @@ impl Metal {
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
+            p.frame_list.push(took);
             if crate::stats::wanted() {
                 let gpu = GPU_NS.load(Ordering::Relaxed);
                 let busy = if gpu >= p.stats_seen { gpu - p.stats_seen } else { gpu };
@@ -1503,6 +1534,11 @@ impl Metal {
             p.size = (args.width, args.height);
         }
         let elapsed = now - since;
+        if (crate::stats::frame_times_asked() || elapsed >= REPORT)
+            && let Some((count, tenths_ms)) = p.frame_list.take()
+        {
+            tracing::info!(frame, count, tenths_ms = format_args!("{tenths_ms}"), "metal frame times");
+        }
         if elapsed >= REPORT {
             let frames = p.frames.max(1) as f64;
             let seconds = elapsed.as_secs_f64();
@@ -1811,6 +1847,14 @@ mod stats_tests {
         assert!((s.p50_ms - 69.9999995).abs() < 1e-4);
         assert!((s.max_ms - 100.0).abs() < 1e-6);
         assert_eq!(s.over_100ms, 1, "only >= 100_000_000 ns counts as over_100ms");
+
+        let mut list = FrameList::default();
+        assert_eq!(list.take(), None);
+        for ns in [41_249_999, 41_250_000, 1_000_000_000, 20_000] {
+            list.push(ns);
+        }
+        assert_eq!(list.take(), Some((4, "412,413,10000,0".to_owned())));
+        assert_eq!(list.take(), None);
 
         // Odd count: 101 samples from 1 ms..=101 ms -> p50=51, p95=96, p99=100, max=101, over_100ms=2.
         for ms in (1u64..=101).rev() {

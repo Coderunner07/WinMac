@@ -1083,6 +1083,16 @@ Under Rosetta 2 thread names and macOS's own functions are visible, the game's a
 the sampler in `crates/winmac-gpu/src/profile.rs` looks at that from inside the process. The regression test is
 `tools/macos/tests/cpu-sample.sh`. The script was tried on a virtual Mac with a stand-in for the game, not with the game.
 
+
+### 1% low
+
+Every five seconds a log has a `metal frame times` line: what each rendered frame took, in tenths of a millisecond
+(`tenths_ms`), up to frame `frame`. A measured scene writes its last frames at once. From these, `benchmark.py` (for the
+frames of the scene) and `score-bench.sh` (for the whole log, loading included) work out the **1% low**: the average rate of
+the slowest hundredth of all frames. F10's statistics panel does the same for the last 1,000 frames. Generated frames do not
+count. It is not the 99th percentile, which is the time only one frame in a hundred takes longer than, and not the `p10` of
+the five-second averages. Fewer than 100 frames give none.
+
 ## Metal frame pacing diagnostics
 
 Set `WINMAC_PACE_32=1` before launch with a rebuilt Metal bridge. Save

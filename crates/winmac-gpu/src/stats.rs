@@ -111,6 +111,18 @@ pub fn dragged() -> Option<u32> {
     }
 }
 
+/// The next present writes what each frame took into the log and does not wait for its five seconds to be over.
+static TELL_FRAMES: AtomicBool = AtomicBool::new(false);
+
+/// At the end of a measured scene: its last frames go into the log too.
+pub fn tell_frame_times() {
+    TELL_FRAMES.store(true, Ordering::Release);
+}
+
+pub(crate) fn frame_times_asked() -> bool {
+    TELL_FRAMES.load(Ordering::Acquire) && TELL_FRAMES.swap(false, Ordering::AcqRel)
+}
+
 /// `bytes` more were read from one of the title's files.
 pub fn read(bytes: usize) {
     READ.fetch_add(bytes as u64, Ordering::Relaxed);

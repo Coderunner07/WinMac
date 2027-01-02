@@ -51,6 +51,22 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(result["windows"]["p95_ms_median"], 40.0)
         self.assertEqual(result["windows"]["fps_min"], 30.0)
 
+    def test_one_percent_low_is_of_the_scenes_own_frames(self):
+        def line(frame, times):
+            return f"{ts(20)}  INFO winmac_gpu::metal: metal frame times frame={frame} count={len(times)} tenths_ms=" + ",".join(map(str, times))
+        # The scene is of frames 101 to 1900. Those of 900 ms lie before and behind it; of its own, 17 take 50 ms, one 100 and the rest 40.
+        whole = [400] * 1800
+        for i in range(17):
+            whole[i * 100] = 500
+        whole[1799] = 1000
+        text = "\n".join([log(), line(200, [9000] * 100 + whole[:100]), line(1950, whole[100:] + [9000] * 50)])
+        result, _ = benchmark.inspect_log(text, SETTINGS)
+        self.assertEqual((result["frames_timed"], result["low1_frames"]), (1800, 18))
+        self.assertAlmostEqual(result["low1_fps"], 18000 / (17 * 50 + 100), places=3)
+        # No such lines, or fewer than a hundred frames: nothing is said.
+        self.assertIsNone(benchmark.inspect_log(log(), SETTINGS)[0]["low1_fps"])
+        self.assertIsNone(benchmark.low1([40.0] * 99))
+
     def test_rejects_incomplete_runs_and_gpu_errors(self):
         result, _ = benchmark.inspect_log(log(complete=False), SETTINGS)
         self.assertFalse(result["valid"])

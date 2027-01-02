@@ -177,6 +177,30 @@ def summarize_windows(windows: list[dict]) -> dict:
     return out
 
 
+def frame_times(lines: list[str], first: int, last: int) -> list[float]:
+    """What the rendered frames after `first` up to `last` took (ms), from the log's lines of every frame."""
+    times: list[float] = []
+    for line in lines:
+        if "metal frame times" not in line:
+            continue
+        fields = dict(FIELD.findall(line))
+        try:
+            end = int(fields["frame"])
+            took = [int(x) / 10 for x in fields["tenths_ms"].strip('"').split(",")]
+        except (KeyError, ValueError):
+            continue
+        # The last one of the line is of frame `end`, the one before it of the frame before.
+        times += [ms for i, ms in enumerate(took, end - len(took) + 1) if first < i <= last]
+    return times
+
+
+def low1(times: list[float]) -> tuple[float, int] | None:
+    """The average rate of the slowest hundredth of the frames, and how many those are. None: too few to say."""
+    count = len(times) // 100
+    slowest = sum(sorted(times)[-count:]) if count else 0
+    return (round(1000 * count / slowest, 3), count) if slowest > 0 else None
+
+
 def inspect_log(text_or_lines, settings: dict) -> tuple[dict, list[dict]]:
     """Parse a complete log of a scene. Returns (result core, survivors/windows)."""
     lines = [plain(line) for line in text_or_lines] if isinstance(text_or_lines, list) else [plain(x) for x in text_or_lines.splitlines()]
@@ -303,11 +327,16 @@ def inspect_log(text_or_lines, settings: dict) -> tuple[dict, list[dict]]:
     kinds = {e["kind"] for e in disturbances}
     comparable = not ({"route", "pause"} & kinds)
 
+    timed = frame_times(lines, frame_start, frame_end)
+    low = low1(timed)
     result = {
         "duration_s": duration,
         "frames": frames,
         "fps": fps,
         "frame_ms": frame_ms,
+        "low1_fps": low[0] if low else None,
+        "low1_frames": low[1] if low else 0,
+        "frames_timed": len(timed),
         "valid": not reasons,
         "comparable": not reasons and comparable,
         "reasons": reasons,
@@ -711,6 +740,8 @@ def main(argv: list[str] | None = None) -> int:
     w = result["windows"]
     print(f"Measured {result['duration_s']:.1f} s ({elapsed:.1f} s wall), {result['frames']} real frames, "
           f"{result['fps']:.2f} FPS, {result['frame_ms']:.1f} ms/frame")
+    if result["low1_fps"]:
+        print(f"1% low: {result['low1_fps']:.1f} FPS (the slowest {result['low1_frames']} of {result['frames_timed']} real frames)")
     if w:
         print(f"5 s windows: min {w['fps_min']:.2f}, p10 {w['fps_p10']:.2f}, median {w['fps_median']:.2f}, "
               f"mean {w['fps_mean']:.2f} fps, GPU {w['gpu_ms_mean']:.1f} ms")
