@@ -94,7 +94,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
         Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
-        Target::FullPanel | Target::PanelGround | Target::PanelSize => return None,
+        Target::FullPanel | Target::PanelGround | Target::PanelSize | Target::PanelAcross | Target::PanelDown => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration if env("WINMAC_REDSTONE_FG").as_deref() == Some("1") => "3".to_owned(),
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
@@ -222,6 +222,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FullPanel => winmac_gpu::stats::set(number == Some(1)),
         Target::PanelGround => winmac_gpu::stats::set_ground(number),
         Target::PanelSize => winmac_gpu::stats::set_size(number),
+        Target::PanelAcross => winmac_gpu::stats::set_across(number),
+        Target::PanelDown => winmac_gpu::stats::set_down(number),
         Target::Hdr(tune) => {
             winmac_gpu::hdr::ask(tune, value);
             if tune == winmac_gpu::hdr::Tune::Output {
@@ -455,6 +457,7 @@ fn ours_status(target: Target) -> String {
         }
         Target::DualSense(_) => String::new(),
         Target::FrameCounter | Target::FullPanel | Target::PanelGround | Target::PanelSize => String::new(),
+        Target::PanelAcross | Target::PanelDown => "Its default puts the panel back to its usual place, across and down.".to_owned(),
     }
 }
 

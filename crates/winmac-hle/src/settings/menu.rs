@@ -75,7 +75,7 @@ const SPEED: [&str; 8] = [
     "frame_generation", "frame_generation_target", "frame_generation_factor", "frame_rate", "upscaler", "detail_distance", "anti_lag",
     "frame_generation_cleanup",
 ];
-const STATS: [&str; 4] = ["frame_counter", "full_panel", "panel_background", "panel_size"];
+const STATS: [&str; 6] = ["frame_counter", "full_panel", "panel_background", "panel_size", "panel_across", "panel_down"];
 
 impl Tab {
     fn name(self) -> &'static str {
@@ -364,16 +364,33 @@ pub fn input(held: u32) -> bool {
     poll(s, held, winmac_gpu::dualsense::available())
 }
 
-/// A size the player gave the statistics with the mouse goes where the menu's own choice would.
+/// A size and a place the player gave the statistics with the mouse go where the menu's own choices would.
 fn dragged(s: &mut State) {
-    let Some(percent) = winmac_gpu::stats::dragged() else { return };
-    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::PanelSize) else { return };
-    let to = s.opts[o].def.choices.iter().position(|c| c.value == f64::from(percent));
-    if to.is_some() {
-        change(s, o, to);
-        if s.menu.open {
-            show(s);
+    let Some(new) = winmac_gpu::stats::dragged() else { return };
+    take_over(s, new);
+    save(s);
+    if s.menu.open {
+        show(s);
+    }
+}
+
+fn take_over(s: &mut State, new: sheet::Stand) {
+    for (target, percent) in [(Target::PanelSize, Some(new.size)), (Target::PanelAcross, new.across), (Target::PanelDown, new.down)] {
+        let Some(o) = s.opts.iter().position(|o| o.def.target == target) else { continue };
+        let to = percent.and_then(|p| s.opts[o].def.choices.iter().position(|c| c.value == f64::from(p)));
+        // A size that was not touched stays at its default.
+        if standing(&s.opts[o]) != to {
+            give(s, o, to);
         }
+    }
+}
+
+/// Option `o` becomes `to` for the layer, and is to be written by the next [`save`].
+fn give(s: &mut State, o: usize, to: Pick) {
+    s.opts[o].wanted = to;
+    super::ours(s.opts[o].def.target, s.opts[o].written());
+    if !s.menu.unsaved.contains(&o) {
+        s.menu.unsaved.push(o);
     }
 }
 
@@ -541,6 +558,12 @@ fn act_on(s: &mut State, act: u32) {
         } else if !inactive(s.opts[o].def.target) {
             let to = if act & RESET != 0 { None } else { Some(next(&s.opts[o], act)) };
             set(s, o, to);
+            // The usual place is one: its default takes both ways back.
+            if act & RESET != 0 && is_place(s.opts[o].def.target) {
+                for other in (0..s.opts.len()).filter(|&i| is_place(s.opts[i].def.target)).collect::<Vec<_>>() {
+                    set(s, other, None);
+                }
+            }
         }
     }
     // The cursor's row stays in view.
@@ -549,9 +572,23 @@ fn act_on(s: &mut State, act: u32) {
     *top = (*top).clamp((at + 1).saturating_sub(VISIBLE), at);
 }
 
+fn is_place(target: Target) -> bool {
+    matches!(target, Target::PanelAcross | Target::PanelDown)
+}
+
+/// About where the panel's usual place is, in the percent of its two options: at the right, a little down.
+fn usual_place(target: Target) -> usize {
+    if target == Target::PanelAcross { 100 } else { 15 }
+}
+
 /// Where a press takes an option: left and right one choice on, to the ends; Enter to the next, around.
 fn next(opt: &Opt, act: u32) -> usize {
     let n = opt.def.choices.len();
+    if is_place(opt.def.target) {
+        // In steps of 5, from wherever the mouse or the usual place has it.
+        let at = standing(opt).unwrap_or(usual_place(opt.def.target));
+        return if act & LEFT != 0 { at.saturating_sub(1) / 5 * 5 } else { (at / 5 * 5 + 5).min(n - 1) };
+    }
     let Some(at) = standing(opt) else {
         // The title's own value is none of the choices.
         return if act & LEFT != 0 { 0 } else { (n - 1) / 2 };
@@ -601,11 +638,7 @@ fn set(s: &mut State, o: usize, to: Pick) {
     } else if let Judged::Measuring { since, .. } = &mut s.menu.judged {
         *since = now;
     }
-    s.opts[o].wanted = to;
-    super::ours(s.opts[o].def.target, s.opts[o].written());
-    if !s.menu.unsaved.contains(&o) {
-        s.menu.unsaved.push(o);
-    }
+    give(s, o, to);
     s.menu.changed = Some(now);
 }
 
@@ -632,11 +665,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     if s.opts[o].wanted == to {
         return;
     }
-    s.opts[o].wanted = to;
-    super::ours(s.opts[o].def.target, s.opts[o].written());
-    if !s.menu.unsaved.contains(&o) {
-        s.menu.unsaved.push(o);
-    }
+    give(s, o, to);
     save(s);
 }
 
@@ -724,6 +753,7 @@ fn control(opt: &Opt) -> Control {
     }
     match at {
         Some(i) => Control::Bar(i as f32 / (choices.len() - 1) as f32, choices[i].text.to_owned()),
+        None if is_place(opt.def.target) => Control::Bar(usual_place(opt.def.target) as f32 / 100.0, "usual".into()),
         None => Control::Bar(0.0, "game's own".into()),
     }
 }
@@ -818,7 +848,7 @@ fn hints(s: &mut Sheet, y: f32, list: &[(&str, &str)], pad: bool) {
 /// The sheet for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     s.menu.drawn_at = Some(Instant::now());
-    sheet::show(Which::Menu, write(s), 0);
+    sheet::show(Which::Menu, write(s), sheet::Stand::default());
 }
 
 fn write(s: &State) -> Sheet {
@@ -1022,6 +1052,42 @@ mod page_tests {
         assert!(!s.menu.open && std::fs::read_to_string(&path).unwrap().contains("panel_size = default"));
         std::fs::remove_file(path).unwrap();
         winmac_gpu::stats::set_size(None);
+    }
+
+    #[test]
+    fn the_panels_place_comes_from_the_mouse_and_goes_back_to_the_usual() {
+        let path = temp("place");
+        std::fs::write(&path, "[picture]\n").unwrap();
+        let mut s = a_state(path.clone(), "[picture]\n");
+        let text = |s: &State, key: &str| s.opts[option(s, key)].wanted.map(|i| s.opts[option(s, key)].def.choices[i].text);
+        take_over(&mut s, sheet::Stand { size: 100, across: Some(37), down: Some(4) });
+        save(&mut s);
+        assert_eq!((text(&s, "panel_size"), text(&s, "panel_across"), text(&s, "panel_down")), (None, Some("37%"), Some("4%")));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("panel_across = 37%") && saved.contains("panel_down = 4%") && !saved.contains("panel_size"), "{saved}");
+        // By the keys in steps of 5, to the ends.
+        select(&mut s, "panel_across");
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s, "panel_across"), Some("40%"));
+        act_on(&mut s, LEFT);
+        assert_eq!(text(&s, "panel_across"), Some("35%"));
+        for _ in 0..30 {
+            act_on(&mut s, RIGHT);
+        }
+        assert_eq!(text(&s, "panel_across"), Some("100%"));
+        // The default of one is the usual place, which is both.
+        act_on(&mut s, RESET);
+        assert_eq!((text(&s, "panel_across"), text(&s, "panel_down")), (None, None));
+        save(&mut s);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("panel_across = default") && saved.contains("panel_down = default"), "{saved}");
+        assert!(write(&s).texts().contains(&"usual"));
+        select(&mut s, "panel_down");
+        act_on(&mut s, LEFT);
+        assert_eq!(text(&s, "panel_down"), Some("10%"), "from the usual place");
+        std::fs::remove_file(path).unwrap();
+        winmac_gpu::stats::set_across(None);
+        winmac_gpu::stats::set_down(None);
     }
 
     #[test]

@@ -142,7 +142,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | **3x or 4x frame generation** | F10 > Speed > Frame generation multiplier, or WinMac.app > Settings > Picture. Smoother, with more delay. Applies to: Apple family 10 (M5), measured on M5 Pro only | 2x |
 | **HDR** | F10 > HDR page: on or off, brightness, dark areas and more, or `WINMAC_HDR=1` | off |
 | **Mouse look** | Click the window to capture the mouse; **F6** or **Option+Esc** releases it. F10 > Mouse look speed | on |
-| **Full statistics panel** | F10 > Stats, or **F11**. Frame times, what holds the rate back, processor, graphics, memory and loading. Its background and size can be changed there | off |
+| **Full statistics panel** | F10 > Stats, or **F11**. Frame times, what holds the rate back, processor, graphics, memory and loading. Its background, size and place can be changed there, size and place also with the mouse (F6 frees it) | off |
 | **Frame-rate counter** | F10 > Stats > Small counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
 | **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less automatically give empty Metal heaps back past 45 % of memory (not a cap) |
 

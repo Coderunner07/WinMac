@@ -54,6 +54,7 @@ Each change takes effect at once, but for those marked `next start`, and is writ
 | Full statistics panel | off, on | Off unless you turn it on here or with **F11**. Frame times with the slowest frames, what holds the rate back, processor, graphics, memory and loading. It stays while you play |
 | Panel background | 0 % to 100 % | How solid the panel is; its text stays solid |
 | Panel size | 50 % to 150 % | Or free the mouse (F6; F8 in the Xbox layout) and drag the panel's lower left corner |
+| Panel across, Panel down | 0 % to 100 % | Where the panel stands, as a part of the room beside it, so it is inside the picture in every window. Or free the mouse and drag the panel. Backspace or Y on either puts it back to its usual place |
 
 What frame generation costs: on a 24 GB M5 Pro standing in the city (1920x1080 output, a 3008x1632 window,
 one 100 s run each), frame generation took about 2.4 ms of GPU time for each real frame (32.7 ms with it off,
@@ -977,6 +978,8 @@ frame_counter = on
 full_panel = off
 panel_background = 94%
 panel_size = 100%
+panel_across = default
+panel_down = default
 
 [controls]
 mouse_speed = 1x

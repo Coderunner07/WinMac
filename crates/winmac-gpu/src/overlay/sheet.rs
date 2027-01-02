@@ -221,10 +221,30 @@ pub enum Which {
     Stats = 1,
 }
 
+/// The size and the place of the statistics, which the player can change with the mouse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stand {
+    /// In percent; 0 says nothing (the menu's, which has one size and one place).
+    pub size: u32,
+    /// How far across and down, in percent of the room beside the sheet; `None`: its usual place.
+    pub across: Option<u32>,
+    pub down: Option<u32>,
+}
+
+impl Stand {
+    /// A part of the place as the bridge has it: one more than the percent, 0 for the usual place.
+    pub(crate) fn told(part: Option<u32>) -> u64 {
+        part.map_or(0, |p| u64::from(p.min(100)) + 1)
+    }
+
+    pub(crate) fn heard(part: u64) -> Option<u32> {
+        part.checked_sub(1).map(|p| p.min(100) as u32)
+    }
+}
+
 /// What is to be told about a sheet at the next present.
 pub(crate) enum News {
-    /// The list, and the size in percent (the statistics; 0: the size stays).
-    Show(Box<Sheet>, u32),
+    Show(Box<Sheet>, Stand),
     Hide,
 }
 
@@ -238,8 +258,8 @@ fn put(which: Which, news: News) {
 }
 
 /// Shows `sheet` from one of the next presents on, in place of the one before.
-pub fn show(which: Which, sheet: Sheet, percent: u32) {
-    put(which, News::Show(Box::new(sheet), percent));
+pub fn show(which: Which, sheet: Sheet, stand: Stand) {
+    put(which, News::Show(Box::new(sheet), stand));
 }
 
 pub fn hide(which: Which) {
@@ -287,6 +307,14 @@ mod tests {
         let graph = text + 40;
         assert_eq!((u(graph), u(graph + 32), u(graph + 36)), (GRAPH, 4, 3));
         assert_eq!(s.texts(), ["é60"]);
+    }
+
+    #[test]
+    fn a_place_goes_to_the_bridge_and_back() {
+        for part in [None, Some(0), Some(37), Some(100)] {
+            assert_eq!(Stand::heard(Stand::told(part)), part);
+        }
+        assert_eq!((Stand::told(None), Stand::told(Some(0)), Stand::told(Some(900))), (0, 1, 101));
     }
 
     #[test]
