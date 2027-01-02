@@ -1810,7 +1810,7 @@ impl Metal {
 
 #[cfg(test)]
 mod stats_tests {
-    use super::{FrameTimeSummary, FrameTimes};
+    use super::{FrameList, FrameTimeSummary, FrameTimes};
 
     #[test]
     fn the_hitch_watch_looks_often_only_for_a_long_frames_stacks() {
