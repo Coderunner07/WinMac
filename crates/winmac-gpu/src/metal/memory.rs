@@ -14,9 +14,9 @@
 //! memory at addresses they compute find its wrap through the page table
 //! (`super::pages`), which wraps enter as they come and go.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -75,7 +75,7 @@ impl Wrap {
                 m.make_resident(self.handle);
             }
             if self.lazy.swap(false, Ordering::AcqRel) {
-                WAITING.fetch_sub(self.len as u64, Ordering::Relaxed);
+                no_longer_waiting(self.handle);
                 LAZY[1].fetch_add(1, Ordering::Relaxed);
                 LAZY[2].fetch_add(self.len as u64, Ordering::Relaxed);
             }
@@ -87,7 +87,7 @@ impl Drop for Wrap {
     /// A step that goes before anything used it is no longer waiting.
     fn drop(&mut self) {
         if self.owned && *self.lazy.get_mut() {
-            WAITING.fetch_sub(self.len as u64, Ordering::Relaxed);
+            no_longer_waiting(self.handle);
         }
     }
 }
@@ -95,6 +95,21 @@ impl Drop for Wrap {
 /// The bytes of the steps wrapped without residency that nothing has handed
 /// to GPU work so far (`Wrap::lazy` of the wraps that own their buffer).
 static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// The steps [`WAITING`] counts, by buffer: a step is taken off once, whether a lookup, the page tables
+/// ([`resident_now`]) or its end comes first.
+static WAITING_STEPS: LazyLock<Mutex<HashMap<Handle, u64>>> = LazyLock::new(Default::default);
+
+fn now_waiting(handle: Handle, len: u64) {
+    WAITING_STEPS.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, len);
+    WAITING.fetch_add(len, Ordering::Relaxed);
+}
+
+fn no_longer_waiting(handle: Handle) {
+    if let Some(len) = WAITING_STEPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle) {
+        WAITING.fetch_sub(len, Ordering::Relaxed);
+    }
+}
 
 /// [`WAITING`]: the device counts them as allocated, and the GPU wires none
 /// of them.
@@ -159,6 +174,7 @@ pub(crate) fn resident_now(handle: Handle, why: usize) {
     if let Some(m) = super::metal() {
         m.make_resident(handle);
     }
+    no_longer_waiting(handle);
     if known == Some(false)
         && let Some(s) = LAZY_SECTIONS.write().unwrap_or_else(|e| e.into_inner()).get_mut(&handle)
         && !s.1
@@ -2071,7 +2087,7 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
                 if lazy {
                     LAZY[0].fetch_add(1, Ordering::Relaxed);
                     LAZY[3].fetch_add(len as u64, Ordering::Relaxed);
-                    WAITING.fetch_add(len as u64, Ordering::Relaxed);
+                    now_waiting(w.handle, len as u64);
                 }
                 let id = super::pages::added(at as u64, len as u64, w.gpu, lazy.then_some(w.handle));
                 map.insert(
@@ -4275,6 +4291,19 @@ mod tests {
     }
 
     /// The views of one unmap are joined into runs.
+    #[test]
+    fn a_step_the_page_tables_make_resident_is_no_longer_waiting() {
+        let counted = |h| WAITING_STEPS.lock().unwrap().contains_key(&h);
+        let (named, dropped) = (u64::MAX - 7, u64::MAX - 8);
+        now_waiting(named, 64);
+        now_waiting(dropped, 32);
+        resident_now(named, 1);
+        assert!(!counted(named) && counted(dropped));
+        no_longer_waiting(named);
+        no_longer_waiting(dropped);
+        assert!(!counted(dropped));
+    }
+
     #[test]
     fn a_step_waits_until_it_is_used_or_goes() {
         let step = |lazy| {
