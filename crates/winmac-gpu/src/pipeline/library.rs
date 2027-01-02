@@ -643,6 +643,7 @@ fn metal_prebuilt_tag() -> String {
         "WINMAC_KEEP_LEGACY_ZERO",
         "WINMAC_LIGHT_LIMITS",
         "WINMAC_LANE_BRANCHES",
+        "WINMAC_RT_MAX_DIST",
         "WINMAC_PRO_LOOK",
         "WINMAC_FULL_REFLECTIONS",
         "WINMAC_CONSERVATIVE_GRID",

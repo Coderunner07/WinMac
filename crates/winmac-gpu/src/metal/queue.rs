@@ -428,12 +428,35 @@ pub(crate) fn taking_patches() -> std::sync::MutexGuard<'static, ()> {
 /// The same for the mip handles' work ([`upload_viewed`]), whose slots are written again under `BUILDING`.
 static MIP_WORK: Mutex<()> = Mutex::new(());
 
+/// `WINMAC_ANTI_LAG`: when the last jobs came into the queue, by their number ([`since_start`]; 0: not noted).
+static QUEUED_AT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+/// Nanoseconds since the first call, above 0.
+fn since_start() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+/// How long the job with number `seq` stood in the queue (ns), 0 without `WINMAC_ANTI_LAG`.
+fn stood_in_queue(seq: u64) -> u64 {
+    if !crate::anti_lag::on() {
+        return 0;
+    }
+    match QUEUED_AT[seq as usize % QUEUED_AT.len()].swap(0, Ordering::Relaxed) {
+        0 => 0,
+        at => since_start().saturating_sub(at),
+    }
+}
+
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
     match &mut job {
         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            if crate::anti_lag::on() {
+                QUEUED_AT[*seq as usize % QUEUED_AT.len()].store(since_start(), Ordering::Relaxed);
+            }
         }
         _ => {}
     }
@@ -575,6 +598,9 @@ fn pump(s: &mut State) -> u32 {
                 // Depth/stencil textures with compute-writable twins: bring the side
                 // this segment's first use needs up to date in submission order.
                 let mut prelude = super::Stream::default();
+                for &(at, words) in &segment.depth_copies {
+                    crate::list::depth_copy::recheck(at, words);
+                }
                 for u in &segment.twin_uses {
                     let Some(newer) = u.depth.twin_newer() else { continue };
                     let (to_depth, after) =
@@ -761,6 +787,9 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    if crate::anti_lag::on() {
+        crate::anti_lag::hands_over(lists.iter().map(|&l| crate::list::metal::newly_recorded(l)));
+    }
     workers();
     let timed = stats_timing_on();
     if timed {
@@ -1137,7 +1166,8 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(words.payload(&mut scratch));
+                        // Of several joined ones the last: what the title handed over last is what the picture waited for.
+                        let res = m.submit_words_waited(words.payload(&mut scratch), stood_in_queue(seq));
                         if scratch.capacity() > 128 * 1024 {
                             scratch = Vec::new();
                         }
@@ -1174,7 +1204,7 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging, .. } => {
-                        let res = m.submit(&mut stream);
+                        let res = m.submit_waited(&mut stream, stood_in_queue(seq));
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {

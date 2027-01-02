@@ -1,19 +1,24 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
-//! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! on the closing poll, the title gets neutral input. GameInput filters
-//! individual held controls after that. Drawn by `winmac_gpu::overlay`.
+//! d-pad or left stick, A, B, Y and the shoulders, or by the keyboard's
+//! arrows, Enter, Escape, Backspace, Tab and the page keys
+//! (`crate::modules::gameinput` gives the buttons held at each of its
+//! polls). Left and right change the selected value at once; the file is
+//! written when the player has come to rest. While it is open, and on the
+//! closing poll, the title gets neutral input. GameInput filters individual
+//! held controls after that. Written as a `winmac_gpu::overlay::sheet`,
+//! which the Metal bridge draws on the left of the picture, so that a
+//! change is seen while it is made.
 //!
 //! mac: a pad's View and Menu buttons together toggle it too
 //! (`crate::modules::gameinput`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::options::{Page, Target, When};
-use winmac_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use winmac_gpu::overlay::sheet::{self, AMBER, DIM, LINE_INK, MINT, OFF, ON, ON_MINT, PICKED, Sheet, TEXT_INK, WELL, WHITE, Weight, Which};
 
-use super::{Pick, State, file, save_choice, state};
+use super::{Opt, Pick, State, save_choice, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -25,44 +30,103 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// The selected option back to its default.
+pub const RESET: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// A changed value is written to the file once nothing was changed for this long.
+const SAVE_AFTER: Duration = Duration::from_millis(600);
+/// The rate at the top is looked at again this often.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// A change is judged by the frames of this long, once they all came after it.
+const JUDGED_BY: Duration = Duration::from_secs(3);
+const SETTLES: Duration = Duration::from_secs(1);
 
-const COLUMNS: u16 = 76;
-/// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
-const LABEL_AT: u16 = 2;
-// DualSense has longer values (including the inherited value) and shorter labels.
-fn value_at(page: Page) -> u16 {
-    if page == Page::DualSense { 26 } else { 34 }
+/// Rows shown at once; the list scrolls past them.
+const VISIBLE: usize = 8;
+
+/// The last thing pressed was on a pad: the hints name its buttons.
+static PAD_USED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menu's last action came from a pad or from the keyboard.
+pub fn pad_used(pad: bool) {
+    PAD_USED.store(pad, Ordering::Relaxed);
 }
-const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
-const ABOUT_ROWS: usize = 2;
-/// Rows of when its change takes effect.
-const EFFECT_ROWS: usize = 2;
 
-#[derive(Default)]
+/// The menu's pages. The settings file has sections of its own ([`Page`]), which stay as they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Speed,
+    Picture,
+    Hdr,
+    Controls,
+    Keys,
+    Gamepad,
+    Stats,
+}
+
+const TABS: [Tab; 7] = [Tab::Speed, Tab::Picture, Tab::Hdr, Tab::Controls, Tab::Keys, Tab::Gamepad, Tab::Stats];
+
+/// The options of the two pages made from the file's picture section, in their order there; the rest is on Picture.
+const SPEED: [&str; 8] = [
+    "frame_generation", "frame_generation_target", "frame_generation_factor", "frame_rate", "upscaler", "detail_distance", "anti_lag",
+    "frame_generation_cleanup",
+];
+const STATS: [&str; 6] = ["frame_counter", "full_panel", "panel_background", "panel_size", "panel_across", "panel_down"];
+
+impl Tab {
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Speed => "Speed",
+            Tab::Picture => "Picture",
+            Tab::Hdr => "HDR",
+            Tab::Controls => "Controls",
+            Tab::Keys => "Keys",
+            Tab::Gamepad => "DualSense",
+            Tab::Stats => "Stats",
+        }
+    }
+
+    fn of(def: &super::options::Setting) -> Tab {
+        match def.page {
+            Page::Picture if SPEED.contains(&def.key) => Tab::Speed,
+            Page::Picture if STATS.contains(&def.key) => Tab::Stats,
+            Page::Picture => Tab::Picture,
+            Page::Hdr => Tab::Hdr,
+            Page::Controls => Tab::Controls,
+            Page::DualSense => Tab::Gamepad,
+        }
+    }
+}
+
+/// What a change did to the title's own frame rate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Judged {
+    Nothing,
+    Measuring { before: f32, since: Instant },
+    Done { before: f32, after: f32 },
+}
+
 pub(super) struct Menu {
     open: bool,
+    /// The page shown, by its place in [`TABS`].
     page: usize,
     dualsense: bool,
     usb: winmac_gpu::dualsense::UsbStatus,
     speaker: u32,
-    /// Per page: the option the cursor is on and the first one shown (on the keys page, the first line shown).
-    cursor: [usize; ALL_PAGES],
-    top: [usize; ALL_PAGES],
-    /// While a value is being chosen: its index in the option's picks
-    /// (0 the default).
-    edit: Option<usize>,
+    /// What was shown of who makes the pictures in between.
+    maker: Option<winmac_gpu::live::FrameMaker>,
+    /// Per page: the row the cursor is on and the first one shown.
+    cursor: [usize; TABS.len()],
+    top: [usize; TABS.len()],
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// A line for the next panel (a refused change).
+    /// A line for the next sheet (a refused change).
     note: Option<String>,
     /// The Keys page's bindings, read when the menu opens; empty outside the PC layout (the page is a list then).
     binds: Vec<crate::modules::gameinput::KeyBinding>,
@@ -71,34 +135,68 @@ pub(super) struct Menu {
     /// The keys and mouse buttons down at the last poll, and those pressed since the one before.
     raw: Vec<u8>,
     fresh: Vec<u8>,
+    /// Options changed and not in the file yet, and when the last one was.
+    unsaved: Vec<usize>,
+    changed: Option<Instant>,
+    judged: Judged,
+    drawn_at: Option<Instant>,
 }
 
-// Every per-page array is sized by this list (the cursor and the first row shown), so a page added here has its slots.
-// The read-only keys tab keeps a stable index across hotplug.
-const PAGES: [Option<Page>; 5] = [Some(Page::Picture), Some(Page::Hdr), Some(Page::Controls), None, Some(Page::DualSense)];
+impl Default for Menu {
+    fn default() -> Self {
+        Menu {
+            open: false,
+            page: 0,
+            dualsense: false,
+            usb: Default::default(),
+            speaker: 0,
+            maker: None,
+            cursor: [0; TABS.len()],
+            top: [0; TABS.len()],
+            held: 0,
+            repeat: None,
+            note: None,
+            binds: Vec::new(),
+            capture: false,
+            raw: Vec::new(),
+            fresh: Vec::new(),
+            unsaved: Vec::new(),
+            changed: None,
+            judged: Judged::Nothing,
+            drawn_at: None,
+        }
+    }
+}
 
 impl Menu {
-    fn pages(&self) -> &'static [Option<Page>] {
-        if self.dualsense { &PAGES } else { &PAGES[..4] }
+    fn tab(&self) -> Tab {
+        TABS[self.page]
+    }
+
+    /// The pages there are, by their places in [`TABS`]: DualSense only with one.
+    fn pages(&self) -> Vec<usize> {
+        (0..TABS.len()).filter(|&i| self.dualsense || TABS[i] != Tab::Gamepad).collect()
+    }
+
+    fn turn(&mut self, forward: bool) {
+        let pages = self.pages();
+        let at = pages.iter().position(|&p| p == self.page).unwrap_or(0);
+        self.page = pages[if forward { at + 1 } else { at + pages.len() - 1 } % pages.len()];
+        self.repeat = None;
     }
 
     fn route(&mut self, dualsense: bool) {
         self.dualsense = dualsense;
-        if self.page >= self.pages().len() {
+        if !dualsense && self.tab() == Tab::Gamepad {
             self.page = 0;
-            self.edit = None;
             self.repeat = None;
             self.note = None;
         }
     }
 }
-const ALL_PAGES: usize = PAGES.len();
-const KEYS_PAGE: usize = 3;
 
-const HDR_HEADING: &str = "Too dark? Raise HDR brightness, then HDR dark areas.";
-
-/// The line every page shows under its own: the title's own menus would undo or fight what WinMac sets.
-const DONT_TOUCH: &str = "Please do not touch any graphics or control settings in the game's menus.";
+/// The line every page shows at its foot: the title's own menus would undo or fight what WinMac sets.
+const DONT_TOUCH: &str = "Leave the graphics and control settings in the game's own menus alone: they work against these.";
 
 /// The keys page: each key (the keyboard and mouse keymap's defaults, `controls.ini` changes them) and what it does.
 const KEY_LINES: &[(&str, &str)] = &[
@@ -201,7 +299,7 @@ pub fn raw_keys(down: &[u8]) {
 
 /// Binds the Keys page's selected action to `keys` (`None`: its default), with a line saying so.
 fn bind_selected(s: &mut State, keys: Option<&str>) {
-    let at = s.menu.cursor[KEYS_PAGE].min(s.menu.binds.len().saturating_sub(1));
+    let at = s.menu.cursor[Tab::Keys as usize].min(s.menu.binds.len().saturating_sub(1));
     let Some(bind) = s.menu.binds.get(at).cloned() else { return };
     let label = action_label(bind.action);
     s.menu.note = Some(match crate::modules::gameinput::set_key_binding(bind.action, keys) {
@@ -214,6 +312,12 @@ fn bind_selected(s: &mut State, keys: Option<&str>) {
     s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
 }
 
+/// `text` with a capital first.
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
 /// The Keys page edits bindings (the PC layout) rather than listing keys.
 fn keys_editable(s: &State) -> bool {
     !s.menu.binds.is_empty()
@@ -223,64 +327,27 @@ fn key_lines() -> &'static [(&'static str, &'static str)] {
     if crate::modules::gameinput::xbox_layout() { XBOX_KEYS } else { KEY_LINES }
 }
 
-const KEY_WHAT_AT: u16 = 22;
-
-/// A page's name in the menu's title row.
-fn page_name(page: usize) -> &'static str {
-    match PAGES[page] {
-        Some(Page::Picture) => "Picture",
-        Some(Page::Hdr) => "HDR",
-        Some(Page::Controls) => "Controls",
-        Some(Page::DualSense) => "DualSense",
-        None => "Keys",
-    }
-}
-
-/// The title row's tabs: each page's name, the one shown in brackets, from `column` on.
-fn tabs(pages: &[Option<Page>], page: usize) -> Vec<(u16, String, bool)> {
-    let texts: Vec<(String, bool)> = (0..pages.len())
-        .map(|i| if i == page { (format!("[{}]", page_name(i)), true) } else { (format!(" {} ", page_name(i)), false) })
-        .collect();
-    // Right-aligned in the panel; each tab takes its text and 2 columns.
-    let width: u16 = texts.iter().map(|(t, _)| t.len() as u16 + 2).sum();
-    let mut column = COLUMNS.saturating_sub(width).max(12);
-    texts
-        .into_iter()
-        .map(|(text, on)| {
-            let at = column;
-            column += text.len() as u16 + 2;
-            (at, text, on)
-        })
-        .collect()
-}
-
-/// The options of page `page`, by index into the state's.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
+/// The options of a page, by index into the state's.
+fn on_page(s: &State, tab: Tab) -> Vec<usize> {
     use winmac_gpu::dualsense::{Control, Observer};
-    (0..s.opts.len())
-        .filter(|&i| Some(s.opts[i].def.page) == PAGES[page])
+    let mut list: Vec<usize> = (0..s.opts.len())
+        .filter(|&i| Tab::of(s.opts[i].def) == tab)
         .filter(|&i| {
             match s.opts[i].def.target {
-                super::Target::DualSense(Control::Limiter) => Observer::Limiter.ready(),
+                Target::DualSense(Control::Limiter) => Observer::Limiter.ready(),
                 // Without HDR10 output they would change nothing.
-                super::Target::Hdr(tune) => {
+                Target::Hdr(tune) => {
                     tune == winmac_gpu::hdr::Tune::Output || winmac_gpu::hdr::standing() == winmac_gpu::hdr::Standing::Hdr
                 }
-                super::Target::TestSpeaker
-                | super::Target::DualSense(Control::Speaker | Control::Scanner | Control::SpeakerLevel) => Observer::Speaker.ready(),
+                Target::TestSpeaker | Target::DualSense(Control::Speaker | Control::Scanner | Control::SpeakerLevel) => Observer::Speaker.ready(),
                 _ => true,
             }
         })
-        .collect()
-}
-
-/// Where `pick` stands in an option's picks: the default first.
-fn index(pick: Pick) -> usize {
-    pick.map_or(0, |i| i + 1)
-}
-
-fn pick(index: usize) -> Pick {
-    index.checked_sub(1)
+        .collect();
+    if tab == Tab::Speed {
+        list.sort_by_key(|&i| SPEED.iter().position(|k| *k == s.opts[i].def.key));
+    }
+    list
 }
 
 /// Consume the opening, open and closing polls. Do not wait on analog drift.
@@ -289,11 +356,42 @@ pub fn input(held: u32) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
-    // mac: no backend draws the panel in this run (`super::load`).
+    // mac: no backend draws the menu in this run (`super::load`).
     if !s.drawn {
         return false;
     }
+    dragged(s);
     poll(s, held, winmac_gpu::dualsense::available())
+}
+
+/// A size and a place the player gave the statistics with the mouse go where the menu's own choices would.
+fn dragged(s: &mut State) {
+    let Some(new) = winmac_gpu::stats::dragged() else { return };
+    take_over(s, new);
+    save(s);
+    if s.menu.open {
+        show(s);
+    }
+}
+
+fn take_over(s: &mut State, new: sheet::Stand) {
+    for (target, percent) in [(Target::PanelSize, Some(new.size)), (Target::PanelAcross, new.across), (Target::PanelDown, new.down)] {
+        let Some(o) = s.opts.iter().position(|o| o.def.target == target) else { continue };
+        let to = percent.and_then(|p| s.opts[o].def.choices.iter().position(|c| c.value == f64::from(p)));
+        // A size that was not touched stays at its default.
+        if standing(&s.opts[o]) != to {
+            give(s, o, to);
+        }
+    }
+}
+
+/// Option `o` becomes `to` for the layer, and is to be written by the next [`save`].
+fn give(s: &mut State, o: usize, to: Pick) {
+    s.opts[o].wanted = to;
+    super::ours(s.opts[o].def.target, s.opts[o].written());
+    if !s.menu.unsaved.contains(&o) {
+        s.menu.unsaved.push(o);
+    }
 }
 
 fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
@@ -302,7 +400,7 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
     if s.menu.dualsense != dualsense {
         s.menu.route(dualsense);
         if s.menu.open {
-            // A button from the replacement pad must not confirm an edit.
+            // A button from the replacement pad must not change a value.
             show(s);
             return true;
         }
@@ -313,6 +411,8 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            winmac_gpu::live::watch(true);
+            winmac_gpu::stats::watch(true);
             s.menu.binds = crate::modules::gameinput::key_bindings().unwrap_or_default();
             show(s);
         }
@@ -320,6 +420,11 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
     }
     if !s.menu.open {
         return false;
+    }
+    let now = Instant::now();
+    if s.menu.changed.is_some_and(|at| now.duration_since(at) >= SAVE_AFTER) {
+        save(s);
+        show(s);
     }
     if s.menu.capture {
         // The first key or button pressed after Enter binds; Esc (or a pad's B) cancels. F10 is the menu's.
@@ -339,20 +444,12 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
         s.menu.repeat = None;
         return true;
     }
-    if s.menu.page == KEYS_PAGE && keys_editable(s) {
-        // Backspace puts the selected action back to its default; Delete unbinds it.
-        if fresh.contains(&0x08) {
-            bind_selected(s, None);
-            show(s);
-            return true;
-        }
-        if fresh.contains(&0x2E) {
-            bind_selected(s, Some("NONE"));
-            show(s);
-            return true;
-        }
+    // Delete unbinds the selected action.
+    if s.menu.tab() == Tab::Keys && keys_editable(s) && fresh.contains(&0x2E) {
+        bind_selected(s, Some("NONE"));
+        show(s);
+        return true;
     }
-    let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -369,30 +466,45 @@ fn poll(s: &mut State, held: u32, dualsense: bool) -> bool {
     if act != 0 {
         act_on(s, act);
     }
-    // Audio device discovery completes asynchronously after applying a
-    // choice. Refresh the status even if the user hasn't moved the cursor.
+    // The rate at the top goes on, and what stands below changes by itself too: a controller's sound is found after a
+    // choice, and Redstone gets ready or is too slow for a while.
     if s.menu.open {
         let usb = winmac_gpu::dualsense::usb_status();
         let speaker = winmac_gpu::dualsense::speaker_status();
-        if act != 0 || (PAGES[s.menu.page] == Some(Page::DualSense) && (usb != s.menu.usb || speaker != s.menu.speaker)) {
+        let maker = winmac_gpu::live::frame_maker();
+        let other = maker != s.menu.maker || (s.menu.tab() == Tab::Gamepad && (usb != s.menu.usb || speaker != s.menu.speaker));
+        if act != 0 || other || s.menu.drawn_at.is_none_or(|at| now.duration_since(at) >= LOOK_EVERY) {
             if speaker != s.menu.speaker {
                 s.menu.note = None;
             }
-            s.menu.speaker = speaker;
-            s.menu.usb = usb;
+            (s.menu.maker, s.menu.speaker, s.menu.usb) = (maker, speaker, usb);
+            judge(&mut s.menu, now, winmac_gpu::stats::rate(JUDGED_BY));
             show(s);
         }
     }
     true
 }
 
+/// Takes the rate after a change once every frame it is made of came after the change had settled.
+fn judge(menu: &mut Menu, now: Instant, rate: Option<f32>) {
+    if let Judged::Measuring { before, since } = menu.judged
+        && now.duration_since(since) >= SETTLES + JUDGED_BY
+        && let Some(after) = rate
+    {
+        menu.judged = Judged::Done { before, after };
+    }
+}
+
 fn close(s: &mut State) {
+    save(s);
     s.menu.open = false;
     s.menu.capture = false;
-    s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
-    overlay::hide();
+    s.menu.judged = Judged::Nothing;
+    winmac_gpu::live::watch(false);
+    winmac_gpu::stats::watch(false);
+    sheet::hide(Which::Menu);
 }
 
 // Keep the saved strength intact if driving support was disabled or could
@@ -402,158 +514,159 @@ fn inactive(target: Target) -> bool {
     target == Target::DualSense(Control::Resistance) && !Observer::Vehicle.ready()
 }
 
+/// Rows the page has.
+fn rows(s: &State) -> usize {
+    match s.menu.tab() {
+        Tab::Keys if keys_editable(s) => s.menu.binds.len(),
+        Tab::Keys => key_lines().len(),
+        tab => on_page(s, tab).len(),
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
-    if page == KEYS_PAGE && keys_editable(s) {
-        let n = s.menu.binds.len();
-        let at = s.menu.cursor[page].min(n - 1);
-        s.menu.note = None;
-        if act & UP != 0 {
-            s.menu.cursor[page] = (at + n - 1) % n;
-        } else if act & DOWN != 0 {
-            s.menu.cursor[page] = (at + 1) % n;
-        } else if act & (LEFT | PREV_PAGE) != 0 {
-            s.menu.page = page - 1;
-        } else if act & (RIGHT | NEXT_PAGE) != 0 {
-            s.menu.page = (page + 1) % s.menu.pages().len();
-        } else if act & CONFIRM != 0 {
-            s.menu.capture = true;
-        } else if act & BACK != 0 {
-            close(s);
-            return;
-        }
-        let at = s.menu.cursor[page];
-        let top = &mut s.menu.top[page];
-        if at < *top {
-            *top = at;
-        } else if at >= *top + VISIBLE {
-            *top = at + 1 - VISIBLE;
-        }
-        return;
-    }
-    if page == KEYS_PAGE {
-        let last_top = key_lines().len().saturating_sub(VISIBLE);
-        let top = &mut s.menu.top[page];
-        if act & UP != 0 {
-            *top = top.saturating_sub(1);
-        } else if act & DOWN != 0 {
-            *top = (*top + 1).min(last_top);
-        } else if act & (LEFT | PREV_PAGE) != 0 {
-            s.menu.page = page - 1;
-        } else if act & (RIGHT | NEXT_PAGE) != 0 {
-            s.menu.page = (page + 1) % s.menu.pages().len();
-        } else if act & BACK != 0 {
-            close(s);
-        }
-        return;
-    }
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
-    if let Some(e) = s.menu.edit {
-        let n = s.opts[o].def.choices.len() + 1;
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
-        } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
-        } else if act & CONFIRM != 0 {
-            s.menu.edit = None;
-            change(s, o, pick(e));
-        } else if act & BACK != 0 {
-            s.menu.edit = None;
-        }
-        return;
-    }
-    if act & UP != 0 {
-        s.menu.cursor[page] = (at + list.len() - 1) % list.len();
-    } else if act & DOWN != 0 {
-        s.menu.cursor[page] = (at + 1) % list.len();
-    } else if act & (LEFT | PREV_PAGE) != 0 {
-        let count = s.menu.pages().len();
-        s.menu.page = (page + count - 1) % count;
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % s.menu.pages().len();
-    } else if act & CONFIRM != 0 {
-        if inactive(s.opts[o].def.target) {
-            return;
-        }
-        if s.opts[o].def.target == Target::TestSpeaker {
-            if winmac_gpu::dualsense::test_speaker() {
-                s.menu.note = Some("Test started. Listen for two rising notes on the controller.".into());
-            } else if winmac_gpu::dualsense::speaker_status() == 4 {
-                s.menu.note = Some("Speaker busy. Wait a moment and try again.".into());
-            }
-        } else {
-            s.menu.edit = Some(index(s.opts[o].wanted));
-        }
-    } else if act & BACK != 0 {
+    if act & BACK != 0 {
         close(s);
         return;
     }
-    // The cursor's row stays in view.
-    let page = s.menu.page;
-    if page == KEYS_PAGE {
+    if act & (PREV_PAGE | NEXT_PAGE) != 0 {
+        s.menu.turn(act & NEXT_PAGE != 0);
         return;
     }
-    let at = s.menu.cursor[page];
-    let top = &mut s.menu.top[page];
-    if at < *top {
-        *top = at;
-    } else if at >= *top + VISIBLE {
-        *top = at + 1 - VISIBLE;
-    }
-}
-
-/// The file's value of option `o` becomes `to`: written to the file and
-/// given to the layer at once.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    let saved = match save_choice(&s.path, &mut s.file, def, text) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    super::ours(def.target, to.map(|i| def.choices[i].value));
-    println!("settings       menu: {} {} -> {}, at once; {saved}", def.key, was, s.opts[o].text(to));
-}
-
-/// Words of `text` in lines of at most `width` characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in text.split_whitespace() {
-        let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
-        } else {
-            if !line.is_empty() {
-                line.push(' ');
+    let n = rows(s).max(1);
+    let at = s.menu.cursor[page].min(n - 1);
+    if act & (UP | DOWN) != 0 {
+        s.menu.cursor[page] = if act & UP != 0 { at + n - 1 } else { at + 1 } % n;
+    } else if s.menu.tab() == Tab::Keys {
+        if keys_editable(s) {
+            if act & CONFIRM != 0 {
+                s.menu.capture = true;
+            } else if act & RESET != 0 {
+                bind_selected(s, None);
             }
-            line.push_str(word);
+        }
+    } else if let Some(&o) = on_page(s, s.menu.tab()).get(at) {
+        if s.opts[o].def.target == Target::TestSpeaker {
+            if act & CONFIRM != 0 {
+                if winmac_gpu::dualsense::test_speaker() {
+                    s.menu.note = Some("Test started. Listen for two rising notes on the controller.".into());
+                } else if winmac_gpu::dualsense::speaker_status() == 4 {
+                    s.menu.note = Some("Speaker busy. Wait a moment and try again.".into());
+                }
+            }
+        } else if !inactive(s.opts[o].def.target) {
+            let to = if act & RESET != 0 { None } else { Some(next(&s.opts[o], act)) };
+            set(s, o, to);
+            // The usual place is one: its default takes both ways back.
+            if act & RESET != 0 && is_place(s.opts[o].def.target) {
+                for other in (0..s.opts.len()).filter(|&i| is_place(s.opts[i].def.target)).collect::<Vec<_>>() {
+                    set(s, other, None);
+                }
+            }
         }
     }
-    lines
+    // The cursor's row stays in view.
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    *top = (*top).clamp((at + 1).saturating_sub(VISIBLE), at);
 }
 
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span {
-        column,
-        text: text.into(),
-        tone,
+fn is_place(target: Target) -> bool {
+    matches!(target, Target::PanelAcross | Target::PanelDown)
+}
+
+/// About where the panel's usual place is, in the percent of its two options: at the right, a little down.
+fn usual_place(target: Target) -> usize {
+    if target == Target::PanelAcross { 100 } else { 15 }
+}
+
+/// Where a press takes an option: left and right one choice on, to the ends; Enter to the next, around.
+fn next(opt: &Opt, act: u32) -> usize {
+    let n = opt.def.choices.len();
+    if is_place(opt.def.target) {
+        // In steps of 5, from wherever the mouse or the usual place has it.
+        let at = standing(opt).unwrap_or(usual_place(opt.def.target));
+        return if act & LEFT != 0 { at.saturating_sub(1) / 5 * 5 } else { (at / 5 * 5 + 5).min(n - 1) };
+    }
+    let Some(at) = standing(opt) else {
+        // The title's own value is none of the choices.
+        return if act & LEFT != 0 { 0 } else { (n - 1) / 2 };
+    };
+    if act & CONFIRM != 0 || n == 2 {
+        (at + 1) % n
+    } else if act & LEFT != 0 {
+        at.saturating_sub(1)
+    } else {
+        (at + 1).min(n - 1)
     }
 }
 
-fn row(band: Band, spans: Vec<Span>) -> Row {
-    Row { band, spans }
+/// The choice an option stands at: the player's, or the one that its default comes to, where that is one.
+fn standing(opt: &Opt) -> Pick {
+    if opt.wanted.is_some() {
+        return opt.wanted;
+    }
+    let choices = opt.def.choices;
+    let value = |v: f64| choices.iter().position(|c| (c.value - v).abs() < 1e-4);
+    if let Target::DualSense(control) = opt.def.target {
+        return value(f64::from(control.launch_value()));
+    }
+    if let Some(text) = super::launcher_value(opt.def) {
+        return choices.iter().position(|c| c.text == text);
+    }
+    match opt.def.target {
+        Target::Upscaler | Target::StickCurve(_) | Target::FirstPerson | Target::FullPanel | Target::Hdr(winmac_gpu::hdr::Tune::Output) => value(0.0),
+        Target::StickSensitivity(_) | Target::ScreenEffect(_) | Target::FrameCounter => value(1.0),
+        Target::FrameRate => value(30.0),
+        Target::PanelGround => value(f64::from(winmac_gpu::stats::GROUND_USUAL)),
+        Target::PanelSize => value(f64::from(winmac_gpu::stats::SIZE_USUAL)),
+        _ => None,
+    }
 }
 
-fn rule() -> Row {
-    row(Band::Rule, Vec::new())
+/// Option `o` becomes `to` at once; the file follows when the player has come to rest ([`save`]).
+fn set(s: &mut State, o: usize, to: Pick) {
+    if s.opts[o].wanted == to {
+        return;
+    }
+    let now = Instant::now();
+    if !matches!(s.menu.judged, Judged::Measuring { .. })
+        && let Some(before) = winmac_gpu::stats::rate(JUDGED_BY)
+    {
+        s.menu.judged = Judged::Measuring { before, since: now };
+    } else if let Judged::Measuring { since, .. } = &mut s.menu.judged {
+        *since = now;
+    }
+    give(s, o, to);
+    s.menu.changed = Some(now);
+}
+
+/// Writes what was changed to the file.
+fn save(s: &mut State) {
+    s.menu.changed = None;
+    for o in std::mem::take(&mut s.menu.unsaved) {
+        let def = s.opts[o].def;
+        let text = s.opts[o].wanted.map_or("default", |i| def.choices[i].text);
+        let saved = match save_choice(&s.path, &mut s.file, def, text) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => {
+                s.menu.note = Some(format!("Used now, but not saved: {e}."));
+                format!("not written to {} ({e})", s.path.display())
+            }
+        };
+        println!("settings       menu: {} {}, at once; {saved}", def.key, s.opts[o].text(s.opts[o].wanted));
+    }
+}
+
+/// The file's value of option `o` becomes `to`: given to the layer and
+/// written to the file at once.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    if s.opts[o].wanted == to {
+        return;
+    }
+    give(s, o, to);
+    save(s);
 }
 
 /// When a change of `def` takes effect in this run: HDR can only be turned off and on again at once where the title began with it.
@@ -562,229 +675,484 @@ fn when_of(def: &super::options::Setting) -> When {
     if def.target == Target::Hdr(winmac_gpu::hdr::Tune::Output) && !started { When::NextLaunch } else { def.when }
 }
 
-fn when_text(when: When) -> (&'static str, Tone) {
-    match when {
-        When::Now => ("now", Tone::Now),
-        When::NextLaunch => ("next run", Tone::Later),
+/// What an option does, in the menu's two lines, where the file's own text is longer.
+fn about(def: &super::options::Setting) -> &'static str {
+    match def.key {
+        "frame_generation" => "Shows made pictures between the real ones. AMD Redstone needs its files: see Setup in WinMac.",
+        "frame_generation_target" => "Shows this many pictures a second, evenly, while the real rate goes up and down. Measured on M5 only.",
+        "frame_generation_factor" => "Pictures shown for each real one, while the steady frame rate is off. Measured on M5 only.",
+        "frame_generation_cleanup" => "Less flicker around moving things in the made pictures.",
+        "frame_rate" => "The most real frames a second. The world keeps its speed. Set it as high as your Mac holds steadily.",
+        "upscaler" => "Fills the picture up to its full size. Temporal is the sharpest, and frame generation needs it.",
+        "detail_distance" => "How far away things keep their detail, against the game's own 1. Lower also saves memory.",
+        "first_person_fov" => "How wide the first-person view is, in degrees. Wider shows more at the sides.",
+        "anti_lag" => "What you press is on the screen sooner.",
+        "present_filter" => "How the picture is fitted to the window. MetalFX works where the window is the larger one.",
+        "frame_counter" => "The counter in the corner: frame rate, frame time, processor, memory, and shaders while they are made.",
+        _ => def.about,
     }
 }
 
-fn dualsense_heading(usb: winmac_gpu::dualsense::UsbStatus, temporary_volume: bool) -> (&'static str, Tone) {
-    if usb != winmac_gpu::dualsense::UsbStatus::SilentOutput {
-        ("Native DualSense feedback. Changes take effect at once.", Tone::Dim)
-    } else if temporary_volume {
-        ("USB silent. Check controller mute, volume and headphone jack.", Tone::Later)
-    } else {
-        ("USB silent. Check Temporary USB volume in the launcher.", Tone::Later)
+/// What a change does to the speed and to the picture, for the options where that is the question.
+fn effect(key: &str) -> Option<(&'static str, &'static str)> {
+    Some(match key {
+        "frame_generation" | "frame_generation_target" => ("a little lower", "much smoother"),
+        "frame_generation_factor" => ("lower with more", "smoother with more"),
+        "frame_generation_cleanup" => ("a little lower", "calmer"),
+        "frame_rate" => ("sets the ceiling", "the same"),
+        "upscaler" => ("temporal costs the most", "temporal is the best"),
+        "detail_distance" => ("faster when lower", "far things come later"),
+        "anti_lag" => ("a little lower", "the same"),
+        "present_filter" => ("MetalFX costs a bit", "MetalFX is the sharpest"),
+        "depth_of_field" => ("a little higher when off", "sharper when off"),
+        "full_panel" => ("about the same", "covers part of it"),
+        _ => return None,
+    })
+}
+
+const W: f32 = 580.0;
+/// The head with the rate, the row of pages, a row, what the selected row does, the hints with the line below.
+const HEAD: f32 = 66.0;
+const TAB_ROW: f32 = 42.0;
+const ROW: f32 = 44.0;
+const ABOUT: f32 = 100.0;
+const FOOT: f32 = 62.0;
+/// The rows' inner sides.
+const LEFT_EDGE: f32 = 24.0;
+const RIGHT_EDGE: f32 = 556.0;
+
+/// How a value is shown.
+enum Control {
+    Switch(bool),
+    /// Every choice beside the others, the one it stands at marked.
+    Choices(Vec<&'static str>, Pick),
+    /// A bar filled up to the choice it stands at (0 to 1), and its text.
+    Bar(f32, String),
+    Word(String),
+}
+
+fn control(opt: &Opt) -> Control {
+    let choices = opt.def.choices;
+    let at = standing(opt);
+    // The file has the filter's name in small letters.
+    let texts: Vec<&str> = choices.iter().map(|c| if c.text == "metalfx" { "MetalFX" } else { c.text }).collect();
+    if opt.def.target == Target::TestSpeaker {
+        return Control::Word("Play chime".into());
+    }
+    if inactive(opt.def.target) {
+        return Control::Word("off in the launcher".into());
+    }
+    if texts == ["off", "on"] {
+        return match at {
+            Some(i) => Control::Switch(i == 1),
+            None => Control::Choices(texts, None),
+        };
+    }
+    if choices.len() <= 4 && segments(&texts).iter().sum::<f32>() < 300.0 {
+        return Control::Choices(texts, at);
+    }
+    match at {
+        Some(i) => Control::Bar(i as f32 / (choices.len() - 1) as f32, choices[i].text.to_owned()),
+        None if is_place(opt.def.target) => Control::Bar(usual_place(opt.def.target) as f32 / 100.0, "usual".into()),
+        None => Control::Bar(0.0, "game's own".into()),
     }
 }
 
-/// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
+/// How wide each choice's field is.
+fn segments(texts: &[&str]) -> Vec<f32> {
+    texts.iter().map(|t| sheet::width(t, 13.0) + 22.0).collect()
+}
+
+/// Draws a row's value against the right edge, `y` its middle; where it begins.
+fn value(s: &mut Sheet, y: f32, control: &Control) -> f32 {
+    match control {
+        Control::Switch(on) => {
+            let x = RIGHT_EDGE - 46.0;
+            s.fill([x, y - 14.0, 46.0, 28.0], 14.0, if *on { ON } else { OFF });
+            s.fill([if *on { x + 21.0 } else { x + 3.0 }, y - 11.0, 22.0, 22.0], 11.0, WHITE);
+            s.right(x - 8.0, y, 30.0, 13.0, Weight::Plain, DIM, if *on { "on" } else { "off" });
+            x - 34.0
+        }
+        Control::Choices(texts, at) => {
+            let widths = segments(texts);
+            let mut x = RIGHT_EDGE - widths.iter().sum::<f32>() - 6.0;
+            let left = x;
+            s.fill([x, y - 17.0, RIGHT_EDGE - x, 34.0], 8.0, WELL);
+            x += 3.0;
+            for (i, (text, w)) in texts.iter().zip(widths).enumerate() {
+                let on = *at == Some(i);
+                if on {
+                    s.fill([x, y - 14.0, w, 28.0], 6.0, MINT);
+                }
+                s.centre(x, y, w, 13.0, Weight::Bold, if on { ON_MINT } else { TEXT_INK }, text);
+                x += w;
+            }
+            left
+        }
+        Control::Bar(part, text) => {
+            let (w, x) = (88.0, RIGHT_EDGE - 88.0);
+            s.fill([x, y - 14.0, w, 28.0], 7.0, WELL);
+            s.centre(x, y, w, 13.0, Weight::Bold, TEXT_INK, text);
+            let (bar, length) = (x - 160.0, 148.0);
+            s.fill([bar, y - 3.0, length, 6.0], 3.0, LINE_INK);
+            s.fill([bar, y - 3.0, (length * part).max(6.0), 6.0], 3.0, MINT);
+            s.fill([bar + (length - 12.0) * part, y - 6.0, 12.0, 12.0], 6.0, WHITE);
+            bar
+        }
+        Control::Word(text) => {
+            let w = sheet::width(text, 13.0) + 24.0;
+            s.fill([RIGHT_EDGE - w, y - 14.0, w, 28.0], 7.0, WELL);
+            s.centre(RIGHT_EDGE - w, y, w, 13.0, Weight::Bold, TEXT_INK, text);
+            RIGHT_EDGE - w
+        }
+    }
+}
+
+/// The rate at the top: what is seen, what is drawn, the last frames, and what the last change did.
+fn head(s: &mut Sheet, menu: &Menu) {
+    let now = winmac_gpu::stats::glance();
+    let big = now.shown.or(now.fps).map_or("–".into(), |v| format!("{v:.0}"));
+    s.text(20.0, 35.0, 0.0, 38.0, Weight::Heavy, TEXT_INK, &big);
+    let x = 20.0 + sheet::width(&big, 38.0) + 9.0;
+    s.text(x, 28.0, 0.0, 12.0, Weight::Plain, DIM, if now.shown.is_some() { "shown a second" } else { "frames a second" });
+    if let (Some(_), Some(fps)) = (now.shown, now.fps) {
+        let real = format!("{fps:.1}");
+        s.text(x, 44.0, 0.0, 12.0, Weight::Bold, TEXT_INK, &real);
+        s.text(x + sheet::width(&real, 12.0) + 4.0, 44.0, 0.0, 12.0, Weight::Plain, DIM, "really drawn");
+    }
+    let most = now.frames.iter().copied().fold(50.0f32, f32::max);
+    s.graph([222.0, 16.0, 170.0, 36.0], MINT, now.frames.iter().map(|ms| ms / most));
+    let (label, text) = match menu.judged {
+        Judged::Nothing => ("for a real frame", now.fps.filter(|f| *f > 0.0).map_or(String::new(), |f| format!("{:.1} ms", 1000.0 / f))),
+        Judged::Measuring { .. } => ("real fps, last change", "measuring…".into()),
+        Judged::Done { before, after } => ("real fps, last change", format!("{before:.1} → {after:.1}")),
+    };
+    s.right(W - 20.0, 26.0, 150.0, 12.0, Weight::Plain, DIM, label);
+    s.right(W - 20.0, 44.0, 150.0, 16.0, Weight::Heavy, TEXT_INK, &text);
+}
+
+/// The keys or buttons at the foot: a cap with its name, and what it does.
+fn hints(s: &mut Sheet, y: f32, list: &[(&str, &str)], pad: bool) {
+    let widths: Vec<(f32, f32)> = list.iter().map(|(k, t)| ((sheet::width(k, 12.0) + 14.0).max(24.0), sheet::width(t, 12.0))).collect();
+    let all: f32 = widths.iter().map(|(a, b)| a + 6.0 + b).sum();
+    let gap = ((W - 40.0 - all) / (list.len().max(2) - 1) as f32).clamp(8.0, 40.0);
+    let mut x = 20.0;
+    for ((key, text), (cap, word)) in list.iter().zip(widths) {
+        s.stroke([x, y - 12.0, cap, 24.0], if pad { 12.0 } else { 5.0 }, 1.0, [118, 128, 143, 255]);
+        s.centre(x, y, cap, 12.0, Weight::Bold, TEXT_INK, key);
+        s.text(x + cap + 6.0, y, 0.0, 12.0, Weight::Plain, DIM, text);
+        x += cap + 6.0 + word + gap;
+    }
+}
+
+/// The sheet for the menu as it stands, shown from the next present.
+fn show(s: &mut State) {
+    s.menu.drawn_at = Some(Instant::now());
+    sheet::show(Which::Menu, write(s), sheet::Stand::default());
+}
+
+fn write(s: &State) -> Sheet {
+    let tab = s.menu.tab();
     let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    for (column, text, on) in tabs(s.menu.pages(), page) {
-        title.push(span(column, text, if on { Tone::Value } else { Tone::Dim }));
-    }
-    rows.push(row(Band::Title, title));
-    let (about_page, tone) = match PAGES[page] {
-        Some(Page::Picture) => ("The native Metal backend's picture; changes take effect at once.", Tone::Dim),
-        Some(Page::Hdr) => (HDR_HEADING, Tone::Dim),
-        Some(Page::Controls) => ("The mouse; changes take effect at once.", Tone::Dim),
-        Some(Page::DualSense) => dualsense_heading(
-            s.menu.usb,
-            std::env::var("WINMAC_DUALSENSE_USB_VOLUME").as_deref() == Ok("1"),
-        ),
-        None if keys_editable(s) => ("Your keys. Enter rebinds; a change works when you close this menu.", Tone::Dim),
-        None => ("Default keys; controls.ini in the save folder changes them.", Tone::Dim),
-    };
-    let count = if page == KEYS_PAGE && keys_editable(s) {
-        format!("{}/{}", at.min(s.menu.binds.len() - 1) + 1, s.menu.binds.len())
-    } else if page == KEYS_PAGE {
-        format!("{}/{}", (top + VISIBLE).min(key_lines().len()), key_lines().len())
-    } else {
-        format!("{}/{}", at + 1, list.len())
-    };
-    rows.push(row(Band::Plain, vec![span(1, about_page, tone), span(WHEN_AT + 6, count, Tone::Dim)]));
-    rows.push(row(Band::Plain, vec![span(1, DONT_TOUCH, Tone::Later)]));
-    rows.push(rule());
-    if page == KEYS_PAGE && keys_editable(s) {
-        show_bindings(s, rows);
-        return;
-    }
-    if page == KEYS_PAGE {
-        for slot in 0..VISIBLE {
-            let spans = key_lines().get(top + slot).map_or_else(Vec::new, |(key, what)| {
-                vec![span(LABEL_AT, *key, Tone::Value), span(KEY_WHAT_AT, *what, Tone::Text)]
-            });
-            rows.push(row(Band::Plain, spans));
+    let n = rows(s);
+    let shown = n.clamp(5, VISIBLE);
+    let list_h = shown as f32 * ROW + 16.0;
+    let mut out = Sheet::new(W, HEAD + TAB_ROW + list_h + ABOUT + FOOT, sheet::ground(94));
+    head(&mut out, &s.menu);
+
+    // The pages.
+    let pages = s.menu.pages();
+    let widths: Vec<f32> = pages.iter().map(|&p| sheet::width(TABS[p].name(), 14.0)).collect();
+    let pad = (W - 24.0 - widths.iter().sum::<f32>()) / pages.len() as f32;
+    let mut x = 12.0;
+    out.fill([0.0, HEAD + TAB_ROW - 1.0, W, 1.0], 0.0, LINE_INK);
+    for (&p, w) in pages.iter().zip(widths) {
+        let w = w + pad;
+        out.centre(x, HEAD + 20.0, w, 14.0, Weight::Bold, if p == page { TEXT_INK } else { DIM }, TABS[p].name());
+        if p == page {
+            out.fill([x + 4.0, HEAD + TAB_ROW - 3.0, w - 8.0, 3.0], 1.5, MINT);
         }
-        rows.push(rule());
-        for _ in 0..ABOUT_ROWS + EFFECT_ROWS + 1 {
-            rows.push(row(Band::Plain, Vec::new()));
-        }
-        rows.push(rule());
-        rows.push(row(Band::Plain, vec![span(1, "Up/Down scroll   Left/Right page   B/Esc close   F10 hide", Tone::Dim)]));
-        overlay::show(Panel { columns: COLUMNS, rows });
-        return;
+        x += w;
     }
-    for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
-        let opt = &s.opts[o];
-        let selected = top + slot == at;
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
-        if inactive(opt.def.target) {
-            spans.push(span(value_at(opt.def.page), "inactive", Tone::Dim));
-            spans.push(span(WHEN_AT, "launcher", Tone::Later));
-            rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+
+    let list = on_page(s, tab);
+    let at = s.menu.cursor[page].min(n.saturating_sub(1));
+    let top = s.menu.top[page].min(n.saturating_sub(shown));
+    let first = HEAD + TAB_ROW + 8.0;
+    for slot in 0..shown.min(n) {
+        let i = top + slot;
+        let y = first + slot as f32 * ROW + ROW / 2.0;
+        let selected = i == at;
+        if selected {
+            out.fill([10.0, y - 22.0, W - 20.0, 44.0], 10.0, PICKED);
+            out.stroke([11.0, y - 21.0, W - 22.0, 42.0], 9.0, 2.0, MINT);
+        }
+        let weight = if selected { Weight::Heavy } else { Weight::Bold };
+        if tab == Tab::Keys {
+            let (name, keys, own) = match s.menu.binds.get(i) {
+                Some(b) if selected && s.menu.capture => (action_label(b.action), "press a key".to_owned(), b.own),
+                Some(b) => (action_label(b.action), keys_text(&b.keys), b.own),
+                None => key_lines().get(i).map_or_else(Default::default, |(key, what)| (capital(what), (*key).to_owned(), false)),
+            };
+            let left = value(&mut out, y, &Control::Word(keys));
+            out.text(LEFT_EDGE, y, left - LEFT_EDGE - 12.0, 15.0, weight, TEXT_INK, &name);
+            if own {
+                out.fill([15.0, y - 2.5, 5.0, 5.0], 2.5, MINT);
+            }
             continue;
         }
-        let value = match s.menu.edit.filter(|_| selected) {
-            Some(e) => format!("< {} >", opt.text(pick(e))),
-            None => opt.text(opt.wanted),
-        };
-        spans.push(span(value_at(opt.def.page), value, Tone::Value));
-        let (w, t) = when_text(when_of(opt.def));
-        spans.push(span(WHEN_AT, w, t));
-        rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
-            },
-            spans,
-        ));
+        let Some(opt) = list.get(i).map(|&o| &s.opts[o]) else { continue };
+        let mut left = value(&mut out, y, &control(opt));
+        if when_of(opt.def) == When::NextLaunch {
+            out.right(left - 10.0, y, 70.0, 12.0, Weight::Bold, AMBER, "next start");
+            left -= 80.0;
+        }
+        // A mark at what the player has set: Y or Backspace takes it back.
+        if opt.wanted.is_some() {
+            out.fill([15.0, y - 2.5, 5.0, 5.0], 2.5, MINT);
+        }
+        // The multiplier waits while the steady rate decides.
+        let waits = opt.def.key == "frame_generation_factor"
+            && s.opts.iter().any(|o| o.def.key == "frame_generation_target" && standing(o).is_some_and(|i| i != 0));
+        out.text(LEFT_EDGE, y, left - LEFT_EDGE - 12.0, 15.0, weight, if waits { DIM } else { TEXT_INK }, opt.def.label);
     }
-    rows.push(rule());
+    if n > shown {
+        // Where the rows shown are among all.
+        let (track, part) = (list_h - 16.0, shown as f32 / n as f32);
+        out.fill([W - 6.0, first + track * top as f32 / n as f32, 3.0, track * part], 1.5, [118, 128, 143, 255]);
+    }
+
+    // What the selected row does.
+    let y = HEAD + TAB_ROW + list_h;
+    out.fill([1.0, y, W - 2.0, ABOUT], 0.0, WELL);
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) if inactive(o.def.target) => (super::ours_status(o.def.target), Tone::Later, String::new()),
-        Some(o) => (file::when(when_of(o.def)), Tone::Now, super::ours_status(o.def.target)),
-        None => (String::new(), Tone::Dim, String::new()),
+    let (text, status) = match (tab, selected) {
+        (Tab::Keys, _) => match s.menu.binds.get(at) {
+            Some(b) => (
+                format!("Default: {}. Delete leaves the action without a key.", keys_text(&b.default.to_ascii_uppercase())),
+                "A change works when you close this menu; on-screen prompts show it from the next start.".to_owned(),
+            ),
+            None => ("The keys as they are; controls.ini in the saves folder changes them.".to_owned(), String::new()),
+        },
+        (_, Some(o)) => (about(o.def).to_owned(), super::ours_status(o.def.target)),
+        (_, None) => (String::new(), String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
-    effect.resize(EFFECT_ROWS, String::new());
-    for line in effect.into_iter().take(EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+    out.wrapped(20.0, y + 10.0, W - 40.0, 2, 14.0, TEXT_INK, &text);
+    let (line, ink) = match (&s.menu.note, dualsense_silent(s)) {
+        (Some(note), _) => (note.clone(), AMBER),
+        (None, Some(text)) if tab == Tab::Gamepad => (text.to_owned(), AMBER),
+        _ => (status, DIM),
+    };
+    out.text(20.0, y + 62.0, W - 40.0, 12.0, Weight::Plain, ink, &line);
+    if let Some(o) = selected.filter(|_| tab != Tab::Keys) {
+        let mut x = 20.0;
+        if let Some((speed, look)) = effect(o.def.key) {
+            for (name, text) in [("Speed:", speed), ("Picture:", look)] {
+                out.text(x, y + 83.0, 0.0, 13.0, Weight::Bold, DIM, name);
+                x += sheet::width(name, 13.0) + 5.0;
+                out.text(x, y + 83.0, 0.0, 13.0, Weight::Bold, TEXT_INK, text);
+                x += sheet::width(text, 13.0) + 18.0;
+            }
+        }
+        let (text, ink) = match when_of(o.def) {
+            When::Now => ("Works at once", MINT),
+            When::NextLaunch => ("Works at the next start", AMBER),
+        };
+        out.text(x, y + 83.0, 0.0, 13.0, Weight::Bold, ink, text);
     }
-    let line = s.menu.note.clone().unwrap_or(state_line);
-    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    rows.push(rule());
-    let hints = if PAGES[page] == Some(Page::DualSense) && s.menu.edit.is_some() {
-        "Left/Right choose   Cross/Enter set   Circle/Esc cancel"
-    } else if selected.is_some_and(|o| inactive(o.def.target)) {
-        "Up/Down move   L1/R1 page   Circle/Esc close"
-    } else if PAGES[page] == Some(Page::DualSense) {
-        "Up/Down move   L1/R1 page   Cross/Enter change   Circle/Esc close"
-    } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+
+    let y = y + ABOUT;
+    let pad = PAD_USED.load(Ordering::Relaxed);
+    let sony = pad && s.menu.dualsense;
+    let (enter, back, reset, turn) = match (pad, sony) {
+        (_, true) => ("✕", "○", "△", "L1 R1"),
+        (true, _) => ("A", "B", "Y", "LB RB"),
+        _ => ("Enter", "Esc", "⌫", "Tab"),
+    };
+    let list: Vec<(&str, &str)> = if s.menu.capture {
+        vec![(back, "Cancel")]
+    } else if tab == Tab::Keys {
+        vec![("↑ ↓", "Move"), (enter, "New key"), (reset, "Default"), (turn, "Page"), (back, "Close")]
     } else {
-        "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+        vec![("↑ ↓", "Move"), ("← →", "Change"), (reset, "Default"), (turn, "Page"), (back, "Close")]
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    hints(&mut out, y + 21.0, &list, pad);
+    out.text(20.0, y + 47.0, W - 40.0, 11.0, Weight::Plain, DIM, DONT_TOUCH);
+    out
 }
 
-/// The Keys page as an editor: each action, its keys, and "yours" where the player set them.
-fn show_bindings(s: &State, mut rows: Vec<Row>) {
-    let binds = &s.menu.binds;
-    let at = s.menu.cursor[KEYS_PAGE].min(binds.len() - 1);
-    let top = s.menu.top[KEYS_PAGE];
-    for slot in 0..VISIBLE {
-        let Some(bind) = binds.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
-        let selected = top + slot == at;
-        let value = if selected && s.menu.capture { "< press a key >".to_owned() } else { keys_text(&bind.keys) };
-        let mut spans = vec![
-            span(LABEL_AT, action_label(bind.action), if selected { Tone::Heading } else { Tone::Text }),
-            span(value_at(Page::Controls), value, Tone::Value),
-        ];
-        if bind.own {
-            spans.push(span(WHEN_AT, "yours", Tone::Later));
+/// The controller's own sound was found silent: what to look at.
+fn dualsense_silent(s: &State) -> Option<&'static str> {
+    (s.menu.usb == winmac_gpu::dualsense::UsbStatus::SilentOutput).then(|| {
+        if std::env::var("WINMAC_DUALSENSE_USB_VOLUME").as_deref() == Ok("1") {
+            "USB silent. Check controller mute, volume and headphone jack."
+        } else {
+            "USB silent. Check Temporary USB volume in the launcher."
         }
-        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
-    }
-    rows.push(rule());
-    let bind = &binds[at];
-    let mut about = vec![format!("Default: {}.", keys_text(&bind.default.to_ascii_uppercase()))];
-    about.push("On-screen button prompts show changed keys from the next start.".into());
-    for line in about.into_iter().take(ABOUT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
-    for _ in 0..EFFECT_ROWS {
-        rows.push(row(Band::Plain, Vec::new()));
-    }
-    rows.push(row(Band::Plain, vec![span(1, s.menu.note.clone().unwrap_or_default(), Tone::Later)]));
-    rows.push(rule());
-    let hints = if s.menu.capture {
-        "Press the new key or mouse button   Esc/B cancel"
-    } else {
-        "Up/Down move   Enter rebind   Backspace default   Delete unbind   Esc close"
-    };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel { columns: COLUMNS, rows });
+    })
 }
 
 #[cfg(test)]
 mod page_tests {
     use super::*;
-    use crate::settings::{Opt, options::SETTINGS, parse};
+    use crate::settings::{file, options::SETTINGS, parse};
 
-    #[test]
-    fn silent_usb_hint_fits_and_clears_on_recovery() {
-        use winmac_gpu::dualsense::UsbStatus::*;
-        let normal = dualsense_heading(Off, false);
-        for allowed in [false, true] {
-            let (hint, tone) = dualsense_heading(SilentOutput, allowed);
-            assert_eq!(tone, Tone::Later);
-            assert!(hint.is_ascii() && 1 + hint.len() < (WHEN_AT + 6) as usize);
-            assert!(hint.starts_with("USB silent"));
-            assert_eq!(hint.contains("Temporary USB volume"), !allowed);
-            for status in [Off, Trace, Muted, Multiple, Unavailable, Open, Sending] {
-                assert_eq!(dualsense_heading(status, allowed), normal);
-            }
+    fn a_state(path: std::path::PathBuf, text: &str) -> State {
+        State {
+            path,
+            file: file::File::parse(text),
+            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
+            menu: Menu::default(),
+            drawn: true,
         }
     }
 
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("winmac-{name}-{}.ini", std::process::id()))
+    }
+
+    fn option(s: &State, key: &str) -> usize {
+        s.opts.iter().position(|o| o.def.key == key).unwrap()
+    }
+
+    fn select(s: &mut State, key: &str) {
+        let o = option(s, key);
+        let tab = Tab::of(s.opts[o].def);
+        s.menu.page = tab as usize;
+        s.menu.cursor[tab as usize] = on_page(s, tab).iter().position(|&i| i == o).unwrap();
+    }
+
     #[test]
-    fn inactive_driving_keeps_saved_resistance_and_rejects_edits() {
-        let def = SETTINGS.iter().find(|o| o.key == "dualsense_resistance").unwrap();
-        let saved = parse(def, "25%").unwrap();
-        let mut s = State {
-            path: Default::default(),
-            file: file::File::parse("[dualsense]\ndualsense_resistance = 25%\n"),
-            opts: vec![Opt { def, wanted: saved }],
-            menu: Menu::default(),
-            drawn: true,
-        };
+    fn left_and_right_change_the_value_at_once_and_the_file_follows() {
+        let path = temp("values");
+        let original = "[picture]\nupscaler = spatial\n; keep this\n";
+        std::fs::write(&path, original).unwrap();
+        let mut s = a_state(path.clone(), original);
+        select(&mut s, "panel_size");
+        let o = option(&s, "panel_size");
+        let text = |s: &State| s.opts[o].wanted.map(|i| s.opts[o].def.choices[i].text);
+        assert_eq!(standing(&s.opts[o]).map(|i| s.opts[o].def.choices[i].text), Some("100%"));
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s), Some("110%"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original, "not written while the player is at it");
+        save(&mut s);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("panel_size = 110%") && saved.contains("; keep this") && saved.contains("upscaler = spatial"));
+        // To the end, and no further.
+        for _ in 0..40 {
+            act_on(&mut s, LEFT);
+        }
+        assert_eq!(text(&s), Some("50%"));
+        act_on(&mut s, RESET);
+        assert_eq!(text(&s), None);
+        // Closing writes what is left.
+        s.menu.open = true;
+        act_on(&mut s, BACK);
+        assert!(!s.menu.open && std::fs::read_to_string(&path).unwrap().contains("panel_size = default"));
+        std::fs::remove_file(path).unwrap();
+        winmac_gpu::stats::set_size(None);
+    }
+
+    #[test]
+    fn the_panels_place_comes_from_the_mouse_and_goes_back_to_the_usual() {
+        let path = temp("place");
+        std::fs::write(&path, "[picture]\n").unwrap();
+        let mut s = a_state(path.clone(), "[picture]\n");
+        let text = |s: &State, key: &str| s.opts[option(s, key)].wanted.map(|i| s.opts[option(s, key)].def.choices[i].text);
+        take_over(&mut s, sheet::Stand { size: 100, across: Some(37), down: Some(4) });
+        save(&mut s);
+        assert_eq!((text(&s, "panel_size"), text(&s, "panel_across"), text(&s, "panel_down")), (None, Some("37%"), Some("4%")));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("panel_across = 37%") && saved.contains("panel_down = 4%") && !saved.contains("panel_size"), "{saved}");
+        // By the keys in steps of 5, to the ends.
+        select(&mut s, "panel_across");
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s, "panel_across"), Some("40%"));
+        act_on(&mut s, LEFT);
+        assert_eq!(text(&s, "panel_across"), Some("35%"));
+        for _ in 0..30 {
+            act_on(&mut s, RIGHT);
+        }
+        assert_eq!(text(&s, "panel_across"), Some("100%"));
+        // The default of one is the usual place, which is both.
+        act_on(&mut s, RESET);
+        assert_eq!((text(&s, "panel_across"), text(&s, "panel_down")), (None, None));
+        save(&mut s);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("panel_across = default") && saved.contains("panel_down = default"), "{saved}");
+        assert!(write(&s).texts().contains(&"usual"));
+        select(&mut s, "panel_down");
+        act_on(&mut s, LEFT);
+        assert_eq!(text(&s, "panel_down"), Some("10%"), "from the usual place");
+        std::fs::remove_file(path).unwrap();
+        winmac_gpu::stats::set_across(None);
+        winmac_gpu::stats::set_down(None);
+    }
+
+    #[test]
+    fn enter_goes_around_and_a_switch_flips_either_way() {
+        let mut s = a_state(temp("enter"), "");
+        let o = option(&s, "scroll_zoom");
+        s.opts[o].wanted = Some(0);
+        for act in [LEFT, RIGHT, CONFIRM] {
+            let was = s.opts[o].wanted;
+            assert_eq!(Some(next(&s.opts[o], act)), was.map(|i| 1 - i));
+        }
+        let o = option(&s, "present_filter");
+        s.opts[o].wanted = Some(2);
+        assert_eq!((next(&s.opts[o], CONFIRM), next(&s.opts[o], RIGHT), next(&s.opts[o], LEFT)), (0, 2, 1));
+    }
+
+    #[test]
+    fn every_option_is_on_one_page_and_the_file_keeps_its_sections() {
+        let mut s = a_state(Default::default(), "");
         s.menu.route(true);
+        let mut all: Vec<usize> = TABS.iter().flat_map(|t| (0..s.opts.len()).filter(|&i| Tab::of(s.opts[i].def) == *t).collect::<Vec<_>>()).collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..s.opts.len()).collect::<Vec<_>>());
+        for key in SPEED.iter().chain(&STATS) {
+            assert_eq!(s.opts[option(&s, key)].def.page, Page::Picture, "{key} is in [picture] in every player's file");
+        }
+        let speed: Vec<&str> = on_page(&s, Tab::Speed).iter().map(|&i| s.opts[i].def.key).collect();
+        assert_eq!(speed, SPEED);
+        assert_eq!(on_page(&s, Tab::Stats).len(), STATS.len());
+    }
+
+    #[test]
+    fn a_page_is_left_when_its_controller_goes() {
+        let mut s = a_state(Default::default(), "");
+        assert!(!s.menu.pages().contains(&(Tab::Gamepad as usize)));
         act_on(&mut s, PREV_PAGE);
-        assert!(inactive(def.target));
+        assert_eq!(s.menu.tab(), Tab::Stats);
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.tab(), Tab::Keys);
+        s.menu.route(true);
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.tab(), Tab::Gamepad);
+        s.menu.route(false);
+        assert_eq!(s.menu.tab(), Tab::Speed);
+        for _ in 0..s.menu.pages().len() {
+            act_on(&mut s, NEXT_PAGE);
+        }
+        assert_eq!(s.menu.tab(), Tab::Speed);
+    }
+
+    #[test]
+    fn inactive_driving_keeps_saved_resistance_and_rejects_changes() {
+        let mut s = a_state(Default::default(), "[dualsense]\ndualsense_resistance = 25%\n");
+        let o = option(&s, "dualsense_resistance");
+        let saved = parse(s.opts[o].def, "25%").unwrap();
+        s.opts[o].wanted = saved;
+        s.menu.route(true);
+        select(&mut s, "dualsense_resistance");
+        assert!(inactive(s.opts[o].def.target));
         assert!(!inactive(Target::DualSense(winmac_gpu::dualsense::Control::Grip)));
-        act_on(&mut s, CONFIRM);
-        assert!(s.menu.edit.is_none());
-        assert_eq!(s.opts[0].wanted, saved);
-        let help = super::super::ours_status(def.target);
-        assert!(help.contains("Adaptive triggers for driving"));
-        assert!(wrap(&help, (COLUMNS - 2) as usize).len() <= EFFECT_ROWS);
+        for act in [CONFIRM, LEFT, RIGHT, RESET] {
+            act_on(&mut s, act);
+            assert_eq!(s.opts[o].wanted, saved);
+        }
+        assert!(write(&s).texts().contains(&"off in the launcher"));
     }
 
     #[test]
@@ -807,115 +1175,21 @@ mod page_tests {
     }
 
     #[test]
-    fn dualsense_tab_disconnect_cancels_edits_and_keeps_other_settings() {
-        let path = std::env::temp_dir().join(format!("winmac-pad-{}.ini", std::process::id()));
-        let original = "[picture]\nupscaler = spatial\n; keep this\n[controls]\nmouse_speed = 1x\n";
-        let mut s = State {
-            path: path.clone(),
-            file: file::File::parse(original),
-            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
-            menu: Menu::default(),
-            drawn: true,
-        };
-        s.opts.push(Opt { def: &super::super::options::TEST_SPEAKER, wanted: None });
-        let scanner = s.opts.iter().find(|o| o.def.key == "dualsense_scanner").unwrap().def;
+    fn every_choice_reads_back_from_the_file() {
+        for def in SETTINGS {
+            for (index, c) in def.choices.iter().enumerate() {
+                assert_eq!(parse(def, c.text), Some(Some(index)), "{} {}", def.key, c.text);
+            }
+            assert_eq!(parse(def, "default"), Some(None));
+            assert_eq!(parse(def, "999"), None);
+        }
+        let scanner = SETTINGS.iter().find(|s| s.key == "dualsense_scanner").unwrap();
         assert_eq!(parse(scanner, "on"), parse(scanner, "Dispatch"));
-        assert_eq!(parse(scanner, "Environmental radio"), Some(Some(2)));
-        assert_eq!(parse(scanner, "Automatic"), Some(Some(3)));
-        assert_eq!(s.menu.pages(), &[Some(Page::Picture), Some(Page::Hdr), Some(Page::Controls), None]);
-        act_on(&mut s, PREV_PAGE);
-        assert_eq!(s.menu.page, KEYS_PAGE);
-        show(&s);
-        act_on(&mut s, DOWN);
-        assert!(s.menu.top[KEYS_PAGE] > 0);
-        act_on(&mut s, NEXT_PAGE);
-        assert_eq!(s.menu.page, 0);
-        s.menu.route(true);
-        act_on(&mut s, PREV_PAGE);
-        assert_eq!(s.menu.pages()[s.menu.page], Some(Page::DualSense));
-        let list = on_page(&s, s.menu.page);
-        assert_eq!(list.len(), 11);
-        #[cfg(windows)]
-        let list = {
-            use winmac_gpu::dualsense::{Control, Observer, ask, limiter_enabled};
-            ask(Control::Limiter, Some(1));
-            assert!(!limiter_enabled()); // a saved preference cannot install the hook
-            Observer::Limiter.installed();
-            assert!(limiter_enabled());
-            ask(Control::Limiter, Some(0));
-            assert!(!limiter_enabled());
-            ask(Control::Limiter, None);
-            let with_limiter = on_page(&s, s.menu.page);
-            assert_eq!(with_limiter.len(), 12);
-            assert!(with_limiter.iter().any(|&i| s.opts[i].def.key == "dualsense_speed_limiter"));
-            Observer::Speaker.installed();
-            let all = on_page(&s, s.menu.page);
-            assert_eq!(all.len(), 16);
-            assert!(all.iter().any(|&i| s.opts[i].def.key == "dualsense_controller_speaker"));
-            ask(Control::Speaker, Some(1));
-            ask(Control::Scanner, Some(0));
-            act_on(&mut s, UP);
-            assert_eq!(s.menu.top[s.menu.page], all.len() - VISIBLE);
-            act_on(&mut s, CONFIRM);
-            assert!(s.menu.edit.is_none());
-            assert_eq!(s.file.text(), original);
-            ask(Control::Speaker, None);
-            ask(Control::Scanner, None);
-            act_on(&mut s, DOWN);
-            assert!(all.iter().any(|&i| s.opts[i].def.key == "dualsense_scanner"));
-            all
-        };
-        for &i in &list {
-            let opt = &s.opts[i];
-            assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
-            for (index, c) in opt.def.choices.iter().enumerate() {
-                assert_eq!(parse(opt.def, c.text), Some(Some(index)));
-            }
-            assert_eq!(parse(opt.def, "default"), Some(None));
-            assert_eq!(parse(opt.def, "999"), None);
-        }
-        act_on(&mut s, DOWN); // soft vibration boost
-        for action in [CONFIRM, RIGHT, RIGHT, CONFIRM] {
-            act_on(&mut s, action);
-        }
-        let saved = std::fs::read_to_string(&path).unwrap();
-        assert!(saved.starts_with(original));
-        assert!(saved.contains("[dualsense]\ndualsense_boost = light"));
-        let file = file::File::parse(&saved);
-        let value = file.entries().find(|e| e.key == "dualsense_boost").unwrap().value;
-        assert_eq!(parse(s.opts[list[1]].def, value), Some(Some(1)));
-        for cycle in 0..128 {
-            if cycle != 0 {
-                s.menu.route(true);
-                act_on(&mut s, PREV_PAGE);
-            }
-            act_on(&mut s, CONFIRM);
-            act_on(&mut s, RIGHT);
-            assert!(s.menu.edit.is_some());
-            s.menu.route(false);
-            assert_eq!(s.menu.page, 0);
-            assert!(s.menu.edit.is_none());
-        }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
-        s.menu.route(true);
-        for action in [PREV_PAGE, CONFIRM, LEFT, LEFT, CONFIRM] {
-            act_on(&mut s, action);
-        }
-        let reset = std::fs::read_to_string(&path).unwrap();
-        assert!(reset.contains("dualsense_boost = default"));
-        assert_eq!(reset.matches("[dualsense]").count(), 1);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn f10_returns_gameplay_on_the_poll_after_close() {
-        let mut s = State {
-            path: std::path::PathBuf::new(),
-            file: file::File::parse(""),
-            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
-            menu: Menu::default(),
-            drawn: true,
-        };
+        let mut s = a_state(temp("close"), "");
         for native in [false, true] {
             for close in [BACK, TOGGLE] {
                 assert!(poll(&mut s, TOGGLE, native));
@@ -930,68 +1204,87 @@ mod page_tests {
     }
 
     #[test]
-    fn hdr_rows_show_only_with_hdr_and_their_words_fit() {
+    fn hdr_rows_show_only_with_hdr() {
         // No HDR10 output in a test: the page offers to turn it on from the next start, and nothing else.
-        let s = State {
-            path: std::path::PathBuf::new(),
-            file: file::File::parse(""),
-            opts: SETTINGS.iter().map(|def| Opt { def, wanted: None }).collect(),
-            menu: Menu::default(),
-            drawn: true,
-        };
-        let hdr = |def: &crate::settings::Setting| matches!(def.target, crate::settings::Target::Hdr(_));
-        assert!(on_page(&s, 0).iter().all(|&i| !hdr(s.opts[i].def)));
-        let shown: Vec<_> = on_page(&s, 1).iter().map(|&i| s.opts[i].def).collect();
+        let mut s = a_state(Default::default(), "");
+        let shown: Vec<_> = on_page(&s, Tab::Hdr).iter().map(|&i| s.opts[i].def).collect();
         assert_eq!(shown.iter().map(|def| def.key).collect::<Vec<_>>(), ["hdr"]);
         assert_eq!(when_of(shown[0]), When::NextLaunch);
-        let rows: Vec<_> = SETTINGS.iter().filter(|def| hdr(def)).collect();
-        assert_eq!(rows.len(), 11);
-        assert!(1 + HDR_HEADING.len() < (WHEN_AT + 6) as usize, "the count stands right of the heading");
-        for def in rows {
-            assert!(wrap(def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS, "{}", def.about);
-            for (index, c) in def.choices.iter().enumerate() {
-                assert_eq!(parse(def, c.text), Some(Some(index)));
-            }
+        s.menu.page = Tab::Hdr as usize;
+        assert!(write(&s).texts().contains(&"next start"));
+    }
+
+    /// For tools/macos/tests/sheet.sh, which draws them: `WINMAC_SHEET_OUT=<folder>`.
+    #[test]
+    fn sheets_to_draw() {
+        let Some(folder) = std::env::var_os("WINMAC_SHEET_OUT").map(std::path::PathBuf::from) else { return };
+        let mut s = a_state(Default::default(), "");
+        s.opts.push(Opt { def: &super::super::options::TEST_SPEAKER, wanted: None });
+        s.menu.route(true);
+        for (key, pick) in [("frame_generation", 2), ("frame_generation_target", 1), ("depth_of_field", 0)] {
+            let o = option(&s, key);
+            s.opts[o].wanted = Some(pick);
+        }
+        s.menu.judged = Judged::Done { before: 25.1, after: 23.6 };
+        for page in s.menu.pages() {
+            s.menu.page = page;
+            s.menu.cursor[page] = 2;
+            let sheet = write(&s);
+            std::fs::write(folder.join(format!("menu-{}.{}x{}.sheet", TABS[page].name(), sheet.width, sheet.height)), sheet.bytes()).unwrap();
         }
     }
 
     #[test]
-    fn labels_and_edit_values_fit_on_every_page() {
+    fn a_change_is_judged_by_the_frames_after_it() {
+        let mut menu = Menu::default();
+        let since = Instant::now();
+        menu.judged = Judged::Measuring { before: 25.0, since };
+        judge(&mut menu, since + JUDGED_BY, Some(24.0));
+        assert!(matches!(menu.judged, Judged::Measuring { .. }), "some of those frames came before the change had settled");
+        judge(&mut menu, since + SETTLES + JUDGED_BY, None);
+        assert!(matches!(menu.judged, Judged::Measuring { .. }));
+        judge(&mut menu, since + SETTLES + JUDGED_BY, Some(23.5));
+        assert_eq!(menu.judged, Judged::Done { before: 25.0, after: 23.5 });
+    }
+
+    #[test]
+    fn words_and_values_fit_on_every_page() {
         for def in SETTINGS.iter().chain([&super::super::options::TEST_SPEAKER]) {
-            let at = value_at(def.page);
-            assert!(def.label.len() < (at - LABEL_AT) as usize, "{}", def.label);
-            let opt = Opt { def, wanted: None };
+            // Two lines of 540 points.
+            assert!(sheet::width(about(def), 14.0) < 2.0 * (W - 40.0) * 0.94, "{}: {}", def.key, about(def));
+            let later = if def.when == When::NextLaunch { 80.0 } else { 0.0 };
             for pick in std::iter::once(None).chain((0..def.choices.len()).map(Some)) {
-                let value = opt.text(pick);
-                assert!(value.len() + 4 < (WHEN_AT - at) as usize, "{}: {value}", def.label);
+                let mut out = Sheet::new(W, 100.0, sheet::ground(94));
+                let left = value(&mut out, 50.0, &control(&Opt { def, wanted: pick })) - later;
+                assert!(sheet::width(def.label, 15.0) * 1.05 < left - LEFT_EDGE - 12.0, "{}", def.label);
+            }
+            if let Some((speed, look)) = effect(def.key) {
+                let line = format!("Speed: {speed}   Picture: {look}     Works at the next start");
+                assert!(sheet::width(&line, 13.0) < W - 40.0, "{}", def.key);
             }
         }
-    }
-
-    #[test]
-    fn every_page_has_its_tab_and_its_slots() {
-        let menu = Menu::default();
-        assert_eq!(menu.cursor.len(), ALL_PAGES);
-        assert_eq!(menu.top.len(), ALL_PAGES);
-        for page in 0..ALL_PAGES {
-            let tabs = tabs(&PAGES, page);
-            assert_eq!(tabs.len(), ALL_PAGES);
-            // The bracketed tab is the page shown, by its own name.
-            let (_, text, on) = &tabs[page];
-            assert!(*on && text.contains(page_name(page)), "page {page}: {text}");
-            assert_eq!(tabs.iter().filter(|t| t.2).count(), 1);
-            // The row fits the panel, after "Settings".
-            let (at, text, _) = tabs.last().unwrap();
-            assert!(at + text.len() as u16 <= COLUMNS && tabs[0].0 > 10);
+        assert!(sheet::width(DONT_TOUCH, 11.0) < W - 40.0);
+        for (key, what) in KEY_LINES.iter().chain(XBOX_KEYS) {
+            assert!(sheet::width(key, 13.0) + 24.0 + sheet::width(what, 15.0) < RIGHT_EDGE - LEFT_EDGE - 12.0, "{key}");
         }
     }
 
     #[test]
-    fn the_keys_page_fits_the_panel() {
-        assert!(DONT_TOUCH.len() + 1 <= COLUMNS as usize);
-        for (key, what) in KEY_LINES.iter().chain(XBOX_KEYS) {
-            assert!(LABEL_AT as usize + key.len() < KEY_WHAT_AT as usize, "{key}");
-            assert!(KEY_WHAT_AT as usize + what.len() <= COLUMNS as usize, "{what}");
+    fn every_page_can_be_written_and_the_cursor_stays_in_view() {
+        let mut s = a_state(Default::default(), "");
+        s.opts.push(Opt { def: &super::super::options::TEST_SPEAKER, wanted: None });
+        for dualsense in [false, true] {
+            s.menu.route(dualsense);
+            for page in s.menu.pages() {
+                s.menu.page = page;
+                for act in std::iter::repeat_n(DOWN, rows(&s) + 1).chain(std::iter::repeat_n(UP, 3)) {
+                    act_on(&mut s, act);
+                    let (at, top) = (s.menu.cursor[page], s.menu.top[page]);
+                    assert!(top <= at && at < top + VISIBLE, "{}: row {at} of a list from {top}", TABS[page].name());
+                    let sheet = write(&s);
+                    assert!(sheet.height <= 640.0 && sheet.texts().contains(&TABS[page].name()));
+                }
+            }
         }
     }
 }

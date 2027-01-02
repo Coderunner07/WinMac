@@ -29,14 +29,15 @@ struct WinMacApp: App {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case play = "Play", settings = "Settings", controls = "Controls", configs = "Configs", benchmarks = "Benchmarks"
+    case play = "Play", tune = "Tuning guide", settings = "Settings", controls = "Controls", configs = "Configs", benchmarks = "Benchmarks"
     case setup = "Setup", switches = "All switches", log = "Log", help = "Help"
     var id: String { rawValue }
-    static let main: [Page] = [.play, .settings, .controls, .configs, .benchmarks]
+    static let main: [Page] = [.play, .tune, .settings, .controls, .configs, .benchmarks]
     static let tools: [Page] = [.setup, .switches, .log, .help]
     var icon: String {
         switch self {
         case .play: "play.fill"
+        case .tune: "dial.medium"
         case .settings: "slider.horizontal.3"
         case .controls: "gamecontroller"
         case .configs: "square.grid.2x2"
@@ -49,6 +50,7 @@ enum Page: String, CaseIterable, Identifiable {
     }
     var subtitle: String {
         switch self {
+        case .tune: "A few settings that matter most, in the order to try them"
         case .settings: "Saved as you change them. Used the next time you play."
         case .configs: "Settings that players share"
         case .switches: "For testing and fine tuning. Most players only need Settings."
@@ -75,7 +77,7 @@ struct Launcher: View {
                 .navigationTitle((page ?? .play).rawValue)
                 .navigationSubtitle((page ?? .play).subtitle)
                 .toolbar {
-                    if [.play, .settings, .controls, .switches].contains(page) {
+                    if [.play, .tune, .settings, .controls, .switches].contains(page) {
                         ToolbarItem {
                             Button("Reset all") { reset = true }.help("Put every launch option back to its default")
                         }
@@ -108,6 +110,9 @@ struct Launcher: View {
             Section("This Mac") { ForEach(Page.tools, id: \.self) { item($0) } }
             Section("WinMac") {
                 link("Community", "person.2", "https://fluxer.gg/z1ZmC3sG")
+                Link(destination: URL(string: "https://buymeacoffee.com/sahib453")!) {
+                    Label { Text("Support") } icon: { Image(systemName: "heart.fill").foregroundStyle(heartRed) }
+                }.buttonStyle(.plain).help("Opens Buy Me a Coffee in your browser")
             }
         }
         .listStyle(.sidebar)
@@ -145,6 +150,7 @@ struct Launcher: View {
     @ViewBuilder private var detail: some View {
         switch page ?? .play {
         case .play: PlayPage(s: s) { page = $0 }
+        case .tune: TunePage(s: s) { page = $0 }
         case .settings: SettingsPage(s: s, open: { page = $0 }, selection: $option)
         case .controls:
             PageBody {
@@ -218,7 +224,7 @@ struct Launcher: View {
             SetupSteps(s: s) { page = $0 }
             // First the one engine that every player needs.
             if !s.needsSetup || s.settings.wineArm64 {
-                Heading("Optional parts")
+                Heading("Recommended and optional parts")
                 SetupGuide(s: s, part: .extras) { page = .log }
             }
             Heading("Files")
@@ -248,6 +254,38 @@ struct Launcher: View {
                      : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            Heading("Shader cache")
+            Panel {
+                let legacyCache = s.settings.cacheDir.isEmpty ? s.settings.extra["WINMAC_CACHE_DIR"] : nil
+                let display = !s.settings.cacheDir.isEmpty ? s.settings.cacheDir : (legacyCache ?? "Default (Wine prefix)")
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Shader cache folder").bold()
+                        Text(display)
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            .help(display)
+                    }
+                    Spacer()
+                    if let cacheURL = s.cacheFolderURL {
+                        Button("Show in Finder") { NSWorkspace.shared.open(cacheURL) }
+                    }
+                    if !s.settings.cacheDir.isEmpty || legacyCache != nil {
+                        Button("Use default") {
+                            s.settings.cacheDir = ""
+                            s.settings.extra["WINMAC_CACHE_DIR"] = nil
+                        }.disabled(s.running)
+                    }
+                    Button("Change…") { s.chooseCacheFolder() }.disabled(s.running)
+                }
+                if let issue = s.settings.cacheProblem(root: root, savesFolder: s.activeSavesFolder) {
+                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
+                }
+                Text(
+                    "Optional. Keep the cache outside the WinMac folder and separate from your saves folder. "
+                    + "Stores translated shaders, pipelines and Metal caches; both Rosetta 2 and Native ARM64 Wine can share one folder."
+                )
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -270,13 +308,17 @@ struct Launcher: View {
             } else {
                 Heading("Next launch from the WinMac folder")
                 Panel {
+                    let cacheIssue = s.settings.cacheProblem(root: root, savesFolder: s.activeSavesFolder)
                     Text(s.settings.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    if let cacheIssue {
+                        Label(cacheIssue, systemImage: "exclamationmark.triangle").foregroundStyle(warning)
+                    }
                     Button(copied ? "Copied" : "Copy command") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(s.settings.command, forType: .string)
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
-                    }.disabled(s.settings.exe.isEmpty)
+                    }.disabled(s.settings.exe.isEmpty || cacheIssue != nil)
                 }
             }
         }
@@ -294,10 +336,11 @@ struct Launcher: View {
             Panel {
                 Text("**The window stays black.** Look at Setup for missing parts, then turn off Retina resolution under Settings → Picture.").wraps()
                 Text("**The game stops.** Turn on “Keep a log of each session” under Settings → Game, and play again. The log says more.").wraps()
-                Text("**It runs slowly.** Choose a calmer goal on Play, or lower Render quality under Settings → Picture.").wraps()
+                Text("**It runs slowly.** Open the tuning guide: it lists what to change first.").wraps()
                 HStack {
+                    Button("Open the tuning guide") { page = .tune }
                     Button("Mac guide") { openFile("docs/macos.md") }
-                    Button("Tuning guide") { openFile("docs/tuning.md") }
+                    Button("All about tuning") { openFile("docs/tuning.md") }
                     Button("Open the log") { page = .log }
                 }
             }

@@ -210,6 +210,13 @@ impl Latch {
     }
 }
 
+/// How often the title's window got the focus back. What a key switched on for the moment ends with it.
+static RETURNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn returns() -> u32 {
+    RETURNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Keys held across a focus change; see the module notes.
 #[cfg(any(windows, test))]
 #[derive(Debug, Default)]
@@ -217,6 +224,8 @@ pub(super) struct Refocus {
     /// `None` until the environment was read.
     on: Option<bool>,
     focused: bool,
+    /// The focus at the last look, whatever the switch says.
+    seen: bool,
     /// Down when the focus came back, and not seen up since.
     ignored: Vec<u8>,
 }
@@ -226,6 +235,10 @@ impl Refocus {
     /// Takes out of `held` (virtual keys the host reports down while
     /// `focused`, none without it) the keys held across a focus change.
     pub(super) fn filter(&mut self, focused: bool, held: &mut Vec<u8>) {
+        let before = std::mem::replace(&mut self.seen, focused);
+        if focused && !before {
+            RETURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let on = *self.on.get_or_insert_with(|| {
             let on = std::env::var("WINMAC_INPUT_REFOCUS")
                 .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
@@ -1230,8 +1243,10 @@ mod tests {
             refocus.filter(focused, &mut held);
             held
         };
+        let before = returns();
         assert_eq!(keys(true, vec![]), [0u8; 0]);
         assert_eq!(keys(true, vec![b'W']), [b'W']);
+        assert!(returns() > before, "the first time in front counts");
         // Away: nothing; back with Wine still holding W (its release went
         // to another app) and Cmd (0x5B).
         assert_eq!(keys(false, vec![]), [0u8; 0]);

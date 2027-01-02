@@ -112,7 +112,7 @@ pub(super) fn values(setting: &Setting) -> String {
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()
-        .map(|c| c.text.parse::<i64>().ok().filter(|&n| n as f64 == c.value))
+        .map(|c| c.text.trim_end_matches('%').parse::<i64>().ok().filter(|&n| n as f64 == c.value))
         .collect();
     let consecutive = numbers.len() > 4
         && numbers.iter().all(Option::is_some)

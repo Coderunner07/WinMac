@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// The switches a toggle may name, and `none`, which flips sides and
 /// changes nothing (the A/A check).
-pub(crate) const SWITCHES: [&str; 20] = [
+pub(crate) const SWITCHES: [&str; 21] = [
     "WINMAC_SYNC_EPOCH",
     "WINMAC_FLUSH_OVERLAPPING",
     "WINMAC_COPY_BACK_SPLIT",
@@ -53,6 +53,7 @@ pub(crate) const SWITCHES: [&str; 20] = [
     "WINMAC_COPY_ORDER",
     "WINMAC_WIDENED_IN_PLACE",
     "WINMAC_RAY_SKIP",
+    "WINMAC_METAL_DEPTH_COPY",
     NOTHING,
 ];
 
@@ -352,6 +353,55 @@ pub(crate) fn take_flip() -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn on() -> bool {
     toggle().is_some()
+}
+
+/// Frames after a flip whose GPU time is not counted: work of the side before is still on the GPU.
+const SETTLE: u32 = 10;
+
+/// What the GPU did while one side ran: its frames, the GPU's busy time and the wall time.
+#[derive(Default)]
+struct Block {
+    left: u32,
+    frames: u32,
+    gpu_ns: u64,
+    since: Option<std::time::Instant>,
+}
+
+/// The Metal path's frames by side: `gpu_ns` is the GPU's busy time of the command buffers that finished since the last
+/// call. At each flip one line says what the side before took a frame, its first [`SETTLE`] frames left out.
+pub(crate) fn gpu_frame(gpu_ns: u64) {
+    static BLOCK: Mutex<(Option<bool>, Block)> = Mutex::new((None, Block { left: 0, frames: 0, gpu_ns: 0, since: None }));
+    if toggle().is_none() || REFUSED_NOW.load(Relaxed) {
+        return;
+    }
+    let now = side();
+    let mut guard = BLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, block) = &mut *guard;
+    if *at != Some(now) {
+        if let (Some(b), Some(since)) = (*at, block.since)
+            && block.frames != 0
+        {
+            let frames = f64::from(block.frames);
+            tracing::info!(
+                side = if b { "B" } else { "A" },
+                frames = block.frames,
+                gpu_ms = format_args!("{:.3}", block.gpu_ns as f64 / 1e6 / frames),
+                frame_ms = format_args!("{:.3}", since.elapsed().as_secs_f64() * 1e3 / frames),
+                "WINMAC_AB: a side's GPU time a frame"
+            );
+        }
+        *at = Some(now);
+        *block = Block { left: SETTLE, ..Block::default() };
+    }
+    if block.left != 0 {
+        block.left -= 1;
+        if block.left == 0 {
+            block.since = Some(std::time::Instant::now());
+        }
+        return;
+    }
+    block.frames += 1;
+    block.gpu_ns += gpu_ns;
 }
 
 /// At the present of `frame`, after what ran is finished: the frame's

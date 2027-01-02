@@ -48,6 +48,7 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+pub mod anti_lag;
 // mac (`WINMAC_METAL_RT`): the title's calls into its ray-tracing structure builder, observed.
 #[cfg(windows)]
 pub mod bvh;
@@ -58,6 +59,15 @@ mod caption;
 // mac: `WINMAC_CHARACTER_GRAPH`, off by default. Plain std, so its tests run everywhere.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod character_graph;
+// mac: `WINMAC_CLOUD_MOTION`, off by default. The search for the program and the switch's rule; tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cloud_motion;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cloud_program;
+
+// mac: `WINMAC_GRID_CORNERS`, off by default. Plain std but for a signature it reads, so its tests run everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+mod grid_corners;
 
 /// The game window's base caption: the version, and the Git revision that `tools/macos/winmac.sh` passes in
 /// `WINMAC_REVISION`. Read at run time, not built in: a built-in revision made every commit rebuild and relink
@@ -197,6 +207,7 @@ pub mod mips;
 // mac: the settings menu's panel and what it changes while the title runs; plain std, so their tests run everywhere.
 pub mod live;
 pub mod advisor;
+pub mod stats;
 pub mod stall;
 pub mod overlay;
 
@@ -225,6 +236,9 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, target_os = "macos", test))]
 mod ray_skip;
+// Plain std, so its tests run everywhere.
+#[cfg(any(windows, target_os = "macos", test))]
+mod rt_throttle;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod wind_steps;
@@ -551,7 +565,7 @@ pub use native_metal::{
 };
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, own_write, rosetta,
     stores_need_patching, title_memory_aliased, wine_darwin,
     title_memory_aliased_many, title_memory_remapped, title_memory_written_pages, writing as kernel_will_write,
 };
@@ -602,6 +616,18 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
 /// Whether `[at, at + len)` is mapped and writable, without Wine's memory lock; `None`: Wine must be asked.
 pub fn memory_writable(at: usize, len: usize) -> Option<bool> {
     metal::bridge::memory_writable(at, len)
+}
+
+/// `WINMAC_INPUT_FRESH=1`: the controllers are read when the title is about to look, and not only every 8 ms, so what it
+/// sees is younger. Not set: while anti-lag is on.
+pub fn input_fresh() -> bool {
+    static SAID: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let said = SAID.get_or_init(|| match std::env::var("WINMAC_INPUT_FRESH").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    said.unwrap_or_else(anti_lag::on)
 }
 
 #[cfg(test)]

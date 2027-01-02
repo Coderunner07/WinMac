@@ -23,6 +23,8 @@ present_src = extract("static NSString *const PRESENT_SOURCE =", '    "}\\n";')
 char_code = extract("static uint8_t hud_char_code(char ch)", "\n}\n")
 thermal_helpers = extract("static const char *hud_thermal_name(int level)", "\n// The counter of a real frame.", include_end=False)
 
+shown = extract("enum { FG_SHOWN_TS", "\n// The pipeline queue as the PE side", include_end=False)
+
 with open(sys.argv[2], "w", encoding="utf-8") as out:
     out.write("#import <Foundation/Foundation.h>\n")
     out.write("#import <Metal/Metal.h>\n")
@@ -32,6 +34,7 @@ with open(sys.argv[2], "w", encoding="utf-8") as out:
     out.write(present_src + "\n\n")
     out.write(char_code + "\n\n")
     out.write(thermal_helpers + "\n")
+    out.write("#include <stdint.h>\ntypedef uint64_t u64;\nstatic u64 clock_ns;\nstatic u64 now_ns(void) { return clock_ns; }\n" + shown + "\n")
 PYEOF
 
 cat > "$TMP/test_hud.m" <<'OBJC'
@@ -53,6 +56,16 @@ int main(void)
         check(hud_char_code('E') == 43, "hud_char_code('E') == 43");
         check(hud_char_code('A') == 23, "hud_char_code('A') == 23");
         check(hud_char_code('T') == 32, "hud_char_code('T') == 32");
+
+        // The rate shown with frame generation: 90 rendered a second and a target of 60 leaves every third out; 30 and 60 adds
+        // one to each; with nothing made it is not a rate of its own.
+        clock_ns = 1000000000;
+        for (int i = 0; i < 45; i++) { clock_ns += 11111111; if (i % 3 == 2) fg_note_left_out(); }
+        check(fg_shown_rate(1000000000, clock_ns, 45) > 59 && fg_shown_rate(1000000000, clock_ns, 45) < 61, "60 shown from 90");
+        u64 from = clock_ns;
+        for (int i = 0; i < 15; i++) { clock_ns += 33333333; fg_note_shown(); }
+        check(fg_shown_rate(from, clock_ns, 15) > 59 && fg_shown_rate(from, clock_ns, 15) < 61, "60 shown from 30");
+        check(fg_shown_rate(clock_ns, clock_ns + 500000000, 30) < 0, "idle");
 
         // 2. Verify thermal level names
         check(strcmp(hud_thermal_name(0), "nominal") == 0, "thermal 0 == nominal");

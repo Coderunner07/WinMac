@@ -70,9 +70,21 @@ __attribute__((visibility("default"))) int step_init(id<MTLDevice> d)
 #ifdef FLOW_DIV
     if (fg_flow_div() != FLOW_DIV) return 0; // read once, at the first question: asked while this one's value is set
 #endif
+#ifdef FG_FLOW_HAS_LUMA_REUSE
+    (void)fg_flow_luma_reuse_on(); // read once while this library's env var is set
+#endif
     return fg_project_compile(d) && fg_settle_pso;
 }
+__attribute__((visibility("default"))) u64 step_reuse_hits(void)
+{
+#ifdef FG_FLOW_HAS_LUMA_REUSE
+    return fg_flow_luma_reuse_hits;
+#else
+    return 0;
+#endif
+}
 // t: current, previous, with its HUD, made, depth, motion, the HUD's cover (nil: not apart). GPU ms, or -1.
+static u64 step_frame;
 __attribute__((visibility("default"))) double step_make(const id<MTLTexture> __strong *t, float fov, int reset)
 {
     __block double ms = -1;
@@ -81,6 +93,9 @@ __attribute__((visibility("default"))) double step_make(const id<MTLTexture> __s
     [pool reset];
     [cb beginCommandBufferWithAllocator:pool];
     fg_scene_cover = t[6];
+#ifdef FG_FLOW_HAS_LUMA_REUSE
+    fg_flow_begin_frame(++step_frame, 0, 0);
+#endif
     BOOL ok = fg_project_encode_mtl4(cb, table, numbers, &used, t[0], t[1], t[2], t[3], t[4], t[5], 1.0f, 1.0f, fov, YES, reset, [NSMutableArray new], YES, t[6] != nil);
     [cb endCommandBuffer];
     if (!ok) return -1;
@@ -102,7 +117,7 @@ cat > "$root/same.m" <<'HOST'
 enum { W = 2304, H = 1440, IW = 1552, IH = 970, N = W * H, M = IW * IH, MOST = 8 };
 #define FOV 50.0f
 static id<MTLDevice> device;
-static struct { const char *name; int (*init)(id<MTLDevice>); void (*keep)(id<MTLTexture>); double (*make)(const id<MTLTexture> __strong *, float, int); } way[MOST];
+static struct { const char *name; int (*init)(id<MTLDevice>); void (*keep)(id<MTLTexture>); double (*make)(const id<MTLTexture> __strong *, float, int); uint64_t (*reuse_hits)(void); } way[MOST];
 static int ways;
 static uint32_t hash(int x, int y) { uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return h ^ (h >> 16); }
 static float noise(float x, float y)
@@ -254,13 +269,15 @@ int main(int argc, char **argv)
         if (!device || ![device supportsFamily:(MTLGPUFamily)1009]) { puts("fg-settle-same: not Apple family 9 or 10, nothing compared"); return 0; }
         for (int i = 1; i + 1 < argc; i += 2, ways++) { // name library
             if (!strcmp(argv[i], "quarter")) setenv("WINMAC_METALFX_FG_FLOW_DIV", "4", 1); else unsetenv("WINMAC_METALFX_FG_FLOW_DIV");
+            if (!strcmp(argv[i], "reuse")) setenv("WINMAC_METALFX_FG_LUMA_REUSE", "1", 1); else unsetenv("WINMAC_METALFX_FG_LUMA_REUSE");
             void *l = dlopen(argv[i + 1], RTLD_NOW | RTLD_LOCAL);
             if (!l) { fprintf(stderr, "%s\n", dlerror()); return 1; }
             way[ways].name = argv[i];
-            *(void **)&way[ways].init = dlsym(l, "step_init"); *(void **)&way[ways].keep = dlsym(l, "step_keep"); *(void **)&way[ways].make = dlsym(l, "step_make");
+            *(void **)&way[ways].init = dlsym(l, "step_init"); *(void **)&way[ways].keep = dlsym(l, "step_keep"); *(void **)&way[ways].make = dlsym(l, "step_make"); *(void **)&way[ways].reuse_hits = dlsym(l, "step_reuse_hits");
             if (!way[ways].init(device)) { fprintf(stderr, "%s: not ready\n", argv[i]); return 1; }
         }
         unsetenv("WINMAC_METALFX_FG_FLOW_DIV");
+        unsetenv("WINMAC_METALFX_FG_LUMA_REUSE");
         got[0] = malloc(N * 4); got[1] = malloc(N * 4);
         BOOL same = YES;
         float *z = malloc(M * 4), *m = malloc(M * 8), *see = malloc(N * 12);
@@ -314,9 +331,15 @@ int main(int argc, char **argv)
 #ifdef MORE
         same &= more();
 #endif
-        for (int i = 1; i < ways; i++)
+        for (int i = 1; i < ways; i++) {
             printf("%s against %s: %ld pictures, %ld of %.0f million pixels differ (%ld in the worst picture), by %ld of 255 at most, %.5f %% of full scale on average over all pixels\n",
                    way[i].name, way[0].name, pictures[i], differ[i], pictures[i] * (double)N / 1e6, most[i], worst[i], 100 * off[i] / ((double)pictures[i] * N));
+            if (!strcmp(way[i].name, "reuse") && way[i].reuse_hits) {
+                uint64_t hits = way[i].reuse_hits();
+                printf("reuse: %llu consecutive frames reused previous luma pyramid\n", (unsigned long long)hits);
+                if (!hits) { puts("fg-settle-same: reuse never triggered"); same = NO; }
+            }
+        }
         if (!same) { puts("fg-settle-same: NOT the same picture"); return 1; }
         puts("fg-settle-same: the same picture, byte for byte");
     }
@@ -332,7 +355,8 @@ lib() { # tree, library, more flags
 }
 lib "$root/old" "$root/old.dylib"
 lib "$root/new" "$root/new.dylib" -DFLOW_DIV=2
+lib "$root/new" "$root/reuse.dylib" -DFLOW_DIV=2
 lib "$root/new" "$root/quarter.dylib" -DFLOW_DIV=4
 # FG_SETTLE_MORE: a file with a function `more` that compares pictures of your own as well (recordings of a game stay out of here).
 clang $flags ${FG_SETTLE_MORE:+-DMORE="\"$FG_SETTLE_MORE\""} "$root/same.m" -o "$root/same"
-WINMAC_METALFX_FG_SETTLE=1 "$root/same" commit "$root/old.dylib" here "$root/new.dylib" quarter "$root/quarter.dylib"
+WINMAC_METALFX_FG_SETTLE=1 "$root/same" commit "$root/old.dylib" here "$root/new.dylib" reuse "$root/reuse.dylib" quarter "$root/quarter.dylib"

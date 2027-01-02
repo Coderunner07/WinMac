@@ -97,7 +97,38 @@ seed_cache_from_rosetta() {
   fi
 }
 
+# A Wine prefix for the translator (CrossArch or FEX), with SDL controller input.
+configure_prefix() {
+  local pfx="$1" emulator="$2"
+  WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1 \
+    || die "native ARM64 wine.app failed to start (macOS AMFI rejects mismatched signing cert/provisioning profile; re-run with WINMAC_REBUILD_WINE=1)"
+  mkdir -p "$pfx"
+  local wine_env=(
+    WINEPREFIX="$pfx"
+    WINEDEBUG=-all
+    WINEMSYNC=1
+    LMISXH_AKMOCL_EFLAGS=0
+    WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d"
+  )
+  if [[ -n $emulator ]]; then
+    env "${wine_env[@]}" \
+      "$WINE_DIR/bin/wine" reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d "$emulator" /f > /dev/null 2>&1 \
+      || die "failed to configure ARM64EC emulator ($emulator) in $pfx"
+  fi
+  env "${wine_env[@]}" \
+    "$WINE_DIR/bin/wine" reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v DisableHidraw /t REG_DWORD /d 1 /f > /dev/null 2>&1 || true
+}
+
 [[ ${WINMAC_SETUP_ARM64_SOURCE_ONLY:-0} != 1 ]] || return 0
+
+# For tools/macos/install-arm64.sh, which brings the same Wine ready-built: only its prefix is made here.
+if [[ ${1:-} == --prefix ]]; then
+  WINE_DIR="$ROOT/target/wine-arm64"
+  WINE_APP="$WINE_DIR/lib/wine/aarch64-unix/wine.app"
+  configure_prefix "$ROOT/target/wineprefix-arm64-play-crossarch" "libcrossarchitecture.dll"
+  seed_cache_from_rosetta "$ROOT/target/wineprefix-arm64-play-crossarch"
+  exit 0
+fi
 
 # 1. Machine and OS checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
@@ -492,28 +523,7 @@ else
   fi
 fi
 
-# 8. Initialize ARM64 Wine prefix (CrossArch if staged, else FEX) + enable SDL controller input.
-configure_prefix() {
-  local pfx="$1" emulator="$2"
-  WINEDEBUG=-all "$WINE_APP/Contents/MacOS/wine" --version > /dev/null 2>&1 \
-    || die "native ARM64 wine.app failed to start (macOS AMFI rejects mismatched signing cert/provisioning profile; re-run with WINMAC_REBUILD_WINE=1)"
-  mkdir -p "$pfx"
-  local wine_env=(
-    WINEPREFIX="$pfx"
-    WINEDEBUG=-all
-    WINEMSYNC=1
-    LMISXH_AKMOCL_EFLAGS=0
-    WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d"
-  )
-  if [[ -n $emulator ]]; then
-    env "${wine_env[@]}" \
-      "$WINE_DIR/bin/wine" reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d "$emulator" /f > /dev/null 2>&1 \
-      || die "failed to configure ARM64EC emulator ($emulator) in $pfx"
-  fi
-  env "${wine_env[@]}" \
-    "$WINE_DIR/bin/wine" reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v DisableHidraw /t REG_DWORD /d 1 /f > /dev/null 2>&1 || true
-}
-
+# 8. Initialize ARM64 Wine prefix (CrossArch if staged, else FEX).
 if (( has_crossarch )); then
   say "configuring CrossArchitecture Wine prefix (target/wineprefix-arm64-play-crossarch)"
   configure_prefix "$ROOT/target/wineprefix-arm64-play-crossarch" "libcrossarchitecture.dll"
@@ -555,7 +565,7 @@ fsr_arm64_dll="$ROOT/target/metal-arm64-fsr4/aarch64-windows/winmac_metal.dll"
 fsr_arm64_dylib="$ROOT/target/metal-arm64-fsr4/arm64-unix/winmac_metal.dylib"
 if [[ -d $fsr_root/src && -d $fsr_root/build/fsr412_native_1080 ]] &&
    [[ ! -f $fsr_arm64_dll || ! -f $fsr_arm64_dylib || tools/macos/metal-bridge.sh -nt $fsr_arm64_dylib || tools/macos/metal-bridge.sh -nt $fsr_arm64_dll || tools/macos/fsr4/build.sh -nt $fsr_arm64_dll ||
-      tools/macos/fsr4/simd_kernels.py -nt $fsr_arm64_dll || tools/metal/fsr4/simd_kernels.metal -nt $fsr_arm64_dll ||
+      -n "$(find tools/macos/fsr4 -name '*.py' -newer "$fsr_arm64_dll" 2>/dev/null)" || tools/metal/fsr4/simd_kernels.metal -nt $fsr_arm64_dll ||
       tools/metal/fsr4/simd_epilogue.h -nt $fsr_arm64_dll ]]; then
   say "building the native ARM64 FSR 4 Metal bridge"
   WINMAC_BRIDGE_ARCH=arm64 WINMAC_FSR4_ROOT="$fsr_root" WINMAC_BUILD_FSR4=1 \

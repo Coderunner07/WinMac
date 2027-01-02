@@ -15,6 +15,9 @@ pub(crate) mod direct;
 pub(crate) mod format;
 #[cfg(any(windows, test))]
 mod freeze;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod gpu_wait;
 #[cfg(windows)]
 pub(crate) mod governor;
 #[cfg(windows)]
@@ -704,24 +707,25 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
-        self.render_pipeline_with(first, fragment, targets, inputs, false)
+        self.render_pipeline_with(first, fragment, targets, inputs, 0)
     }
 
-    /// [`Self::render_pipeline`]; with `keep_bounds` the stages' reads past a view's end give 0 also where
-    /// `WINMAC_METAL_BOUNDS=0` would leave the checks out (`WINMAC_METAL_BOUNDS_FOR`, kind flag
-    /// [`bridge::KEEP_BOUNDS`]).
+    /// [`Self::render_pipeline`] with kind flags: [`bridge::KEEP_BOUNDS`], the stages' reads past a view's end give 0 also
+    /// where `WINMAC_METAL_BOUNDS=0` would leave the checks out (`WINMAC_METAL_BOUNDS_FOR`); [`bridge::GRID_APART`], its
+    /// drawings may go to layers of their own (`crate::grid_corners::apart`).
     pub(crate) fn render_pipeline_with(
         &self,
         first: Program<'_>,
         fragment: Option<&[u8]>,
         targets: &RenderTargets,
         inputs: &[VertexInput],
-        keep_bounds: bool,
+        flags: u64,
     ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
         }
+        let first_program = first;
         let (kind, first, geometry) = match first {
             Program::Vertex(v) => (1, v, None),
             Program::Mesh(m) => (2, m, None),
@@ -729,7 +733,7 @@ impl Metal {
         };
         let mesh = kind == 2;
         let mut a = bridge::GraphicsArgs {
-            kind: kind | cached_kind() | if keep_bounds { bridge::KEEP_BOUNDS } else { 0 },
+            kind: kind | cached_kind() | flags,
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: geometry.map_or(0, |g| g.as_ptr() as u64),
@@ -756,7 +760,15 @@ impl Metal {
         unsafe { self.bridge.call(Call::Graphics, &mut a) };
         note_not_cached(a.ok);
         if a.ok != 1 {
-            return Err(bridge::text(&a.err));
+            let error = bridge::text(&a.err);
+            // A bridge from before the flag reached its graphics entry leaves it in the kind word and refuses
+            // the kind: the pipeline goes on without the checks (said once).
+            if flags & bridge::KEEP_BOUNDS != 0 && error.contains("graphics kind") {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(%error, "WINMAC_METAL_BOUNDS_FOR: the Metal bridge is older (build it again); render programs go on without bounds checks"));
+                return self.render_pipeline_with(first_program, fragment, targets, inputs, flags & !bridge::KEEP_BOUNDS);
+            }
+            return Err(error);
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");
         Ok(RenderPipeline { handle: a.handle, threads: a.threads })
@@ -766,7 +778,7 @@ impl Metal {
     /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
     /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
     #[cfg(windows)]
-    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64, flags: u64) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let mut colors = [0; 8];
         colors[0] = format::mtl::R16_FLOAT;
@@ -775,7 +787,7 @@ impl Metal {
         blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
         blend[1] = blend_word(true, [one, one, 4], [one, one, 4], 15); // MTLBlendOperationMax
         let mut a = bridge::GraphicsArgs {
-            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
+            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY | flags,
             first: first.as_ptr() as u64,
             first_len: first.len() as u64,
             geometry: 0,
@@ -816,12 +828,37 @@ impl Metal {
         (desc.ok != 0).then_some(desc.handle)
     }
 
+    /// What the title's own threads tell the bridge for [`crate::anti_lag`]; returns once the title may go on.
+    pub(crate) fn anti_lag(&self, told: crate::anti_lag::Told) {
+        use crate::anti_lag::Told;
+        let ns = |d: Duration| d.as_nanos() as u64;
+        let mut a = match told {
+            Told::Begins { picture, ago } => bridge::AntiLagArgs { what: 0, picture, ago: ns(ago), ..Default::default() },
+            Told::Presents { picture, ago, tick, slack } => bridge::AntiLagArgs {
+                what: 1,
+                picture,
+                ago: ns(ago),
+                tick: tick.unwrap_or(0),
+                apart: tick.is_some().into(),
+                slack: ns(slack),
+            },
+            Told::Looks { picture, tick, apart } => {
+                bridge::AntiLagArgs { what: 2, picture, tick, apart: ns(apart), ..Default::default() }
+            }
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::AntiLag, &mut a) };
+    }
+
     /// Encodes `stream` into one command buffer and commits it; the serial
     /// [`Metal::completed`] reaches when the GPU has finished it, or the
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
+        self.submit_waited(stream, 0)
+    }
+    pub(crate) fn submit_waited(&self, stream: &mut Stream, waited: u64) -> Result<u64, u64> {
         let words = stream.sealed();
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
         let began = Instant::now();
@@ -832,8 +869,12 @@ impl Metal {
 
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since.
+    #[cfg(test)]
     pub(crate) fn submit_words(&self, words: &[u64]) -> Result<u64, u64> {
-        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
+        self.submit_words_waited(words, 0)
+    }
+    pub(crate) fn submit_words_waited(&self, words: &[u64], waited: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, waited, ..Default::default() };
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         let began = Instant::now();
@@ -965,6 +1006,34 @@ impl FrameTimes {
     }
 }
 
+#[cfg(any(windows, test))]
+/// What each of the title's frames took since the last line, in tenths of a millisecond, for the log. A rate such as the 1 % low
+/// is one of single frames over a whole run: it cannot be had from the averages or the percentiles of five seconds.
+#[derive(Default)]
+struct FrameList(Vec<u32>);
+
+#[cfg(any(windows, test))]
+impl FrameList {
+    fn push(&mut self, ns: u64) {
+        self.0.push(u32::try_from((ns + 50_000) / 100_000).unwrap_or(u32::MAX));
+    }
+
+    /// The frames in order, the one before the line last; `None` without any. The list begins anew.
+    fn take(&mut self) -> Option<(usize, String)> {
+        use std::fmt::Write;
+        if self.0.is_empty() {
+            return None;
+        }
+        let mut line = String::with_capacity(self.0.len() * 4);
+        for (i, tenths) in self.0.iter().enumerate() {
+            let _ = write!(line, "{}{tenths}", if i == 0 { "" } else { "," });
+        }
+        let count = self.0.len();
+        self.0.clear();
+        Some((count, line))
+    }
+}
+
 #[cfg(windows)]
 /// The window's layer and what presenting cost.
 #[derive(Default)]
@@ -994,10 +1063,16 @@ struct Presenting {
     /// the frame line resets), and what that showed at the frame before.
     gpu_all: u64,
     gpu_seen: u64,
+    /// What [`GPU_NS`] showed at the frame before (`WINMAC_AB`).
+    ab_seen: u64,
+    /// The same for the statistics panel.
+    stats_seen: u64,
     /// Frames since the last report done with `WINMAC_METAL_CLEAN_VERIFY`'s fast checks.
     fast_verify_frames: u64,
     /// Per-frame present intervals in the current reporting window (`WINMAC_METAL_STATS=1`).
     frame_times: FrameTimes,
+    /// Every frame since the last line of them.
+    frame_list: FrameList,
 }
 
 /// mac, diagnostics: `WINMAC_METAL_HITCH_MS=<n>` (off unless set) writes a
@@ -1095,6 +1170,38 @@ static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Metal's memory as the statistics panel shows it, in bytes ([`Metal::stats_memory`]).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct StatsMemory {
+    pub(crate) allocated: u64,
+    pub(crate) limit: u64,
+    /// Where the governor starts to give memory back; 0: it is off.
+    pub(crate) line: u64,
+    pub(crate) textures: u64,
+    pub(crate) targets: u64,
+    pub(crate) buffers: u64,
+    pub(crate) rays: u64,
+    pub(crate) wrapped: u64,
+}
+
+#[cfg(windows)]
+impl StatsMemory {
+    /// The same parts with the total of `now`.
+    pub(crate) fn with(&self, now: StatsMemory) -> StatsMemory {
+        StatsMemory { allocated: now.allocated, limit: now.limit, line: now.line, ..*self }
+    }
+}
+
+/// How long the title has run.
+#[cfg(windows)]
+pub(crate) fn since_start() -> Duration {
+    epoch().elapsed()
+}
+
+#[cfg(windows)]
+pub(crate) use queue::upload_all_ns;
+
 #[cfg(windows)]
 impl Metal {
     /// mac: gives the bridge the layer's own panels that changed
@@ -1109,6 +1216,31 @@ impl Metal {
             crate::live::answered(slot, args.value, args.ok != 0);
         }
         tell_hdr(&self.bridge);
+        for (slot, news) in crate::overlay::sheet::take() {
+            use crate::overlay::sheet::{News, Stand};
+            let mut args = PanelArgs { op: 5, slot, ..Default::default() };
+            let bytes;
+            if let News::Show(sheet, stand) = &news {
+                bytes = sheet.bytes();
+                args = PanelArgs {
+                    op: 4,
+                    slot,
+                    width: sheet.width as u64,
+                    height: sheet.height as u64,
+                    pitch: bytes.len() as u64,
+                    pixels: bytes.as_ptr() as u64,
+                    value: u64::from(stand.size),
+                    place: Stand::told(stand.across),
+                    inset: Stand::told(stand.down),
+                    ..Default::default()
+                };
+            }
+            // SAFETY: the entry's struct; the bridge copies the list before the call returns.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+            if args.ok == 0 {
+                crate::overlay::sheet::again(slot, news);
+            }
+        }
         for change in crate::overlay::mac::changes(size.0 as u32, size.1 as u32) {
             let mut args = match &change.picture {
                 Some((width, height, pixels, inset)) => PanelArgs {
@@ -1156,6 +1288,37 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Memory, &mut args) };
         args
+    }
+
+    /// The size and the place the player gave the statistics panel with the mouse since the last call.
+    pub(crate) fn sheet_dragged(&self) -> Option<crate::overlay::sheet::Stand> {
+        use crate::overlay::sheet::Stand;
+        let mut args = PanelArgs { op: 6, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Panel, &mut args) };
+        (args.ok != 0).then_some(Stand { size: args.value as u32, across: Stand::heard(args.place), down: Stand::heard(args.inset) })
+    }
+
+    /// What the bridge counts for the statistics panel. On the presenting thread.
+    pub(crate) fn sheet_numbers(&self) -> Option<bridge::SheetNumbers> {
+        let mut n = bridge::SheetNumbers::default();
+        let mut args = PanelArgs {
+            op: 7,
+            pixels: &raw mut n as u64,
+            pitch: std::mem::size_of::<bridge::SheetNumbers>() as u64,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; the bridge fills `n` in before the call returns.
+        unsafe { self.bridge.call(Call::Panel, &mut args) };
+        (args.ok != 0).then_some(n)
+    }
+
+    /// The device's memory for the statistics panel; `parts`: what it is used for too, which walks every heap.
+    pub(crate) fn stats_memory(&self, parts: bool) -> StatsMemory {
+        let line = governor::target_now();
+        let a = self.memory(line, parts);
+        let (rays, wrapped) = if parts { (rt::live_bytes(), memory::counts().0) } else { (0, 0) };
+        StatsMemory { allocated: a.allocated, limit: a.working_set, line, textures: a.tex, targets: a.rt, buffers: a.buf, rays, wrapped }
     }
 
     /// The size and alignment a private texture of `desc` takes in a heap
@@ -1272,8 +1435,15 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         // The settings menu's panel and what it changed, ahead of the present that shows them.
-        if crate::overlay::mac::wanted() || crate::live::pending() || crate::hdr::pending() {
+        if crate::overlay::mac::wanted() || crate::overlay::sheet::changed() || crate::live::pending() || crate::hdr::pending() {
             self.panels(p.size);
+        }
+        // What the menu says of frame generation goes with what happens, not only with what was chosen.
+        if crate::live::asks_maker(frame) {
+            let mut args = PanelArgs { op: 3, ..Default::default() };
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::Panel, &mut args) };
+            crate::live::maker_answered(args.value, args.ok != 0);
         }
         // `WINMAC_METAL_RT`: its counters' line, once a second.
         rt::tick();
@@ -1301,10 +1471,22 @@ impl Metal {
         p.frames += 1;
         p.cpu_ns += args.cpu_ns;
         crate::lamps::frame(GPU_NS.load(Ordering::Relaxed));
+        if crate::ab::on() {
+            let gpu = GPU_NS.load(Ordering::Relaxed);
+            crate::ab::gpu_frame(if gpu >= p.ab_seen { gpu - p.ab_seen } else { gpu });
+            p.ab_seen = gpu;
+        }
         p.fast_verify_frames += u64::from(texture::advance_verify_mode(now).unwrap_or(false));
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
+            p.frame_list.push(took);
+            if crate::stats::wanted() {
+                let gpu = GPU_NS.load(Ordering::Relaxed);
+                let busy = if gpu >= p.stats_seen { gpu - p.stats_seen } else { gpu };
+                p.stats_seen = gpu;
+                crate::stats::frame(self, frame, took, busy);
+            }
             if crate::frame_budget::enabled() {
                 p.budget.intervals.push(took);
             }
@@ -1355,12 +1537,19 @@ impl Metal {
             p.size = (args.width, args.height);
         }
         let elapsed = now - since;
+        if (crate::stats::frame_times_asked() || elapsed >= REPORT)
+            && let Some((count, tenths_ms)) = p.frame_list.take()
+        {
+            tracing::info!(frame, count, tenths_ms = format_args!("{tenths_ms}"), "metal frame times");
+        }
         if elapsed >= REPORT {
             let frames = p.frames.max(1) as f64;
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
+            p.ab_seen = 0;
+            p.stats_seen = 0;
             if crate::frame_budget::enabled() {
                 p.budget.report(frames as u32, gpu_ms, frames / seconds);
             }
@@ -1372,6 +1561,7 @@ impl Metal {
             let (unmap_waits, unmap_wait_ms) = memory::take_unmap_waits();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            crate::list::depth_copy::log(frames);
             crate::descriptor::metal::shadow_log(frames);
             crate::descriptor::metal::null_views_log(frames);
             crate::descriptor::metal::make_kinds_log(frames);
@@ -1623,7 +1813,7 @@ impl Metal {
 
 #[cfg(test)]
 mod stats_tests {
-    use super::{FrameTimeSummary, FrameTimes};
+    use super::{FrameList, FrameTimeSummary, FrameTimes};
 
     #[test]
     fn the_hitch_watch_looks_often_only_for_a_long_frames_stacks() {
@@ -1660,6 +1850,14 @@ mod stats_tests {
         assert!((s.p50_ms - 69.9999995).abs() < 1e-4);
         assert!((s.max_ms - 100.0).abs() < 1e-6);
         assert_eq!(s.over_100ms, 1, "only >= 100_000_000 ns counts as over_100ms");
+
+        let mut list = FrameList::default();
+        assert_eq!(list.take(), None);
+        for ns in [41_249_999, 41_250_000, 1_000_000_000, 20_000] {
+            list.push(ns);
+        }
+        assert_eq!(list.take(), Some((4, "412,413,10000,0".to_owned())));
+        assert_eq!(list.take(), None);
 
         // Odd count: 101 samples from 1 ms..=101 ms -> p50=51, p95=96, p99=100, max=101, over_100ms=2.
         for ms in (1u64..=101).rev() {

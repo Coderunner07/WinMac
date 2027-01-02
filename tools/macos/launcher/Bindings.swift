@@ -20,6 +20,41 @@ enum SavesFolder {
         return defaultFolder(environment: environment)
     }
 
+    /// Resolves the active saves folder for overlap checks, including explicit WINMAC_DATA_DIR and winmac.toml data_dir.
+    static func effective(environment: [String: String], root: URL) -> URL? {
+        func hostURL(_ raw: String) -> URL? {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !s.isEmpty else { return nil }
+            if s.hasPrefix("/") { return URL(fileURLWithPath: s) }
+            let norm = s.replacingOccurrences(of: "\\", with: "/")
+            if norm.lowercased().hasPrefix("z:/") { return URL(fileURLWithPath: String(norm.dropFirst(2))) }
+            if norm.lowercased().hasPrefix("c:/") {
+                let prefix = environment["WINEPREFIX"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+                    ?? root.appendingPathComponent("target/wineprefix-play")
+                return prefix.appendingPathComponent("drive_c/" + norm.dropFirst(3))
+            }
+            return nil
+        }
+        if let explicit = environment["WINMAC_DATA_DIR"], !explicit.isEmpty { return hostURL(explicit) }
+        let config = environment["WINMAC_CONFIG"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? root.appendingPathComponent("winmac.toml")
+        if let text = try? String(contentsOf: config, encoding: .utf8) {
+            for raw in text.components(separatedBy: .newlines) {
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                guard line.hasPrefix("data_dir") else { continue }
+                let rest = line.dropFirst(8).trimmingCharacters(in: .whitespaces)
+                guard rest.hasPrefix("=") else { continue }
+                let rhs = rest.dropFirst().trimmingCharacters(in: .whitespaces)
+                if let q = rhs.first, q == "'" || q == "\"", let end = rhs.dropFirst().firstIndex(of: q) {
+                    var value = String(rhs[rhs.index(after: rhs.startIndex)..<end])
+                    if q == "\"" { value = value.replacingOccurrences(of: "\\\\", with: "\\") }
+                    return hostURL(value)
+                }
+            }
+        }
+        return used(by: environment, root: root) ? current(environment: environment) : nil
+    }
+
     /// Whether winmac.sh uses the folder: WINMAC_SAVES_FOLDER=0, WINMAC_DATA_DIR or data_dir in winmac.toml opt out.
     static func used(by environment: [String: String], root: URL) -> Bool {
         if environment["WINMAC_SAVES_FOLDER"] == "0" || !(environment["WINMAC_DATA_DIR"] ?? "").isEmpty { return false }

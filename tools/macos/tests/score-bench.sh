@@ -42,6 +42,12 @@ line_count="$(printf '%s\n' "$def_out" | wc -l | tr -d ' ')"
 [ "$line_count" -eq 1 ] || fail "default mode should emit 1 line, got $line_count"
 [ "$def_out" = "sample.log: n=2 min=20.0 p5=20.0 p10=20.0 med=25.0 mean=25.0 >=20:100% >=25:50% >=30:50%" ] || fail "default output mismatch: $def_out"
 
+# "1% low" comes from the lines with every frame, over the whole log: of 300 frames the three slowest take 100, 90 and 50 ms.
+{ cat "$TMP/sample.log"; echo "2026-12-18T06:00:10.003Z  INFO winmac_gpu::metal: metal frame times frame=100 count=150 tenths_ms=900,$(yes 400 | head -149 | paste -sd, -)"
+  echo "2026-12-18T06:00:15.003Z  INFO winmac_gpu::metal: metal frame times frame=250 count=150 tenths_ms=$(yes 400 | head -148 | paste -sd, -),500,1000"; } > "$TMP/low.log"
+low_out="$("$SCORE" "$TMP/low.log")"
+[ "$low_out" = "low.log: n=2 min=20.0 p5=20.0 p10=20.0 med=25.0 mean=25.0 >=20:100% >=25:50% >=30:50% 1% low=12.5" ] || fail "1% low mismatch: $low_out"
+
 # BUCKETS=1 and --buckets produce identical multi-line bucket summary
 b_env="$(BUCKETS=1 "$SCORE" "$TMP/sample.log")"
 b_flag="$("$SCORE" --buckets "$TMP/sample.log")"

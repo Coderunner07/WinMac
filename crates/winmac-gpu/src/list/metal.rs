@@ -206,6 +206,8 @@ pub(crate) struct Segment {
     pub(crate) after: Vec<(u64, Written, usize)>,
     /// Depth/stencil textures used in this segment, synced at submission in order.
     pub(crate) twin_uses: Vec<TwinUse>,
+    /// `WINMAC_METAL_DEPTH_COPY=check`: where its copies' constants are, and what they held.
+    pub(crate) depth_copies: Vec<(u64, [u32; 4])>,
     /// What its commands name, kept alive until then.
     keep: Vec<Arc<MetalTexture>>,
     /// Staging memory of the uploads it records (copy sources brought up
@@ -395,6 +397,22 @@ fn append_constants(out: &mut Vec<u8>, dwords: u32) -> &mut [[u8; 4]] {
     out[base..].as_chunks_mut::<4>().0
 }
 
+/// mac: `WINMAC_METAL_LIST_BATCH_BUFFERS=1` (off unless set): defers draw-time
+/// mirroring of pure buffer descriptor slots (`CONSTANT` / `PLACED` buffer) and
+/// clears into a per-command-list batch flushed every 1,024 slots, on heap
+/// switches, and on segment close, while still mirroring texture/table/mip slots
+/// immediately for `depth_at` and `texback_at`.
+fn list_batch_buffers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_LIST_BATCH_BUFFERS");
+        if on {
+            tracing::info!("WINMAC_METAL_LIST_BATCH_BUFFERS=1: batching draw-time buffer descriptor mirroring per command-list segment");
+        }
+        on
+    })
+}
+
 /// One list's recording.
 pub(crate) struct Recording {
     /// Segments closed before the current one (cut at waits), in order.
@@ -443,6 +461,9 @@ pub(crate) struct Recording {
     twin_uses: std::collections::HashMap<usize, TwinUse>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
+    /// Deferred pure-buffer descriptor slots batched until segment close or cap (`WINMAC_METAL_LIST_BATCH_BUFFERS=1`).
+    pending_buf_twin: Option<&'static crate::descriptor::metal::MetalHeap>,
+    pending_buf_slots: Vec<(u32, u64)>,
     /// `WINMAC_TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
@@ -505,6 +526,8 @@ impl Default for Recording {
             vertex: [None; 16],
             twin_uses: std::collections::HashMap::new(),
             pending_twin_uses: Vec::new(),
+            pending_buf_twin: None,
+            pending_buf_slots: Vec::new(),
             texback_targets: Vec::new(),
             pending_clears: Vec::new(),
             pending_rt: crate::metal::rt::PendingRtBatch::default(),
@@ -555,6 +578,8 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
 pub(crate) struct MetalSlot {
     recording: std::cell::UnsafeCell<Option<Recording>>,
     published: std::sync::Mutex<Vec<Arc<Segment>>>,
+    /// When the title closed it ([`newly_recorded`]).
+    closed: std::sync::Mutex<crate::anti_lag::Closed>,
 }
 
 // SAFETY: D3D12 guarantees an open command list has one exclusive recording
@@ -567,6 +592,7 @@ impl MetalSlot {
         Self {
             recording: std::cell::UnsafeCell::new(None),
             published: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::Mutex::new(None),
         }
     }
 
@@ -579,7 +605,13 @@ impl MetalSlot {
     unsafe fn with_recording_mut<R>(&self, f: impl FnOnce(&mut Recording) -> R) -> R {
         // SAFETY: exclusive open-list recorder invariant upheld by caller.
         let slot = unsafe { &mut *self.recording.get() };
-        let r = slot.get_or_insert_with(Recording::default);
+        let r = slot.get_or_insert_with(|| {
+            let mut rec = Recording::default();
+            if list_batch_buffers_on() {
+                rec.pending_buf_slots.reserve(Recording::PENDING_BUF_FLUSH_AT);
+            }
+            rec
+        });
         f(r)
     }
 
@@ -953,7 +985,33 @@ impl Recording {
         self.current.pins = pins;
     }
 
+    const PENDING_BUF_FLUSH_AT: usize = 1024;
+
+    /// Mirrors any batched buffer descriptor slots for this recording (caller
+    /// must already be inside `memory::collecting_into`).
+    fn flush_pending_buf_sync(&mut self) {
+        if let Some(twin) = self.pending_buf_twin.take()
+            && !self.pending_buf_slots.is_empty()
+        {
+            twin.sync_indices(&mut self.pending_buf_slots);
+            self.pending_buf_slots.clear();
+        }
+    }
+
+    /// Mirrors any batched buffer descriptor slots while pinning wraps into the
+    /// current segment's `Pins` (for `with_state` callers outside `collecting_into`).
+    fn flush_pending_buf_sync_collecting(&mut self) {
+        if self.pending_buf_slots.is_empty() {
+            self.pending_buf_twin = None;
+            return;
+        }
+        let mut pins = std::mem::take(&mut self.current.pins);
+        crate::metal::memory::collecting_into(&mut pins, || self.flush_pending_buf_sync());
+        self.current.pins = pins;
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
+        self.flush_pending_buf_sync_collecting();
         self.flush_pending_rt_collecting();
         self.flush_pending_clears("close_with");
         self.discards.end();
@@ -1024,9 +1082,72 @@ impl Recording {
     /// of either needs no copy.
     fn depth_thrown_away(&mut self, t: &Arc<MetalTexture>) {
         use crate::metal::texture::BOTH;
+        self.depth_replaced(t, BOTH);
+    }
+
+    /// Nothing depth texture `t` held counts any more, and side `newer` holds what it holds now: no copy is made of what
+    /// it held.
+    fn depth_replaced(&mut self, t: &Arc<MetalTexture>, newer: u8) {
         // As a first use, `BOTH` asks for no side ([`twin_submitted`]).
-        let new = || TwinUse { depth: t.clone(), first: BOTH, late: None, last: None };
-        self.twin_uses.entry(Arc::as_ptr(t) as usize).or_insert_with(new).last = Some(BOTH);
+        let new = || TwinUse { depth: t.clone(), first: crate::metal::texture::BOTH, late: None, last: None };
+        self.twin_uses.entry(Arc::as_ptr(t) as usize).or_insert_with(new).last = Some(newer);
+    }
+
+    /// `WINMAC_METAL_DEPTH_COPY` ([`super::depth_copy`]): this dispatch of the title's program that copies a shadow map, as
+    /// a copy of the texture. Otherwise why it is not one, and nothing was recorded.
+    fn depth_copy(&mut self, groups: [u32; 3], check: bool) -> Result<(), &'static str> {
+        use crate::metal::texture::DEPTH;
+        let Some(&Root::Table(table)) = self.roots[1].first() else { return Err("no table") };
+        let Some((start, _, step, twin)) = self.heap_spans.into_iter().flatten().find(|s| table >= s.0 && table < s.1) else {
+            return Err("its table is in no bound heap");
+        };
+        // Its table: the source, the target and the constants.
+        let slot = ((table - start) / step) as u32;
+        let [from_view, to_view, constants] = [0, 1, 2].map(|i| crate::descriptor::view(table + i * step));
+        let (Some((from, false)), Some((to, true))) = (twin.depth_at(slot), twin.depth_at(slot + 1)) else {
+            return Err("its textures are not a depth texture read and one written");
+        };
+        let shape = |t: &MetalTexture| (t.format, t.width, t.height, t.depth_or_layers.max(1), t.mips.max(1), t.samples);
+        let slices = from.depth_or_layers.max(1);
+        if shape(&from) != shape(&to)
+            || from.handle == to.handle
+            || from.mips.max(1) != 1
+            || from.samples != 1
+            || from.kind == crate::metal::texture::kind::THREE
+            || format::has_stencil(from.format)
+        {
+            return Err("textures a copy does not take");
+        }
+        let all = |view: &Option<crate::descriptor::ViewPin>, writes| {
+            view.as_deref().is_some_and(|v| super::depth_copy::shows_all(v, writes, slices))
+        };
+        if !all(&from_view, false) || !all(&to_view, true) {
+            return Err("views of a part");
+        }
+        let Some((at, _)) = constants.as_deref().and_then(super::depth_copy::constants).filter(|c| c.1 >= 16) else {
+            return Err("its constants are in no buffer");
+        };
+        let Some(words) = super::depth_copy::read(at) else { return Err("its constants cannot be read") };
+        if !super::depth_copy::whole(words, (from.width, from.height), slices, groups) {
+            return Err("not the whole texture");
+        }
+        if check {
+            self.current.depth_copies.push((at, words));
+        }
+        self.discards.used(from.handle);
+        self.discards.used(to.handle);
+        self.fresh(&from);
+        self.use_depth_twin(&from, DEPTH, false);
+        self.depth_replaced(&to, DEPTH);
+        let s = &mut self.current.stream;
+        emit_blit_before(s);
+        for slice in 0..slices {
+            s.copy_texture((from.handle, 0, slice), [0; 3], [from.width, from.height, 1], (to.handle, 0, slice), [0; 3]);
+        }
+        emit_blit_after(s);
+        to.gpu_wrote();
+        self.current.keep.extend([from, to]);
+        Ok(())
     }
 
     /// Applies depth/stencil descriptor uses collected by `arguments()`.
@@ -1041,9 +1162,9 @@ impl Recording {
     }
 
     /// Refreshes active bindless `ResourceDescriptorHeap` RTAS entries in the
-    /// bound view heap's twin before dispatching a heap-indexed ray-query shader.
+    /// bound view heap's twin before a program that may read them runs.
     fn refresh_heap_structures(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
-        if !p.heap_ray_queries {
+        if !p.heap_structures {
             return;
         }
         if p.heap_only_rtas && crate::mac_switches::ray_queries() {
@@ -1059,8 +1180,10 @@ impl Recording {
         if self.current.heap_structures_epoch == Some(epoch) {
             return;
         }
-        twin.refresh_structures(&mut self.current.structures);
-        self.current.heap_structures_epoch = Some(epoch);
+        // (Not done: the next one tries again.)
+        if twin.refresh_structures(&mut self.current.structures) {
+            self.current.heap_structures_epoch = Some(epoch);
+        }
     }
 
     /// The view and sampler heaps' Metal twins; with no view heap bound,
@@ -1220,7 +1343,9 @@ impl Recording {
                             .and_then(crate::descriptor::host::structure_location),
                         _ => None,
                     };
-                    let empty = !instances && crate::metal::rt::empty_program(&shader.hash);
+                    let empty = !instances
+                        && (crate::metal::rt::empty_program(&shader.hash)
+                            || crate::rt_throttle::empty_for_role(p.rt_role, &shader.hash));
                     let Some((header, array, kept)) = crate::metal::rt::traced(title, index, empty) else { return false };
                     if !instances && crate::mac_switches::ray_queries() {
                         crate::metal::rt::query_bound(&shader.hash, table, dword, title.is_some());
@@ -1269,6 +1394,7 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
+        let batch_bufs = list_batch_buffers_on();
         for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
             let resolved = match last_slot {
                 Some((s, handle, start, end, step, twin)) if s == u.slot => Some((handle, start, end, step, twin)),
@@ -1292,7 +1418,23 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
-                    if twin.needs_mirror(index, at) {
+                    let mirror_kind = if batch_bufs {
+                        twin.needs_mirror_kind(index, at)
+                    } else {
+                        twin.needs_mirror(index, at).then_some(false)
+                    };
+                    if let Some(is_buf_or_clear) = mirror_kind {
+                        if is_buf_or_clear {
+                            if self.pending_buf_twin.is_some_and(|pt| !std::ptr::eq(pt, twin)) {
+                                self.flush_pending_buf_sync();
+                            }
+                            self.pending_buf_twin = Some(twin);
+                            self.pending_buf_slots.push((index, at));
+                            if self.pending_buf_slots.len() >= Self::PENDING_BUF_FLUSH_AT {
+                                self.flush_pending_buf_sync();
+                            }
+                            continue;
+                        }
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
                             let prev = dirty_twin.unwrap();
                             if !dirty_heap.is_empty() {
@@ -1388,6 +1530,7 @@ impl Recording {
         }
         // A replaced program (`WINMAC_SHADER_REPLACE`): the views its tables hold, said once.
         if t.root_srvs.contains(&crate::shader_replace::SLOT_TABLES) && crate::shader_replace::logs_views(&shader.hash) {
+            self.flush_pending_buf_sync();
             let views: Vec<String> = translated
                 .used
                 .iter()
@@ -1784,12 +1927,28 @@ impl Recording {
         if layer { self.pass_rain.push(kept) } else { self.pass_wires.push(kept) }
     }
 
+    /// `WINMAC_GRID_CORNERS`: after a draw of `p` without a geometry program, which `emit` recorded, the same at the four
+    /// corners of a cell, where it sorts into cells (`crate::grid_corners`). Call right after the draw.
+    #[inline]
+    fn draw_corners(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
+        if !p.corners || self.viewports.is_empty() {
+            return;
+        }
+        for (x, y) in crate::grid_corners::CORNERS {
+            self.current.stream.viewports(&crate::metal::rain_layer::moved(&self.viewports, x, y));
+            emit(&mut self.current.stream);
+        }
+        // The next draw sets the title's own again (and gets a layer of its own, tools/metal/bridge/grid-corners.h).
+        self.pass_vp_dirty = true;
+    }
+
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(&mut self, expand: Option<(u32, u32)>, quad: bool) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute && p.hair_share != Some(0.0))?;
         self.pending_twin_uses.clear();
+        self.refresh_heap_structures(p);
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
         let mut stages = std::mem::take(&mut self.stage_args);
@@ -2133,6 +2292,41 @@ impl Recording {
         self.current.keep.push(depth);
     }
 
+    /// `WINMAC_CLOUD_MOTION`: right behind the program that lays the title's clouds over the picture, where they were in the
+    /// picture before and the light they let through, both as that program has just read them, go to the library for this
+    /// picture's upscale (`crate::cloud_motion`). Later in the picture their memory may be another texture's.
+    fn cloud_motion(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        use crate::cloud_motion::{holds_light, holds_motion, place, said};
+        use crate::descriptor::View;
+        use crate::metal::texture::kind;
+        let Some(place) = place() else { return };
+        let Some((shader, _)) = p.stages.first() else { return };
+        if !shader.hash.starts_with(&place.program) {
+            return;
+        }
+        // The first level of the 2D texture its table holds there, in the format the title reads it in.
+        let read = |offset: u32| -> Option<(Arc<MetalTexture>, Handle, u64)> {
+            let Some(Root::Table(table)) = self.roots[1].get(usize::from(place.slot)) else { return None };
+            let pin = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let placed = crate::descriptor::host::placed_texture(&pin);
+            let &View::Shader(resource, words) = placed.as_ref().unwrap_or(&pin) else { return None };
+            let t = (resource != 0).then(|| crate::metal::texture::texture(resource as This)).flatten()?;
+            let asked = words.map_or(0, |w| format::pixel(crate::resource::pc_format(w[0])));
+            let as_read = if asked == format::mtl::INVALID { t.format } else { asked };
+            let view = (t.kind == kind::TWO).then(|| t.view((as_read, kind::TWO, 0, 1, 0, 1, 0))).flatten()?;
+            Some((t, view.handle, as_read))
+        };
+        let (motion, light) = (read(place.motion), read(place.light));
+        let good = matches!((&motion, &light), (Some((m, _, mf)), Some((l, _, lf)))
+            if holds_motion(*mf) && holds_light(*lf) && (m.width, m.height) == (l.width, l.height));
+        let told = |of: &Option<(Arc<MetalTexture>, Handle, u64)>| of.as_ref().map(|(t, _, format)| (t.width, t.height, *format));
+        said(good, told(&motion), told(&light));
+        if let (true, Some((m, m_view, _)), Some((l, l_view, _))) = (good, motion, light) {
+            self.current.stream.cloud_motion(m_view, l_view);
+            self.current.keep.extend([m, l]);
+        }
+    }
+
     /// Clears or scales the 3D ray-traced alpha-light volume right after
     /// the alpha lighting's spatial filter (`WINMAC_ALPHA_LIGHT`, matching `draw::State::alpha_light`).
     fn alpha_light(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -2313,8 +2507,18 @@ extern "system" fn close(this: This) -> crate::object::HRESULT {
     });
     // SAFETY: called from the list's own methods; publishes closed segments
     // under the mutex for cross-thread queue submission (`segments()`).
-    unsafe { &*this.cast::<List>() }.metal.publish(done);
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.publish(done);
+    *list.metal.closed.lock().unwrap_or_else(|e| e.into_inner()) = crate::anti_lag::closes();
     crate::object::S_OK
+}
+
+/// When the title closed the list and by which thread, for [`crate::anti_lag`]; `None` where it is handed over again
+/// without having been recorded anew.
+pub(crate) fn newly_recorded(this: This) -> crate::anti_lag::Closed {
+    // SAFETY: the queue passes lists the title submits.
+    let list = unsafe { &*this.cast::<List>() };
+    list.metal.closed.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
@@ -2329,7 +2533,15 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         let stage_args = std::mem::take(&mut r.stage_args);
         let mut arg_places = std::mem::take(&mut r.arg_places);
         arg_places.clear();
-        *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, ..Default::default() };
+        let mut pending_buf_slots = std::mem::take(&mut r.pending_buf_slots);
+        pending_buf_slots.clear();
+        if pending_buf_slots.capacity() > 4096 {
+            pending_buf_slots = Vec::new();
+        }
+        if list_batch_buffers_on() && pending_buf_slots.capacity() < Recording::PENDING_BUF_FLUSH_AT {
+            pending_buf_slots.reserve(Recording::PENDING_BUF_FLUSH_AT);
+        }
+        *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, pending_buf_slots, ..Default::default() };
     });
     if crate::mask_count::on() {
         crate::mask_count::reset(this, pipeline);
@@ -2405,6 +2617,7 @@ extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
     // SAFETY: the title passes `count` heaps.
     let hs = unsafe { std::slice::from_raw_parts(heaps, count.min(2) as usize) };
     with_state(this, |r| {
+        r.flush_pending_buf_sync_collecting();
         r.heaps = [0; 2];
         r.heap_spans = [None; 2];
         for &h in hs {
@@ -2589,6 +2802,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                     if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
+                    r.draw_corners(p, &emit);
                 }
             }
         }
@@ -2629,6 +2843,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     if !r.capture_wire(p, &emit) {
                         emit(&mut r.current.stream);
                     }
+                    r.draw_corners(p, &emit);
                 }
             }
         }
@@ -2644,6 +2859,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
             if !r.capture_wire(p, &emit) {
                 emit(&mut r.current.stream);
             }
+            r.draw_corners(p, &emit);
         }
     });
 }
@@ -2974,6 +3190,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         {
             return;
         }
+        // Opt-in multi-frame IrradianceCache GI cadence (`WINMAC_RT_GI_CADENCE`).
+        if crate::pipeline::is_gi_cadence_shade(r.pipeline as This) && crate::rt_throttle::gi_skip_frame() {
+            return;
+        }
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
@@ -3020,6 +3240,19 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
                 return;
             }
         }
+        if let (true, check) = super::depth_copy::mode()
+            && p.stages.len() == 1
+            && p.stages[0].0.hash == super::depth_copy::PROGRAM
+        {
+            let copied = r.depth_copy(groups, check);
+            super::depth_copy::count(copied);
+            if copied.is_ok() {
+                r.pending_twin_uses.clear();
+                r.arg_buf = args;
+                r.arg_fixes = arg_fixes;
+                return;
+            }
+        }
         r.apply_pending_twin_uses();
         r.refresh_heap_structures(p);
         r.initialize_probe_rays(p);
@@ -3050,6 +3283,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.ambient(p);
         r.smooth_cones(p);
         r.alpha_light(p);
+        r.cloud_motion(p);
     });
 }
 
@@ -4278,6 +4512,12 @@ impl Recording {
         if kind == 2 && held_back(self.pipeline as This) {
             return true;
         }
+        if kind == 2
+            && crate::pipeline::is_gi_cadence_shade(self.pipeline as This)
+            && crate::rt_throttle::gi_skip_frame()
+        {
+            return true;
+        }
         if kind == 2 {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
@@ -4315,6 +4555,7 @@ impl Recording {
             self.ambient(p);
             self.smooth_cones(p);
             self.alpha_light(p);
+            self.cloud_motion(p);
             return true;
         }
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
@@ -4467,6 +4708,7 @@ impl Recording {
         }
         if geometry.is_none() {
             self.keep_draw(p, &emit, layer);
+            self.draw_corners(p, &emit);
         }
         true
     }
@@ -5725,6 +5967,81 @@ mod tests {
         r.twin_uses.clear();
         group_of(&mut r, &[thrown_away(d, 4, ALL_OF_IT, true)]);
         assert!(r.twin_uses.is_empty());
+    }
+
+    /// A depth texture written whole on its own side needs nothing its twin holds, and the twin is the one behind after.
+    #[test]
+    fn a_depth_texture_written_whole_needs_no_copy_of_its_other_side() {
+        use crate::metal::texture::{BOTH, DEPTH, TWIN};
+        let (mut r, [_, _, d]) = discard_recorder(Act::Leave, false);
+        let t = crate::metal::texture::texture(d).unwrap();
+        let state = |r: &Recording| {
+            let u = &r.twin_uses[&(Arc::as_ptr(&t) as usize)];
+            (u.first, u.late, u.last)
+        };
+        r.depth_replaced(&t, DEPTH);
+        r.use_depth_twin(&t, DEPTH, true); // drawn into after the copy
+        assert!(r.current.stream.is_empty());
+        let (first, late, last) = state(&r);
+        for newer in [BOTH, DEPTH, TWIN] {
+            assert_eq!(twin_submitted(first, late, last, newer), (None, DEPTH));
+        }
+        // After a use of the twin in the same segment: that use's own copy stays, and none is added.
+        r.twin_uses.clear();
+        r.use_depth_twin(&t, TWIN, true);
+        r.depth_replaced(&t, DEPTH);
+        r.use_depth_twin(&t, DEPTH, false);
+        assert!(r.current.stream.is_empty());
+        assert_eq!(state(&r), (TWIN, None, Some(DEPTH)));
+    }
+
+    /// On a real GPU: the slices of one depth texture copied into another as `WINMAC_METAL_DEPTH_COPY` copies them.
+    #[test]
+    fn the_slices_of_a_depth_texture_are_copied_into_another_on_metal() {
+        let name = "the_slices_of_a_depth_texture_are_copied_into_another_on_metal";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (WINMAC_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        use crate::metal::texture::kind::TWO;
+        let [from, to] = [(); 2].map(|()| {
+            let mut desc = crate::resource::test_texture_desc(16, 16, 55, 1, 0); // DXGI_FORMAT_D16_UNORM
+            desc.depth_or_array_size = 6;
+            crate::metal::texture::texture(crate::resource::test_texture_of(desc)).expect("depth metal texture")
+        });
+        let mut s = Stream::default();
+        for (t, value) in [(&from, 100), (&to, 200)] {
+            let plane = &t.depth_twin().expect("depth twin").planes[0];
+            for slice in 0..6 {
+                let v = plane.view((plane.format, TWO, 0, 1, slice, 1, 0)).expect("a view");
+                s.clear_uav(2, v.handle, 0, 16 | 16 << 32, 1, [value + slice, 0, 0, 0]);
+            }
+            s.barrier();
+            assert!(t.record_twin_sync(true, &mut s));
+        }
+        emit_blit_before(&mut s);
+        for slice in 0..6 {
+            s.copy_texture((from.handle, 0, slice), [0; 3], [16, 16, 1], (to.handle, 0, slice), [0; 3]);
+        }
+        emit_blit_after(&mut s);
+        assert!(to.record_twin_sync(false, &mut s));
+        s.barrier();
+        let out = m.new_buffer(65536).expect("readback");
+        let plane = &to.depth_twin().expect("depth twin").planes[0];
+        for slice in 0..6u32 {
+            s.download(plane.handle, 0, slice, [0; 3], [16, 16, 1], out.handle, u64::from(slice) * 4096, 256, 4096);
+        }
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        // SAFETY: six slices of 4 KiB; the GPU has finished.
+        let words = unsafe { std::slice::from_raw_parts(out.cpu as *const u16, 6 * 2048) };
+        for slice in 0..6 {
+            for (x, y) in [(0, 0), (15, 0), (7, 9), (0, 15), (15, 15)] {
+                assert_eq!(words[slice * 2048 + y * 128 + x], 100 + slice as u16, "slice {slice} at {x},{y}");
+            }
+        }
+        m.release(out.handle);
     }
 
     /// The textures a group takes out of unordered access, once each: not those that go into it, stay in it or

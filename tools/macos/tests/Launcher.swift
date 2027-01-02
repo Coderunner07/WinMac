@@ -5,6 +5,70 @@ import Foundation
 #if !BENCH
 @main
 struct LauncherTests {
+    static func developerToolProbes() {
+        let path = "/Applications/Xcode Test.app/Contents/Developer"
+        var calls: [[String]] = []
+        var selected: String? = nil
+        var directoryExists = true
+        var signing: String? = "  test profile\n"
+        var metal = true
+
+        func output(_ command: String, _ arguments: [String]) -> String? {
+            calls.append([command] + arguments)
+            switch command {
+            case "/usr/bin/xcode-select": return selected
+            case "/usr/bin/python3": return signing
+            default: preconditionFailure("Unexpected tool: \(command)")
+            }
+        }
+        func succeeds(_ command: String, _ arguments: [String]) -> Bool {
+            calls.append([command] + arguments)
+            precondition(command == "/usr/bin/xcrun")
+            return metal
+        }
+        func inspect() -> SetupDeveloperTools {
+            SetupDeveloperTools(output: output, isDirectory: { $0 == path && directoryExists })
+        }
+        let selectCall = ["/usr/bin/xcode-select", "-p"]
+        for missing in [nil, "", "relative/path", "/missing/Developer"] as [String?] {
+            selected = missing
+            calls.removeAll()
+            let tools = inspect()
+            precondition(!tools.available)
+            precondition(tools.signingMatch(script: "test", udid: nil, output: output) == nil)
+            precondition(!tools.metalAvailable(succeeds: succeeds))
+            precondition(calls == [selectCall], "Passive Setup invoked a developer-tool shim without a valid toolchain")
+        }
+
+        selected = path + "\n"
+        directoryExists = false
+        calls.removeAll()
+        let stale = inspect()
+        precondition(!stale.available)
+        precondition(stale.signingMatch(script: "test", udid: nil, output: output) == nil)
+        precondition(!stale.metalAvailable(succeeds: succeeds))
+        precondition(calls == [selectCall])
+
+        // Re-check after installation; don't cache the missing status. Paths with spaces and the trailing newline work.
+        directoryExists = true
+        calls.removeAll()
+        let tools = inspect()
+        precondition(tools.available)
+        precondition(tools.signingMatch(script: "test", udid: "mac", output: output) == "test profile")
+        precondition(tools.metalAvailable(succeeds: succeeds))
+        precondition(calls == [selectCall, ["/usr/bin/python3", "-c", "test", "mac"],
+                               ["/usr/bin/xcrun", "metal", "--version"]])
+
+        // An active developer directory need not contain the optional compiler or signing profile.
+        metal = false
+        for unavailable in [nil, " \n"] as [String?] {
+            signing = unavailable
+            precondition(tools.signingMatch(script: "test", udid: nil, output: output) == nil)
+            precondition(!tools.metalAvailable(succeeds: succeeds))
+        }
+        print("Setup developer-tool probes passed")
+    }
+
     static func speakerGraphics() {
         // The live F10 speaker switch can leave the trial bridge selected
         // after a mute. Neither transition may change the chosen upscaler.
@@ -361,7 +425,173 @@ struct LauncherTests {
         return bytes
     }
 
+    /// Frame generation is off, MetalFX or AMD Redstone. The files are stand-ins: nothing of AMD's, no download, no GPU.
+    static func redstone(_ repo: URL, _ temp: URL, _ exe: URL, _ stub: URL, _ run: (Process) throws -> String) throws {
+        let fm = FileManager.default
+        let before = (Settings.frameGeneration, Settings.arm64Supported, Settings.neuralEngine)
+        defer { (Settings.frameGeneration, Settings.arm64Supported, Settings.neuralEngine) = before }
+        (Settings.frameGeneration, Settings.arm64Supported, Settings.neuralEngine) = (true, true, true)
+        let fg = "WINMAC_METALFX_FG", rs = "WINMAC_REDSTONE_FG", neural = "WINMAC_REDSTONE_NEURAL"
+        precondition(generatedFrames.choices.map(\.1) == ["Off", "MetalFX", "AMD Redstone"])
+
+        // Through the launch script: what a saved On and Off meant stays, and a choice made here beats F10's (the last word).
+        try """
+        #!/bin/bash
+        echo "$WINMAC_METALFX_FG/${WINMAC_REDSTONE_FG:-}/$WINMAC_METALFX_FG_EXPLICIT/${WINMAC_REDSTONE_NEURAL:-}/${WINMAC_REDSTONE_ROOT:-}"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        let folder = temp.appendingPathComponent("AMD's files")
+        var s = Settings(exe: exe.path, folder: temp.path)
+        s.extra["WINMAC_REDSTONE_ROOT"] = folder.path
+        for (saved, expected) in [(nil, "1///"), ("1", "1//1/"), ("0", "0//1/"), ("3", "1/1/1/")] as [(String?, String)] {
+            s.values[fg] = saved
+            s = try LaunchProfile().restore(JSONEncoder().encode(s))
+            precondition(s.values[fg] == saved)
+            let sent = try run(s.process(root: repo))
+            precondition(sent == expected + "/" + folder.path + "\n", "\(saved ?? "default"): \(sent)")
+        }
+        precondition(s.command.contains("WINMAC_REDSTONE_FG='1'"))
+        // Only where frames are generated at all.
+        s.values[upscaler.id] = "spatial"
+        precondition(s.environment[fg] == nil && s.environment[rs] == nil)
+        s.values[upscaler.id] = nil
+        // The switch set by hand before there was a menu for it becomes the choice of the menu.
+        var byHand = Settings()
+        byHand.extra = [rs: "1", neural: "0"]
+        byHand = try LaunchProfile().restore(JSONEncoder().encode(byHand))
+        precondition(byHand.values == [fg: "3", neural: "0"] && byHand.extra.isEmpty)
+        byHand.extra[rs] = "1"
+        byHand.values[fg] = "1"
+        precondition(byHand.environment[rs] == nil && byHand.decider(rs)?.id == fg, "the menu decides")
+
+        // The Neural Engine's option: with AMD Redstone, Native ARM64 Wine and an M3 or newer.
+        precondition(s.inactiveReason(neural) == "Needs Native ARM64 Wine. Change Wine runtime first.")
+        precondition(s.neuralSize == nil)
+        s.values[wineRuntime.id] = "arm64-fex"
+        precondition(s.inactiveReason(neural) == nil && s.environment[neural] == nil && s.neuralSize == "1920x1080")
+        s.values[neural] = "0"
+        precondition(s.environment[neural] == "0")
+        Settings.neuralEngine = false
+        precondition(s.inactiveReason(neural) == "Needs an M3 or newer." && s.environment[neural] == nil && s.neuralSize == nil)
+        Settings.neuralEngine = true
+        s.values[fg] = nil
+        precondition(s.inactiveReason(neural) == nil && s.environment[neural] == "0", "AMD Redstone may be chosen with F10")
+        s.values[fg] = "1"
+        precondition(s.inactiveReason(neural) == "Set Frame generation to AMD Redstone first." && s.environment[neural] == nil)
+        s.values = [fg: "3", wineRuntime.id: "arm64-fex"]
+
+        // The menu and the texts say what will run. AMD Redstone is the default where the Neural Engine can do its work.
+        precondition(s.redstoneByDefault && s.frameGenerationLabel("1", "MetalFX", redstone: .missing) == "MetalFX")
+        for (key, value) in [(wineRuntime.id, nil), (neural, "0"), ("WINMAC_OUTPUT", "1152x720")] as [(String, String?)] {
+            var other = s
+            other.values[key] = value
+            precondition(!other.redstoneByDefault && other.frameGenerationLabel("1", "MetalFX", redstone: .ready) == "MetalFX (default)", key)
+            precondition(other.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone", key)
+        }
+        Settings.neuralEngine = false
+        precondition(!s.redstoneByDefault, "an M1 or M2")
+        Settings.neuralEngine = true
+        precondition(s.defaultNote(.ready, neural: .ready) == nil && s.defaultNote(.missing, neural: nil)?.button == "Install…")
+        precondition(s.defaultNote(.ready, neural: .missing)?.button == "Prepare…" && s.defaultNote(.ready, neural: .failed)?.text.contains("MetalFX makes the frames") == true)
+        // Two frames for one unless somebody chooses more, and those are called experimental.
+        precondition(redstonePictures.defaultLabel == "2× (default)" && redstonePictures.choices.map(\.0) == ["3", "4"]
+                     && redstonePictures.choices.allSatisfy { $0.1.contains("(experimental)") })
+        for (chosen, sent) in [(nil, nil), ("3", "3"), ("4", "4")] as [(String?, String?)] {
+            s.values[redstonePictures.id] = chosen
+            precondition(s.inactiveReason(redstonePictures.id) == nil && s.environment[redstonePictures.id] == sent)
+        }
+        s.values[redstonePictures.id] = nil
+        precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .missing) == "AMD Redstone (not installed)")
+        precondition(s.frameGenerationLabel("3", "AMD Redstone", redstone: .ready) == "AMD Redstone (default)")
+        precondition(s.frameGenerationLabel("0", "Off", redstone: .missing) == "Off")
+        precondition(Settings.redstoneNote(.ready) == nil && Settings.redstoneNote(.missing)?.text.contains("MetalFX makes the frames") == true)
+        precondition(s.frameGenerationHint(redstone: .missing, chosen: true).hasPrefix("AMD Redstone is not installed"))
+        precondition(s.frameGenerationHint(redstone: .missing, chosen: false).hasSuffix("install it on Setup → AMD Redstone."))
+        precondition(s.frameGenerationHint(redstone: .ready, chosen: true) == generatedFrames.hint)
+        s.values["WINMAC_OUTPUT"] = "1152x720"
+        precondition(s.frameGenerationHint(redstone: .ready, chosen: true).hasPrefix("At 1152 × 720 MetalFX makes the frames") && s.neuralSize == nil)
+        s.values["WINMAC_OUTPUT"] = "2304x1440"
+        precondition(s.neuralHint(.missing).hasPrefix("Not prepared for 2304 × 1440 yet") && s.neuralHint(.ready) == redstoneNeural.hint)
+        // The sizes are the converter's own, without the one the bridge refuses.
+        let layout = try String(contentsOfFile: "tools/macos/redstone/layout.py", encoding: .utf8)
+        let sizes = layout[layout.range(of: "DISPLAYS = (")!.upperBound..<layout.range(of: "\nRENDER = ")!.lowerBound]
+            .components(separatedBy: "(").compactMap { part -> String? in
+                let n = part.split { !$0.isNumber }.compactMap { Int($0) }
+                return n.count == 2 ? "\(n[0])x\(n[1])" : nil
+            }
+        precondition(Set(sizes) == Settings.redstoneSizes, "\(sizes)")
+        for (size, _) in quick.first(where: { $0.id == "WINMAC_OUTPUT" })!.choices {
+            precondition(Settings.redstoneSizes.contains(size), size)
+        }
+
+        // The files at a glance, and install.sh's own answer. A stand-in for the script writes down what it was asked.
+        let script = repo.appendingPathComponent("tools/macos/redstone/install.sh"), asked = temp.appendingPathComponent("asked")
+        try fm.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func answer(_ check: Int, neural: Int = 0, install: Int = 0) throws {
+            try? fm.removeItem(at: asked)
+            try """
+            [ -f ./setup.sh ] || exit 9
+            echo "$WINMAC_REDSTONE_ROOT|$*" >> "$(dirname "$WINMAC_REDSTONE_ROOT")/asked"
+            case "$1" in --check) exit \(check) ;; --neural-ready|--neural) exit \(neural) ;; *) echo "redstone: x"; exit \(install) ;; esac
+            """.write(to: script, atomically: true, encoding: .utf8)
+        }
+        func questions() -> [String] {
+            ((try? String(contentsOf: asked, encoding: .utf8)) ?? "").split(separator: "\n").map { $0.replacingOccurrences(of: folder.path + "|", with: "") }
+        }
+        try answer(0)
+        precondition(s.redstoneFolder.path == folder.path && s.redstoneCheck(root: repo) == (.missing, nil) && questions().isEmpty, "nothing is started without files")
+        try fm.createDirectory(at: folder.appendingPathComponent("amd"), withIntermediateDirectories: true)
+        try Data().write(to: folder.appendingPathComponent("amd/model.bin"))
+        precondition(s.redstoneGlance() == .broken)
+        let note = folder.appendingPathComponent("redstone.json")
+        try #"{"v": 1, "tested": {}}"#.write(to: note, atomically: true, encoding: .utf8)
+        precondition(s.redstoneGlance() == .broken)
+        try #"{"v": 1, "tested": {"ok": true}}"#.write(to: note, atomically: true, encoding: .utf8)
+        precondition(s.redstoneGlance() == .ready)
+        precondition(s.redstoneCheck(root: repo) == (.ready, .ready) && questions() == ["--check", "--neural-ready 2304x1440"], "\(questions())")
+        try answer(0, neural: 1)
+        precondition(s.redstoneCheck(root: repo) == (.ready, .missing))
+        try answer(0, neural: 2)
+        precondition(s.redstoneCheck(root: repo) == (.ready, .failed))
+        try answer(3)
+        precondition(s.redstoneCheck(root: repo) == (.outdated, nil) && questions() == ["--check"])
+        try answer(4)
+        precondition(s.redstoneCheck(root: repo) == (.broken, nil))
+        try answer(1)
+        precondition(s.redstoneCheck(root: repo).state == .ready, "without the command line tools the files speak")
+
+        // Installing asks nothing itself: the panel did. The Neural Engine follows where it is used, and may fail.
+        try answer(0, neural: 2)
+        _ = try run(s.redstoneInstall(root: repo, state: .missing))
+        precondition(questions() == ["--yes", "--neural 2304x1440"], "\(questions())")
+        s.values[neural] = "0"
+        try answer(0)
+        _ = try run(s.redstoneInstall(root: repo, state: .outdated))
+        precondition(questions() == ["--yes"], "\(questions())")
+        try answer(0)
+        _ = try run(s.redstoneInstall(root: repo, state: .ready))
+        precondition(questions() == ["--from \(folder.path) --yes"], "\(questions())")
+        s.values[neural] = nil
+        try answer(0, install: 1)
+        let failed = s.redstoneInstall(root: repo, state: .missing)
+        failed.standardOutput = FileHandle.nullDevice
+        try failed.run()
+        failed.waitUntilExit()
+        precondition(failed.terminationStatus == 1 && questions() == ["--yes"], "a failed install stops there")
+
+        // The words of the panel follow those of setup.py and install.sh.
+        let setup = try ["setup.py", "install.sh"].map { try String(contentsOfFile: "tools/macos/redstone/" + $0, encoding: .utf8) }.joined()
+        for (theirs, _) in Settings.redstoneSteps + Settings.redstoneFailures { precondition(setup.contains(theirs), theirs) }
+        precondition(setup.contains("do not run on the Neural Engine"))
+        precondition(Settings.redstoneStep(log: "") == "Starting")
+        precondition(Settings.redstoneStep(log: "redstone: loading AMD's file (37 MB)\nredstone: converting AMD's model and programs for Metal\nredstone: other\n") == "Converting it for this Mac")
+        precondition(Settings.redstoneFailure(log: "redstone: loading AMD's file (37 MB)\nredstone: a.dll could not be loaded (curl: 6). Try again later.\n")?.contains("internet connection") == true)
+        precondition(Settings.redstoneFailure(log: "")?.contains("The log says more") == true)
+        precondition(Settings.redstoneFailure(log: "redstone: both networks do not run on the Neural Engine of this Mac: x\n") == nil)
+        print("AMD Redstone choice and setup passed")
+    }
+
     static func main() throws {
+        developerToolProbes()
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
         precondition(!Settings.validCustomKey("PATH"))
@@ -412,6 +642,24 @@ struct LauncherTests {
         precondition(app.extra["WINMAC_APP"] == nil && app.environment["WINMAC_APP"] == "1")
         app.values["WINMAC_APP"] = "0"
         precondition(app.environment["WINMAC_APP"] == "0")
+        // The multiplier of frame generation had no menu at first either. It goes with frame generation.
+        var factor = Settings()
+        factor.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        factor.migrateFrameFactor()
+        precondition(factor.extra.isEmpty && factor.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        if Settings.frameGeneration { precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == "3") }
+        // A preset may carry the old form too: what is chosen after a reset to it has to win.
+        let preset = temp.appendingPathComponent("factor-preset.json")
+        var old = Settings()
+        old.extra = ["WINMAC_METALFX_FG_FACTOR": "3"]
+        try JSONEncoder().encode(old).write(to: preset)
+        var again = try LaunchProfile(path: preset.path).reset(Settings())
+        precondition(again.extra.isEmpty && again.values["WINMAC_METALFX_FG_FACTOR"] == "3")
+        again.values["WINMAC_METALFX_FG_FACTOR"] = "4"
+        if Settings.frameGeneration { precondition(again.environment["WINMAC_METALFX_FG_FACTOR"] == "4") }
+        factor.values["WINMAC_METALFX_FG"] = "0"
+        factor.values["WINMAC_METALFX_FG_TARGET"] = "120"
+        precondition(factor.environment["WINMAC_METALFX_FG_FACTOR"] == nil && factor.environment["WINMAC_METALFX_FG_TARGET"] == nil)
         precondition(settings.problem(root: repo) == nil)
         var candidate = settings
         let link = temp.appendingPathComponent("Player's Game Link.EXE")
@@ -609,6 +857,20 @@ struct LauncherTests {
         // Both 16:10 sizes run on Series S too; the 16:9 sizes above 1920 × 1080 are Series X sizes.
         var sx = Settings(); precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("1728x1080") && !sx.supportsOutput("2560x1440"))
         sx.values["WINMAC_CONSOLE"] = "series-x"; precondition(sx.supportsOutput("2304x1440") && sx.supportsOutput("2560x1440"))
+        // The 21:9 sizes go the same way: 2560 × 1080 on both, 3440 × 1440 on Series X only.
+        let outputs = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices
+        precondition(outputs.first { $0.0 == "2560x1080" }?.1 == "2560 × 1080 (21:9)" && outputs.first { $0.0 == "3440x1440" }?.1 == "3440 × 1440 (21:9)")
+        precondition(Settings().supportsOutput("2560x1080") && !Settings().supportsOutput("3440x1440") && sx.supportsOutput("3440x1440"))
+        // 3456 × 2160, the 16:10 of a 16-inch MacBook Pro, is a Series X size. Render quality stays what it was.
+        precondition(outputs.first { $0.0 == "3456x2160" }?.1 == "3456 × 2160 (16:10)")
+        precondition(!Settings().supportsOutput("3456x2160") && sx.supportsOutput("3456x2160"))
+        var large = Settings(exe: exe.path, folder: temp.path)
+        large.values["WINMAC_CONSOLE"] = "series-x"; large.values["WINMAC_OUTPUT"] = "3456x2160"
+        precondition(large.environment[renderQuality.id] == nil && large.environment["WINMAC_RENDER_SIZE"] == nil)
+        large.values[renderQuality.id] = "quality"
+        let largeEnv = large.process(root: repo).environment!
+        precondition(largeEnv["WINMAC_OUTPUT"] == "3456x2160" && largeEnv[renderQuality.id] == "quality")
+        precondition(large.command.contains("WINMAC_OUTPUT='3456x2160'"))
         // The PS5 Pro look is Series X and its switch, offered from 24 GB of memory up. Leaving it puts everything back.
         let look = Settings.proLook
         for offered in [true, false] {
@@ -717,6 +979,17 @@ struct LauncherTests {
         try fm.removeItem(at: runtime.appendingPathComponent("build"))
         precondition(!Settings.fsrInstalled(root: repo))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        // What the install measured on this chip takes the place of the general hint. Another chip's numbers do not.
+        precondition(Settings.fsrCost(root: repo, chip: "Apple M1") == nil)
+        try #"{"chip": "Apple M1", "metalfx": {"fsr4_ms": 6.04, "metalfx_ms": 1.5}}"#
+            .write(to: repo.appendingPathComponent("target/metal-fsr4/fsr4-ways.json"), atomically: true, encoding: .utf8)
+        precondition(Settings.fsrCost(root: repo, chip: "Apple M2") == nil)
+        let fsrCost = Settings.fsrCost(root: repo, chip: "Apple M1")
+        precondition(fsrCost?.contains("FSR 4 Lite takes 6.0 ms of GPU time a frame, MetalFX temporal 1.5 ms") == true)
+        precondition(settings.upscalerHint(fsrInstalled: true, fsrCost: fsrCost) == upscaler.hint)
+        Settings.fsrNative = false
+        precondition(settings.upscalerHint(fsrInstalled: true, fsrCost: fsrCost) == upscaler.hint + fsrCost!)
+        Settings.fsrNative = true
         // The reduced-grid choices need the port's v4.7 release: an install of v3.2 lists them as needing a reinstall.
         precondition(!Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true, reducedGrid: false).hasSuffix("(reinstall FSR 4)"))
@@ -745,8 +1018,9 @@ struct LauncherTests {
         """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
         let fsrInstall = try run(Settings.fsrProcess(root: repo))
         precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
-        // Optional Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS,
-        // Rosetta 2 stays the default on macOS 27+, and selecting CrossArch or FEX translates
+        try redstone(repo, temp, exe, stub, run)
+        // Native ARM64 Wine runtime (macOS 27+): hidden and ignored on older macOS, the default
+        // once it is installed, Rosetta 2 until then, and selecting CrossArch or FEX translates
         // into WINMAC_WINE_ARM64 + WINMAC_ARM64_TRANSLATOR while preserving FSR 4 support.
         settings = Settings(exe: exe.path, folder: temp.path)
         Settings.arm64Supported = false
@@ -773,7 +1047,30 @@ struct LauncherTests {
         precondition(settings.environment["WINMAC_ARM64_TRANSLATOR"] == "fex")
 
         settings.values[wineRuntime.id] = nil
-        precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil)
+        precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil, "not installed: Rosetta 2")
+        // Installed, it is the default; a choice of Rosetta 2 or a switch set by hand comes first, and older macOS never has it.
+        let usual = Settings.runtimeDefault
+        for (there, translator) in [("arm64-crossarch", "crossarch"), ("arm64-fex", "fex")] {
+            Settings.runtimeDefault = there
+            precondition(settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == "1" && settings.environment["WINMAC_ARM64_TRANSLATOR"] == translator)
+            var other = settings
+            other.values[wineRuntime.id] = "rosetta"
+            other.extra["WINMAC_WINE_ARM64"] = "1"
+            precondition(!other.wineArm64 && other.neuralSize == nil && other.decider("WINMAC_WINE_ARM64")?.id == wineRuntime.id)
+            precondition(["WINMAC_WINE_ARM64", "WINMAC_ARM64_TRANSLATOR", wineRuntime.id].allSatisfy { other.environment[$0] == nil }, "Rosetta 2 chosen")
+            other = try LaunchProfile().restore(JSONEncoder().encode(other))
+            precondition(other.values[wineRuntime.id] == "rosetta" && !other.wineArm64, "it is saved")
+            other.values[wineRuntime.id] = nil
+            other.extra["WINMAC_WINE_ARM64"] = "0"
+            precondition(!other.wineArm64 && other.environment["WINMAC_WINE_ARM64"] == "0", "by hand")
+            Settings.arm64Supported = false
+            precondition(!settings.wineArm64 && settings.environment["WINMAC_WINE_ARM64"] == nil, "older macOS")
+            Settings.arm64Supported = true
+            precondition(settings.runtimeLabel(there, "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (default)")
+            precondition(settings.runtimeLabel("rosetta", "Rosetta 2", arm64Installed: true, crossArch: true) == "Rosetta 2")
+        }
+        Settings.runtimeDefault = usual
+        precondition(settings.runtimeLabel("rosetta", "Rosetta 2", arm64Installed: false, crossArch: false) == "Rosetta 2 (default)")
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: false, crossArch: false).hasSuffix("(not installed)"))
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: false).hasSuffix("(not installed)"))
         precondition(settings.runtimeLabel("arm64-crossarch", "Native ARM64 (CrossArch)", arm64Installed: true, crossArch: true) == "Native ARM64 (CrossArch)")
@@ -797,12 +1094,14 @@ struct LauncherTests {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
         }
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.defaultRuntime(root: repo, cache: arm64Cache, msc: fakeMsc) == nil, "a setup that stopped half way leaves Rosetta 2")
         for part in ["aarch64-windows/winmac_metal.dll", "aarch64-unix/winmac_metal.so"] {
             let f = repo.appendingPathComponent("target/metal-arm64/" + part)
             try fm.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: f)
         }
         precondition(Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.defaultRuntime(root: repo, cache: arm64Cache, msc: fakeMsc) == "arm64-fex")
         precondition(!Settings.arm64CrossArchInstalled(root: repo, cache: arm64Cache))
         try fm.createDirectory(at: arm64Wine.appendingPathComponent("lib/external/CrossArchitecture.framework"), withIntermediateDirectories: true)
         for part in ["lib/wine/aarch64-unix/libcrossarchitecture.so", "lib/wine/aarch64-windows/libcrossarchitecture.dll"] {
@@ -822,6 +1121,7 @@ struct LauncherTests {
         try Data().write(to: bridgeSource)
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache, msc: fakeMsc))
+        precondition(Settings.defaultRuntime(root: repo, cache: arm64Cache, msc: fakeMsc) == "arm64-crossarch", "an update asks for setup and does not change the Wine")
         try fm.removeItem(at: bridgeSource)
 
         // Native ARM64 FSR 4 bridge detection (target/metal-arm64-fsr4).
@@ -861,6 +1161,88 @@ struct LauncherTests {
         precondition(Settings.arm64LoaderProblem(root: repo, loader: goodLoader) == nil)
         let badProblem = Settings.arm64LoaderProblem(root: repo, loader: badLoader)
         precondition(badProblem?.contains("macOS SDK 12.0 (< 13.0)") == true, badProblem ?? "nil")
+
+        // Custom shader cache directory: legacy decode, migration, reset preservation, validation and launch environment.
+        settings = Settings(exe: exe.path, folder: temp.path)
+        precondition(settings.environment["WINMAC_CACHE_DIR"] == nil)
+        precondition(settings.environment["WINMAC_METAL_CACHE"] == nil)
+        var legacyCache = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as! [String: Any]
+        legacyCache.removeValue(forKey: "cacheDir")
+        let decodedLegacyCache = try JSONDecoder().decode(Settings.self, from: JSONSerialization.data(withJSONObject: legacyCache))
+        precondition(decodedLegacyCache.cacheDir.isEmpty)
+        let cacheDir = temp.appendingPathComponent("Player's Shader Cache")
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        settings.extra = [
+            "WINMAC_CACHE_DIR": Settings.winePath(cacheDir.path) + "\\",
+            "WINMAC_METAL_CACHE": "0"
+        ]
+        settings.migrateCacheDirectory()
+        precondition(settings.cacheDir == cacheDir.path)
+        precondition(settings.extra["WINMAC_CACHE_DIR"] == nil)
+        precondition(settings.extra["WINMAC_METAL_CACHE"] == "0")
+        precondition(settings.environment["WINMAC_CACHE_DIR"] == Settings.winePath(cacheDir.path))
+        precondition(settings.environment["WINMAC_METAL_CACHE"] == "0")
+        var posixLegacy = Settings(exe: exe.path, folder: temp.path, extra: ["WINMAC_CACHE_DIR": " \(cacheDir.path)/ "])
+        posixLegacy.migrateCacheDirectory()
+        precondition(posixLegacy.cacheDir == cacheDir.path)
+        precondition(posixLegacy.extra["WINMAC_CACHE_DIR"] == nil)
+        var unconvertible = Settings(exe: exe.path, folder: temp.path, extra: ["WINMAC_CACHE_DIR": "C:\\Cache"])
+        unconvertible.migrateCacheDirectory()
+        precondition(unconvertible.cacheDir.isEmpty && unconvertible.extra["WINMAC_CACHE_DIR"] == "C:\\Cache")
+        precondition(unconvertible.cacheProblem(root: repo)?.contains("WINMAC_CACHE_DIR") == true)
+        precondition(unconvertible.problem(root: repo)?.contains("WINMAC_CACHE_DIR") == true)
+        let resetLegacy = try LaunchProfile().reset(unconvertible)
+        precondition(resetLegacy.extra["WINMAC_CACHE_DIR"] == "C:\\Cache")
+        settings.extra.removeValue(forKey: "WINMAC_METAL_CACHE")
+        precondition(settings.environment["WINMAC_METAL_CACHE"] == nil)
+        precondition(settings.cacheProblem(root: repo) == nil)
+        precondition(settings.problem(root: repo) == nil)
+        let resetProfile = try LaunchProfile()
+        precondition(resetProfile.reset(settings).cacheDir == cacheDir.path)
+        let savesFolder = temp.appendingPathComponent("Saves")
+        let savesChild = savesFolder.appendingPathComponent("nested")
+        try fm.createDirectory(at: savesChild, withIntermediateDirectories: true)
+        precondition(Settings.pathsOverlap("/", savesFolder.path))
+        precondition(!Settings.pathsOverlap("/tmp/saves", "/tmp/Saves", caseSensitive: true))
+        precondition(Settings.pathsOverlap("/tmp/saves", "/tmp/Saves", caseSensitive: false))
+        precondition(Settings.directoryProblem(savesFolder.path, root: repo, savesFolder: savesFolder) != nil)
+        precondition(Settings.directoryProblem(savesChild.path, root: repo, savesFolder: savesFolder) != nil)
+        precondition(Settings.directoryProblem(temp.path, root: repo, savesFolder: savesFolder) != nil)
+        precondition(Settings.directoryProblem(cacheDir.path, root: repo, savesFolder: savesFolder) == nil)
+        let insideRepo = repo.appendingPathComponent("nested")
+        try fm.createDirectory(at: insideRepo, withIntermediateDirectories: true)
+        precondition(Settings.directoryProblem(insideRepo.path, root: repo) != nil)
+        let otherClone = temp.appendingPathComponent("OtherClone")
+        let otherChild = otherClone.appendingPathComponent("cache")
+        try fm.createDirectory(at: otherChild, withIntermediateDirectories: true)
+        try Data().write(to: otherClone.appendingPathComponent(".winmac-root"))
+        precondition(Settings.directoryProblem(otherChild.path, root: repo) != nil)
+        precondition(Settings.directoryProblem(exe.path, root: repo) != nil)
+        precondition(Settings.directoryProblem(temp.appendingPathComponent("missing").path, root: repo) != nil)
+        let readOnly = temp.appendingPathComponent("ReadOnly")
+        try fm.createDirectory(at: readOnly, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnly.path) }
+        precondition(Settings.directoryProblem(readOnly.path, root: repo) != nil)
+        settings.cacheDir = readOnly.path
+        precondition(settings.problem(root: repo) != nil)
+        settings.cacheDir = insideRepo.path
+        precondition(settings.problem(root: repo) != nil)
+        settings.cacheDir = cacheDir.path
+        precondition(settings.problem(root: repo) == nil)
+        try """
+        #!/bin/bash
+        printf '%s\\n' "$WINMAC_CACHE_DIR" "${WINMAC_METAL_CACHE:-unset}"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        let customLaunch = try run(settings.process(root: repo))
+        let expectedCustom = "\(Settings.winePath(cacheDir.path))\nunset\n"
+        precondition(customLaunch == expectedCustom, customLaunch)
+        let customCopy = Process()
+        customCopy.currentDirectoryURL = repo
+        customCopy.executableURL = URL(fileURLWithPath: "/bin/bash")
+        customCopy.arguments = ["-c", settings.command]
+        let copiedCustom = try run(customCopy)
+        precondition(copiedCustom == customLaunch, copiedCustom)
         print("Launcher tests passed with \(given.count) replacements of a folder given")
     }
 }

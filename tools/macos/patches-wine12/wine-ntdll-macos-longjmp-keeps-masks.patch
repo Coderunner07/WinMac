@@ -1,0 +1,27 @@
+ntdll: on macOS, leaving a server fault does not change other threads' signal masks (native ARM64 Wine).
+
+handle_syscall_fault returns to the code that expected the fault with longjmp,
+which on macOS restores the signal mask with sigprocmask. There that sets the
+mask of every thread in the process, not only the caller's. A thread that is
+inside a server call has its signals blocked for a reason: with them open it
+can take SIGUSR1 (a suspend) between its request and the reply, and then waits
+for good. _longjmp leaves the mask alone, and returning from the signal
+handler restores the faulting thread's own.
+
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1256,7 +1256,14 @@
+         TRACE( "returning to handler\n" );
+         REGn_sig(0, context) = (ULONG_PTR)data->jmp_buf;
+         REGn_sig(1, context) = 1;
++#ifdef __APPLE__
++        /* longjmp restores the signal mask with sigprocmask, which on macOS sets it for every thread of the
++         * process: another thread inside a server call then takes SIGUSR1 between its request and the reply,
++         * and never comes back. Returning from this handler restores this thread's mask already. */
++        PC_sig(context)      = (ULONG_PTR)_longjmp;
++#else
+         PC_sig(context)      = (ULONG_PTR)longjmp;
++#endif
+         data->jmp_buf = NULL;
+         return TRUE;
+     }

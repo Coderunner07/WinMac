@@ -143,8 +143,8 @@ To quit: the game's own menu, or close the window. If it hangs:
   (`tools/macos/saves-folder.sh path` prints it; `WINMAC_SAVES_FOLDER=0` keeps the old place inside the Wine prefix).
   You can also edit that file before a start; `docs/tuning.md` lists every key.
 - A `WINMAC_*` variable put in front of a launcher wins over the launcher's default. An option set in `settings.ini`
-  (not `default`) wins over its variable, except the two frame generation ones (`WINMAC_METALFX_FG`,
-  `WINMAC_METALFX_FG_CLEAN`) and the screen effect switches.
+  (not `default`) wins over its variable, except the frame generation ones (`WINMAC_METALFX_FG`,
+  `WINMAC_METALFX_FG_FACTOR`, `WINMAC_METALFX_FG_TARGET`, `WINMAC_METALFX_FG_CLEAN`) and the screen effect switches.
 - Crashes are noted in `<saves folder>/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
 - Sound that stutters or crackles: run with `WINMAC_AUDIO_DIAG=1` and a kept log, then read it with the table in
   `docs/macos.md` ("Reading a stuttering run"). `mixer_hz` under 187 is the mixer held back; `ran dry` lines that keep
@@ -162,7 +162,8 @@ To quit: the game's own menu, or close the window. If it hangs:
 - A new switch needs an entry in `tools/macos/launcher/data/switches.json`: its name in plain words, what it does, its
   default, and by Apple family where it was measured (`tested`, `effect`). WinMac.app explains switches from that file,
   and `cargo test -p xtask` fails when a launch script or guide names one that it lacks. A new chip is one line in
-  `chips.json` beside it.
+  `chips.json` beside it. That file also says what the three choices of Play set on each kind of Mac (`plans`), how sure
+  that is, and which switch values did harm there (`avoid`).
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
 - **Strict, in everything you write for this repository** (code, comments, docs, tests, commit messages, pull

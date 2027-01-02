@@ -1,6 +1,6 @@
 # Native ARM64 Wine + ARM64EC on Apple Silicon (Optional)
 
-By default, WinMac runs under CrossOver Wine via Rosetta 2 (`./setup.sh`, see [docs/macos.md](macos.md)). That remains the default and is completely untouched.
+WinMac runs under CrossOver Wine via Rosetta 2 (`./setup.sh`, see [docs/macos.md](macos.md)) until native ARM64 Wine is installed. From then on WinMac.app uses ARM64 Wine by default on macOS 27 or newer; **Settings → Speed and memory → Wine runtime → Rosetta 2** goes back, and both use the same saves. From a terminal nothing changes: `WINMAC_WINE_ARM64=1` asks for it.
 
 If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command translation, descriptor sync, texture hashing/staging, DirectStorage workers, and Metal bridge to execute as **native ARM64 code** (zero Rosetta 2), you can opt in with `WINMAC_WINE_ARM64=1`. The x86-64 title runs in-process inside ARM64 Wine 12 via either **Apple CrossArchitecture.framework** (GPTK 4.0 beta 4+, recommended) or **FEX-darwin**.
 
@@ -14,9 +14,28 @@ If you are on **macOS 27 or newer** and want WinMac's own runtime, GPU command t
 
 ---
 
-## Quick start (guided setup)
+## Ready-built (recommended)
 
-If you use `WinMac.app`, open **Setup → Native ARM64 Wine** for the guided checklist and one-click installer, then switch **Settings → Speed and memory → Wine runtime** once installed.
+In `WinMac.app`, open **Setup → Native ARM64 Wine** and choose **Install**. It takes a few minutes and 4 GB, and needs no Homebrew, no Xcode tools and no compiler. What you need first:
+
+- macOS 27 or newer, and the engine (**Setup → Install the engine**), whose `winmac.exe` it uses.
+- Apple's [Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) 4.0, beta 4 or newer, as the unopened `.dmg` in `~/Downloads`. Its `CrossArchitecture.framework` translates the game, and its Metal Shader Converter is universal, so Apple's separate converter package is not needed. If that package is installed, it is used.
+
+From the command line:
+
+```sh
+tools/macos/install-arm64.sh
+```
+
+It downloads the package of this version from the release, checks it, adds Apple's files from your `.dmg` and the signed loader (`tools/macos/fetch-arm64-loader.sh`), and starts it once before the old one is given up. A Wine that you built yourself is only replaced with `--replace`, and is kept as `target/arm64-built-from-source`. The maintainer packs it with `tools/macos/package-arm64.sh`.
+
+The package comes without `winmac.exe` for ARM64EC, which is linked with Microsoft's SDK: the engine's x86-64 one runs, translated by CrossArchitecture. A build from source, below, has the ARM64EC one.
+
+---
+
+## Build it from source (guided setup)
+
+If you use `WinMac.app`, open **Setup → Native ARM64 Wine → Build it from source instead** for the guided checklist.
 
 From the command line, run the guided setup script from the top of the repository:
 
@@ -154,17 +173,21 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 
 - **Wine 12 patches (`tools/macos/patches-wine12/`):**
   - `ntdll-skip-host-mappings.patch`: skips host-mapped regions (e.g. Metal allocations) when scanning for free Wine VA space.
+  - `ntdll-free-space-no-wait.patch`: a question for a disk's free space waits 250 ms at most. macOS works the sum out in a system service, which at times keeps its callers waiting for more than a minute; the title asks as its world loads, and its own hang check then ends it. Without an answer in time the last one for that volume counts, or `statvfs`, and the log has a `winmac_ntdll: macOS has not said` line. `statvfs` leaves purgeable files out, so that number can be far too low; `WINMAC_FREE_SPACE_FIX=1` (set by `play-main-mac.sh`) turns it on; `0` waits without a limit, as Wine does. Applies to: every Apple family on this Wine; measured on an M4 Max (family 9) only.
   - `coreaudio-event-timer.patch`: CoreAudio event-driven timer fix.
   - `coreaudio-follow-default-output.patch`, `coreaudio-underrun-cushion.patch`, `coreaudio-vanished-output.patch`: the three CoreAudio patches of `tools/macos/patches`, rebased onto Wine 12.0-rc1. The second counts render streams that run dry (`WINMAC_AUDIO_DIAG=1`) and gives `WINMAC_AUDIO_CUSHION_MS` its effect; without it the switch does nothing on ARM64 Wine.
   - `coreaudio-z-timer-and-level.patch`: the timer thread of an event-driven stream on the real-time policy (`WINMAC_AUDIO_TIMER_RT=0` turns it off), and a tick left out when the buffer stays too full, so that crackling after an overload ends (`WINMAC_AUDIO_LEVEL=0`). Applied after the cushion patch, which it builds on.
   - `wine-ntdll-macos-arm64-x18-legacy.patch`: for a loader linked against a macOS SDK older than 13.0 (the fetched one). Wine leaves the per-thread x18 switch alone, since the system keeps x18 for such a process and the switch traps; the first 4 GB such a loader reserves as `__PAGEZERO` are handed back before the first mapping, which the system allows to a loader holding the cross-architecture entitlement; and the loader's own preload ranges are ignored. A loader built on SDK 13.0 or newer with the x86-64 layout is not affected.
   - `mmdevapi-spatial-stream-release.patch`: stops a spatial audio stream's audio client and timer thread as soon as the client releases the stream, even if spatial audio objects are released later.
+  - `winemac-display-change-no-wait.patch`: the patch of the same name in `tools/macos/patches`, against Wine 12.0-rc1: coming back to the game from another app no longer waits for `explorer.exe` (see [macos.md](macos.md)). The ARM64 build of it has not been played.
   - `winemac-metal-functions.patch`: exports `macdrv_functions` so `winmac_metal.so` can attach `CAMetalLayer` to a Wine `HWND` without CrossOver, and detaches `data->client_view` so GDI flushes during fullscreen transitions do not hide the Metal view (`tools/macos/metal-bridge.sh` also auto-resizes and syncs the view on fullscreen enter/exit).
   - `wine-msync.patch`: CrossOver's LGPL 2.1+ Mach-semaphore `inproc_sync` backend for `WINEMSYNC=1`.
   - `wine-ntdll-macos-arm64-tso-cpuregs.patch`: enables per-thread Apple Silicon Hardware TSO via `thread_set_x86_64_compat(1)` and populates dynamic ARM64 CPU ID registers + synthesized `CTR_EL0` so FEX detects LSE/LSE2/AFP/RPRES.
   - `wine-ntdll-macos-map-jit.patch`: backs `MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT` with `MAP_JIT`, eliminating software W^X `mprotect` TLB shootdowns on FEX JIT buffers.
+  - `wine-ntdll-macos-longjmp-keeps-masks.patch`: leaves a fault inside a system call with `_longjmp`. `longjmp` restores the signal mask with `sigprocmask`, which on macOS sets it for every thread of the process, so another thread could be suspended in the middle of a server call and never come back. Measured on M4 Pro (Apple family 9) only; other families are not tested. Test: `tools/macos/tests/wine-longjmp-masks.sh`.
   - `wine-ntdll-arm64ec-reset-insimulation.patch`: clears stale `InSimulation` after `ResetToConsistentState` for `libcrossarchitecture.dll` exceptions without affecting FEX.
   - `wine-ntdll-arm64ec-crossarch-protect-lock.patch`: avoids holding `libcrossarchitecture.dll`'s global `NotifyMemoryProtect` spinlock across `PAGE_READONLY`/`PAGE_READWRITE` `NtProtectVirtualMemory` syscalls.
+  - `winebus-input-report-queue.patch`: bounds queued HID input reports at 32 (dropping the oldest) and coalesces SDL absolute-axis events into one report per device; the Wine 12 version of the CrossOver patch in `tools/macos/patches/`. Not measured in play under native ARM64 Wine yet.
 - **FEX build & patches (`tools/macos/build-fex-arm64.sh`, `tools/macos/patches-fex/`):**
   - Pulls the macOS patch queue from `https://github.com/dbc-hbin/FEX-darwin.git` (pinned to `FEX_DARWIN_COMMIT=08348006f2362249d5d4957c955bfc3a9e76e0fd`) against upstream `FEX-2611` (`FEX_UPSTREAM_COMMIT=e3b30dda25342362588ed1096494bea019cde4cd`). To update, bump those two commits in `tools/macos/build-fex-arm64.sh` and re-verify the filtered patch list and `tools/macos/patches-fex/` apply cleanly.
   - Applies the 5 `hadron/` macOS patches + 14 verified non-codegen `FEX-darwin` `local/` patches, initializes all required submodules (including `Source/Common/cpp-optparse`), and passes macOS-safe CMake tuning flags (`-DTUNE_ARCH=generic -DTUNE_CPU=none -DRANGES_NATIVE=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF` + host page alignment) so fresh builds succeed cleanly on macOS.

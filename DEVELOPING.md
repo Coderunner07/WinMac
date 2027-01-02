@@ -71,6 +71,20 @@ Apple's toolkit, strips debug data, and stops when a path of your home folder is
 app with a ready-built engine does not offer the release; apps built from source do. Try the package first with
 `tools/macos/install-engine.sh --archive <file>` in an empty copy of the release.
 
+### The ready-built ARM64 Wine
+
+`tools/macos/install-arm64.sh` does the same for the native ARM64 Wine and its Metal bridge. It uses the engine's
+`winmac.exe`, so upload both. Pack it on a Mac with macOS 27 where `setup-arm64.sh` has run, and try it with
+`tools/macos/install-arm64.sh --archive <file>` in a copy that has the engine:
+
+```bash
+tools/macos/package-arm64.sh --sources
+```
+
+It builds Wine in `target/arm64-package`, beside the one you play with. Apple's files, the signed loader and everything
+linked with Microsoft's SDK stay out, and the script stops when one is in. Until it is uploaded, an app with the
+ready-built ARM64 Wine does not offer the release.
+
 ## Mirror on Radicle
 
 The repository is mirrored on Radicle as a backup of GitHub. When GitHub does not answer the launcher's update

@@ -1167,6 +1167,10 @@ pub struct Options {
     /// exponent-interval tracking, and `f32` guarded writes
     /// (`WINMAC_AGX_FAST_VALU=1`). Off by default; the shader cache keys on it.
     pub agx_fast_valu: bool,
+    /// Opt-in quality-gated ray-query maximum distance cap in meters (IEEE-754
+    /// `f32::to_bits`, `WINMAC_RT_MAX_DIST=<m>`). Off (`None`) by default; the
+    /// shader cache keys on it.
+    pub ray_max_dist: Option<u32>,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1221,6 +1225,8 @@ pub mod clean {
     pub const OWN_LIGHTS_ALL: u32 = super::bitcode::opt::OWN_LIGHTS_ALL;
     /// Integers whose bits nothing reads go, and checks the ranges of values settle.
     pub const BITS: u32 = super::bitcode::opt::BITS;
+    /// Read-only buffer SRV loads reused across blocks where no device write intervenes.
+    pub const SRV_LOADS: u32 = super::bitcode::opt::SRV_LOADS;
     /// A cube lookup is given its direction instead of the console's face coordinates turned back into one.
     pub const CUBE_DIRECT: u32 = super::bitcode::opt::CUBE_DIRECT;
     /// Typed buffers are read and written through their float view alone.
@@ -1915,6 +1921,7 @@ fn emit_form_with(
             uniform_first: options.uniform_first,
             atomic_native: options.atomic_native,
             ray_strict: options.ray_strict,
+            ray_max_dist: options.ray_max_dist,
             nan_bits: options.nan_bits,
             halves_order: options.halves_order,
             fast_math: options.fast_math,

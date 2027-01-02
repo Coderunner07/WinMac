@@ -42,6 +42,8 @@ struct BenchmarkResult: Codable, Equatable {
     var comparable: Bool?
     var reasons: [String]?
     var fps: Double?
+    /// The average rate of the slowest hundredth of the rendered frames.
+    var low1_fps: Double?
     var duration_s: Double?
     var windows: Windows?
     var scene: Scene?

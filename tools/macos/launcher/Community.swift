@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // The Configs page: launch settings shared by the community, sorted for this Mac, and the player's own saved
 // configs. The model and the server client are in CommunityModel.swift.
@@ -100,8 +101,11 @@ struct ConfigsPage: View {
     @State private var saving = false
     @State private var importing = false
     @State private var importText = ""
+    @State private var preview: ConfigFile.Preview?
     /// The settings from before the last config was used, for Undo.
     @State private var undo: (settings: Settings, name: String)?
+    /// Switches that did harm on this kind of Mac are left out of a shared config until the player says otherwise.
+    @State private var keepHarmful = false
 
     private var list: [CommunityConfig] {
         let shown = store.configs.filter { c in
@@ -118,7 +122,7 @@ struct ConfigsPage: View {
             GeometryReader { space in
                 VStack(spacing: 0) {
                     // The filters side by side need more room than the page has beside its details in a middling window.
-                    bar(wide: space.size.width > 1020, count: shown.count)
+                    bar(wide: space.size.width > 1055, count: shown.count)
                     Divider()
                     notices
                     if tab == "community" { community(shown, wide: space.size.width > 560) } else { mine }
@@ -133,6 +137,14 @@ struct ConfigsPage: View {
         }
         .searchable(text: $search, prompt: "Chip, setting or name")
         .toolbar {
+            ToolbarItem {
+                Menu {
+                    Button(configText("Export Configuration…", "导出配置…")) { exportFile() }
+                    Button(configText("Import Configuration…", "导入配置…")) { importFile() }.disabled(s.running)
+                } label: {
+                    Label(configText("Graphics JSON", "图形配置 JSON"), systemImage: "doc.badge.gearshape")
+                }.help(configText("Export or import graphics options as JSON", "导出或导入 JSON 图形配置"))
+            }
             ToolbarItem {
                 Button("Share my settings…") { sharing = SavedConfig(name: "", from: s.settings) }
                     .disabled(!store.online || ConfigMapping.switches(from: s.settings).isEmpty)
@@ -178,6 +190,16 @@ struct ConfigsPage: View {
             Button("Cancel", role: .cancel) {}
         } message: { Text("The settings you play with now, under a name of yours.") }
         .sheet(isPresented: $importing) { importSheet }
+        .sheet(item: $preview) { plan in
+            ConfigPreview(plan: plan, beaten: beaten(plan.settings), running: s.running) {
+                preview = nil
+                do {
+                    try s.apply(plan)
+                    undo = nil
+                    store.message = configText("Graphics configuration applied.", "已应用图形配置。")
+                } catch { s.error = error.localizedDescription }
+            }
+        }
         .sheet(item: $sharing) { config in
             ShareConfigSheet(config: config, client: store.client) { id, dropped in
                 if store.saved.contains(where: { $0.id == config.id }) {
@@ -206,7 +228,7 @@ struct ConfigsPage: View {
                     sortPicker.fixedSize()
                     filters
                 } else {
-                    sortPicker.labelsHidden().frame(maxWidth: 205)
+                    sortPicker.labelsHidden().frame(maxWidth: 220)
                     Menu(filter == ConfigFilter() ? "Filter" : "Filter (on)") { filters }.fixedSize()
                 }
                 Spacer(minLength: 4)
@@ -329,7 +351,7 @@ struct ConfigsPage: View {
                         Tag(fit(c))
                     }
                     HStack {
-                        Button("Use these settings") { use(c.title, c.switches) }.disabled(s.running)
+                        Button("Use these settings") { use(c.title, safe(c.switches)) }.disabled(s.running)
                             .buttonStyle(Primary()).help(s.running ? "Stop the game first." : "Your settings are kept, so you can go back")
                     }
                     HStack {
@@ -349,6 +371,7 @@ struct ConfigsPage: View {
                             if c.mine { Button("Remove from the community", role: .destructive) { Task { await store.unshare(c) } } }
                         } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More")
                     }
+                    harm(c.switches)
                     if !c.note.isEmpty { Text(c.note).wraps().textSelection(.enabled) }
                     Divider()
                     Text("Tested on").font(.headline)
@@ -362,8 +385,8 @@ struct ConfigsPage: View {
                         Fact("Added", (c.created?.formatted(date: .abbreviated, time: .omitted) ?? "") + (c.author.isEmpty ? "" : ", by \(c.author)"))
                     }
                     Divider()
-                    Changes(list: ConfigFacts.changes(applying: c.switches, to: s.settings, in: .app),
-                            beaten: beaten(ConfigMapping.apply(c.switches, to: s.settings)))
+                    Changes(list: ConfigFacts.changes(applying: safe(c.switches), to: s.settings, in: .app),
+                            beaten: beaten(ConfigMapping.apply(safe(c.switches), to: s.settings)))
                 }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -371,6 +394,28 @@ struct ConfigsPage: View {
 
     private func beaten(_ settings: Settings) -> [F10Win] {
         s.f10Wins(over: settings).filter { !ConfigMapping.personal.contains($0.id) }
+    }
+
+    private func harmful(_ switches: [String: String]) -> [Avoided] {
+        Catalogue.app.chips.harmful(switches, family: MacHardware.familyNumber)
+    }
+
+    private func safe(_ switches: [String: String]) -> [String: String] {
+        guard !keepHarmful else { return switches }
+        let out = Set(harmful(switches).map(\.key))
+        return switches.filter { !out.contains($0.key) }
+    }
+
+    @ViewBuilder private func harm(_ switches: [String: String]) -> some View {
+        let list = harmful(switches)
+        if !list.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(list.count == 1 ? "1 switch did harm on this kind of Mac" : "\(list.count) switches did harm on this kind of Mac",
+                      systemImage: "exclamationmark.triangle.fill").font(.headline).foregroundStyle(warning)
+                ForEach(list, id: \.key) { Text("\(Catalogue.app[$0.key]?.name ?? $0.key): \($0.why)").font(.callout).wraps() }
+                Toggle("Use them anyway", isOn: $keepHarmful)
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+        }
     }
 
     private func use(_ name: String, _ switches: [String: String]) {
@@ -468,10 +513,101 @@ struct ConfigsPage: View {
         }.padding(22).frame(width: 520)
     }
 
+    // Files never go through the paste parser, saved-config replacement or the community API.
+    private func exportFile() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "WinMac.json"
+        panel.message = configText("Only graphics options are included. Paths, controls, Wine and custom switches stay local.",
+                                   "仅导出图形选项。路径、控制设置、Wine 和自定义开关仅保留在本机。")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try ConfigFile.export(s.settings, support: s.configSupport, to: url)
+            store.message = configText("Graphics configuration exported.", "已导出图形配置。")
+        } catch { s.error = error.localizedDescription }
+    }
+
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            preview = try ConfigFile.read(url).preview(s.settings, support: s.configSupport)
+        } catch { s.error = error.localizedDescription }
+    }
+
     private func copy(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         store.message = "Copied."
+    }
+}
+
+// A file patches individual saved choices. Even replacing an explicit default with nil needs a visible row.
+private struct ConfigPreview: View {
+    let plan: ConfigFile.Preview
+    let beaten: [F10Win]
+    let running: Bool
+    let apply: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(configText("Preview Changes", "预览更改")).font(.title2.bold())
+            Text(configText("Only the graphics choices below will change. Paths, controls, Wine and custom switches stay local.",
+                            "仅更改以下图形选项。路径、控制设置、Wine 和自定义开关仅保留在本机。"))
+                .foregroundStyle(.secondary).wraps()
+            if plan.changes.isEmpty {
+                Text(configText("No changes to apply.", "没有需要应用的更改。"))
+            } else {
+                ScrollView {
+                    let rows = plan.changes.map { option in
+                        SettingChange(id: option.id, name: configText(option.name, Self.names[option.id] ?? option.name),
+                                      from: label(option, plan.before[option.id]), to: label(option, plan.settings.values[option.id]))
+                    }
+                    VStack(alignment: .leading, spacing: 9) {
+                        Changes(list: rows, beaten: beaten.filter { win in rows.contains { $0.id == win.id } },
+                                chinese: configChinese)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 350)
+            }
+            HStack {
+                Spacer()
+                Button(configText("Cancel", "取消"), role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(configText("Apply Changes", "应用更改"), action: apply)
+                    .buttonStyle(Primary()).disabled(running || plan.changes.isEmpty)
+            }
+        }.padding(22).frame(width: 520)
+    }
+
+    private static let names = [
+        "WINMAC_CONSOLE": "主机型号", "WINMAC_OUTPUT": "输出分辨率", "RAYS": "光照",
+        "WINMAC_UPSCALER_MODE": "渲染质量", "WINMAC_FIDELITYFX_METALFX": "超分辨率",
+        "WINMAC_METALFX_FG": "帧生成", "WINMAC_METALFX_FG_CLEAN": "运动修正", "WINMAC_METAL_ASPECT_16_9": "宽高比",
+        "WINMAC_METAL_PRESENT_FILTER": "缩放滤镜", "WINMAC_METAL_RETINA": "视网膜分辨率",
+        "WINMAC_METAL_INIT_PROBE_RAYS": "反射噪点修复", "WINMAC_WAIT_FOR_CULL": "场景闪烁修复",
+        "WINMAC_CROWD_DENSITY": "人群密度", "WINMAC_TRAFFIC_DENSITY": "车流密度", "WINMAC_DRAW_SCALE": "绘制距离",
+        "WINMAC_DEPTH_OF_FIELD": "景深", "WINMAC_DARK_EDGES": "屏幕暗边", "WINMAC_VIGNETTE": "暗角",
+        "WINMAC_HEAT_HAZE": "热浪", "WINMAC_METAL_TEX_MIP_DROP": "跳过的纹理层级"
+    ]
+
+    private func label(_ option: Option, _ value: String?) -> String {
+        guard let value else {
+            let name = option.id == upscaler.id ? plan.settings.upscalerDefault(fsrInstalled: plan.support.fsrInstalled) : option.defaultLabel
+            let defaults = ["Series S (default)": "Series S（默认）", "Fit 16:9 (default)": "适应 16:9（默认）",
+                            "Balanced (58%)": "均衡（58%）", "FSR 4 Lite (default)": "FSR 4 Lite（默认）",
+                            "MetalFX temporal (default)": "MetalFX 时域（默认）", "Game default": "游戏默认", "Automatic": "自动"]
+            return configText(name, defaults[name] ?? "默认")
+        }
+        let name = ConfigFacts.words(value, for: option.id, in: .app)
+        return configText(name, ["FSR 4 Lite + pixel fix": "FSR 4 Lite + 像素修正", "FSR 4.1.1 full model": "FSR 4.1.1 完整模型",
+                                 "FSR 4.1.1 full, exact math": "FSR 4.1.1 完整模型（精确）", "FSR 4.1.1 full, lossy": "FSR 4.1.1 完整模型（有损）",
+                                 "FSR 4 Lite, reduced grid": "FSR 4 Lite（缩小网格）", "FSR 4.1.1 full, reduced grid": "FSR 4.1.1 完整模型（缩小网格）",
+                                 "MetalFX temporal": "MetalFX 时域", "MetalFX spatial": "MetalFX 空域",
+                                 "On": "开启", "Off": "关闭", "Quality": "质量", "No rays (fill)": "无光追（补光）",
+                                 "Hardware rays": "硬件光追", "Compute rays": "计算光追", "Hybrid (experimental)": "混合（实验性）",
+                                 "PS5 Pro look (Series X, more detail)": "PS5 Pro 画质（Series X，更多细节）", "Stretch to fill": "拉伸填满",
+                                 "Nearest": "最近邻", "Linear": "线性", "Bilinear": "双线性", "Game": "游戏原生"][name] ?? name)
     }
 }
 
@@ -480,12 +616,17 @@ private struct Changes: View {
     let list: [SettingChange]
     /// Choices saved in the game that would beat the config.
     let beaten: [F10Win]
+    var chinese = false
+
     var body: some View {
         if !beaten.isEmpty {
-            Text("Your F10 choices stay for " + beaten.map(\.name).joined(separator: ", ") + ". You can clear them once you use these settings.")
+            let names = beaten.map { win in list.first { $0.id == win.id }?.name ?? win.name }
+            Text(chinese ? "游戏内 F10 设置仍会覆盖以下选项：" + names.joined(separator: "、")
+                 : "Your F10 choices stay for " + beaten.map(\.name).joined(separator: ", ") + ". You can clear them once you use these settings.")
                 .font(.callout).foregroundStyle(warning).wraps()
         }
-        Text(list.isEmpty ? "Nothing would change" : list.count == 1 ? "1 setting would change" : "\(list.count) settings would change").font(.headline)
+        let count = list.isEmpty ? "Nothing would change" : list.count == 1 ? "1 setting would change" : "\(list.count) settings would change"
+        Text(chinese ? "将更改 \(list.count) 项设置" : count).font(.headline)
         if list.isEmpty {
             Text("You already play with these settings.").foregroundStyle(.secondary)
         }

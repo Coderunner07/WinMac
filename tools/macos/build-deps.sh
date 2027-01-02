@@ -4,6 +4,8 @@
 # fonts and SDL2 for game controllers (without it Wine's HID bus drops them).
 # Homebrew on Apple Silicon only ships arm64 builds, which an x86_64 Wine
 # cannot load. The prefix path must have no spaces in it.
+# WINMAC_DEPS_ARCH=arm64 builds them for the native ARM64 Wine that tools/macos/package-arm64.sh packs, so that the
+# package does not need Homebrew. Building that Wine for this Mac alone takes Homebrew's.
 set -eu
 PREFIX="$1"
 SRC="${PREFIX:h}/deps-src"
@@ -11,7 +13,14 @@ WORK="${PREFIX:h}/deps-build"
 BREW="${HOMEBREW_PREFIX:-/opt/homebrew}"
 JOBS="$(sysctl -n hw.ncpu)"
 . "${0:A:h}/native-build-tools.sh"
-x86() { arch -x86_64 /usr/bin/env PATH="$NATIVE_TOOLS:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
+ARCH="${WINMAC_DEPS_ARCH:-x86_64}"
+case $ARCH in
+  x86_64) HOST=x86_64-apple-darwin; RUN=(arch -x86_64) ;;
+  arm64) HOST=arm64-apple-darwin; RUN=() ;;
+  *) echo "WINMAC_DEPS_ARCH is x86_64 or arm64" >&2; exit 1 ;;
+esac
+# As a program of that architecture, so that the checks of configure run what they compile.
+as_host() { "${RUN[@]}" /usr/bin/env PATH="$NATIVE_TOOLS:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
 
 if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib && -f $PREFIX/lib/libSDL2-2.0.0.dylib ]]; then
   echo "libraries already built"
@@ -73,8 +82,8 @@ for entry in $DEPS; do
   tar -xf "$file" -C "$WORK"
 done
 
-common=(--host=x86_64-apple-darwin --build=aarch64-apple-darwin --prefix="$PREFIX")
-export CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
+common=(--host=$HOST --build=aarch64-apple-darwin --prefix="$PREFIX")
+export CC="clang -arch $ARCH" CXX="clang++ -arch $ARCH"
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" CPPFLAGS="-I$PREFIX/include" LDFLAGS="-L$PREFIX/lib"
 # build <library it installs> <source folder> <configure options>. A library
 # already in the prefix is kept, so a prefix from before a library was added
@@ -83,8 +92,8 @@ build() {
   local lib="$1" dir="$WORK/$2"; shift 2
   [[ -f $PREFIX/lib/$lib ]] && return
   echo "building ${dir:t}"
-  ( cd "$dir" && CONFIG_SITE=/dev/null x86 ./configure "${common[@]}" "$@" > configure.log 2>&1 \
-      && x86 make -j"$JOBS" > make.log 2>&1 && x86 make install > install.log 2>&1 ) \
+  ( cd "$dir" && CONFIG_SITE=/dev/null as_host ./configure "${common[@]}" "$@" > configure.log 2>&1 \
+      && as_host make -j"$JOBS" > make.log 2>&1 && as_host make install > install.log 2>&1 ) \
     || { echo "building ${dir:t} failed, see the logs in $dir" >&2; exit 1; }
 }
 build libgmp.10.dylib gmp-6.3.0 --disable-assembly --enable-shared --enable-static

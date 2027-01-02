@@ -3,7 +3,9 @@
 # goes back), one built from source (kept), and the refusals. Touches nothing outside its own temporary folder.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-tmp=$(cd "$(mktemp -d)" && pwd -P)
+# (Two steps: `cd ""` stays in this checkout, and the trap below would delete it.)
+tmp=$(mktemp -d)
+tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "${tmp:?}"' EXIT
 fail() { echo "FAIL install-engine: $*" >&2; exit 1; }
 export HOME=$tmp/home
