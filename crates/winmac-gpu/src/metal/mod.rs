@@ -1217,10 +1217,10 @@ impl Metal {
         }
         tell_hdr(&self.bridge);
         for (slot, news) in crate::overlay::sheet::take() {
-            use crate::overlay::sheet::News;
+            use crate::overlay::sheet::{News, Stand};
             let mut args = PanelArgs { op: 5, slot, ..Default::default() };
             let bytes;
-            if let News::Show(sheet, percent) = &news {
+            if let News::Show(sheet, stand) = &news {
                 bytes = sheet.bytes();
                 args = PanelArgs {
                     op: 4,
@@ -1229,7 +1229,9 @@ impl Metal {
                     height: sheet.height as u64,
                     pitch: bytes.len() as u64,
                     pixels: bytes.as_ptr() as u64,
-                    value: u64::from(*percent),
+                    value: u64::from(stand.size),
+                    place: Stand::told(stand.across),
+                    inset: Stand::told(stand.down),
                     ..Default::default()
                 };
             }
@@ -1288,12 +1290,13 @@ impl Metal {
         args
     }
 
-    /// The size the player gave the statistics panel with the mouse since the last call, in percent.
-    pub(crate) fn sheet_dragged(&self) -> Option<u32> {
+    /// The size and the place the player gave the statistics panel with the mouse since the last call.
+    pub(crate) fn sheet_dragged(&self) -> Option<crate::overlay::sheet::Stand> {
+        use crate::overlay::sheet::Stand;
         let mut args = PanelArgs { op: 6, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Panel, &mut args) };
-        (args.ok != 0 && args.value != 0).then_some(args.value as u32)
+        (args.ok != 0).then_some(Stand { size: args.value as u32, across: Stand::heard(args.place), down: Stand::heard(args.inset) })
     }
 
     /// What the bridge counts for the statistics panel. On the presenting thread.

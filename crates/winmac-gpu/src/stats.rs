@@ -9,18 +9,20 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::live::FrameMaker;
-use crate::overlay::sheet::{self, AMBER, DIM, LINE_INK, MINT, Sheet, TEXT_INK, WELL, Weight, Which};
+use crate::overlay::sheet::{self, AMBER, DIM, LINE_INK, MINT, Sheet, Stand, TEXT_INK, WELL, Weight, Which};
 
 static ON: AtomicBool = AtomicBool::new(false);
-/// How solid the panel's ground is, and its size, both in percent.
+/// How solid the panel's ground is, in percent.
 static GROUND: AtomicU32 = AtomicU32::new(GROUND_USUAL);
-static SIZE: AtomicU32 = AtomicU32::new(SIZE_USUAL);
+/// Its size, and where it stands.
+static STAND: Mutex<Stand> = Mutex::new(Stand { size: SIZE_USUAL, across: None, down: None });
 pub const GROUND_USUAL: u32 = 94;
 pub const SIZE_USUAL: u32 = 100;
-/// The size the player gave it with the mouse, until the menu's file has it.
-static DRAGGED: AtomicU32 = AtomicU32::new(0);
+/// What the player made of that with the mouse, until the menu's file has it.
+static DRAGGED: Mutex<Option<Stand>> = Mutex::new(None);
 /// Bytes read from the title's files.
 static READ: AtomicU64 = AtomicU64::new(0);
 
@@ -100,15 +102,26 @@ pub fn set_ground(percent: Option<u32>) {
 
 /// The panel's size in percent; `None`: the usual.
 pub fn set_size(percent: Option<u32>) {
-    SIZE.store(percent.unwrap_or(SIZE_USUAL).clamp(50, 150), Ordering::Release);
+    stand().size = percent.unwrap_or(SIZE_USUAL).clamp(50, 150);
 }
 
-/// A size the player gave the panel with the mouse since the last call.
-pub fn dragged() -> Option<u32> {
-    match DRAGGED.swap(0, Ordering::AcqRel) {
-        0 => None,
-        percent => Some(percent),
-    }
+/// How far across the panel stands, in percent of the room beside it; `None`: its usual place.
+pub fn set_across(percent: Option<u32>) {
+    stand().across = percent.map(|p| p.min(100));
+}
+
+/// The same from the top down.
+pub fn set_down(percent: Option<u32>) {
+    stand().down = percent.map(|p| p.min(100));
+}
+
+fn stand() -> MutexGuard<'static, Stand> {
+    STAND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The size and the place the player gave the panel with the mouse since the last call.
+pub fn dragged() -> Option<Stand> {
+    DRAGGED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The next present writes what each frame took into the log and does not wait for its five seconds to be over.
@@ -541,10 +554,10 @@ pub(crate) fn frame(m: &crate::metal::Metal, frame: u64, took_ns: u64, gpu_ns: u
     state.ns += took_ns;
     state.gpu_ns += gpu_ns;
     if frame.is_multiple_of(10)
-        && let Some(percent) = m.sheet_dragged()
+        && let Some(new) = m.sheet_dragged()
     {
-        SIZE.store(percent, Ordering::Release);
-        DRAGGED.store(percent, Ordering::Release);
+        *stand() = new;
+        *DRAGGED.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
     }
     let now = Instant::now();
     if state.seen.as_ref().is_some_and(|s| now.duration_since(s.at) < Duration::from_millis(500)) {
@@ -629,7 +642,7 @@ pub(crate) fn frame(m: &crate::metal::Metal, frame: u64, took_ns: u64, gpu_ns: u
     if !on() {
         return; // only the menu looks
     }
-    sheet::show(Which::Stats, write(&facts, GROUND.load(Ordering::Acquire)), SIZE.load(Ordering::Acquire));
+    sheet::show(Which::Stats, write(&facts, GROUND.load(Ordering::Acquire)), *stand());
 }
 
 #[cfg(windows)]
@@ -767,14 +780,20 @@ mod tests {
     }
 
     #[test]
-    fn a_dragged_size_is_told_once() {
+    fn what_was_dragged_is_told_once_and_the_usual_comes_back() {
         assert_eq!(dragged(), None);
-        DRAGGED.store(85, Ordering::Release);
-        assert_eq!((dragged(), dragged()), (Some(85), None));
+        let new = Stand { size: 85, across: Some(20), down: Some(70) };
+        *DRAGGED.lock().unwrap() = Some(new);
+        assert_eq!((dragged(), dragged()), (Some(new), None));
         set_size(Some(400));
-        assert_eq!(SIZE.load(Ordering::Acquire), 150);
+        set_across(Some(500));
+        set_down(Some(0));
+        assert_eq!(*stand(), Stand { size: 150, across: Some(100), down: Some(0) });
         set_size(None);
+        set_across(None);
+        set_down(None);
         set_ground(None);
-        assert_eq!((SIZE.load(Ordering::Acquire), GROUND.load(Ordering::Acquire)), (SIZE_USUAL, GROUND_USUAL));
+        assert_eq!(*stand(), Stand { size: SIZE_USUAL, across: None, down: None });
+        assert_eq!(GROUND.load(Ordering::Acquire), GROUND_USUAL);
     }
 }

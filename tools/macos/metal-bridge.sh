@@ -981,8 +981,10 @@ static void set_pressure_config_main(NSView *view)
     for (NSView *sub in view.subviews) set_pressure_config_main(sub);
 }
 
+static void sheet_let_go(void); // sheet.h
 static void set_mouse_captured_main(int on)
 {
+    sheet_let_go();
     if (on && !mouse_captured) {
         mouse_captured = 1;
         CGAssociateMouseAndMouseCursorPosition(false);

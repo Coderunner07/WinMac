@@ -5,9 +5,10 @@
 // The panel of the performance advisor is still a finished picture of the PE side's (`panel` in tools/macos/metal-bridge.sh).
 // Included once, ahead of `panel`, whose ops from 4 on are sheet_op's:
 //   op 4: sheet `slot` (0 the menu, 1 the statistics) is the list at `pixels`, `pitch` bytes, `width` x `height` points large;
-//         `value`: its size in percent (the statistics).
+//         `value`: its size in percent; `place` and `inset`: how far across and down it stands, in percent of the room there
+//         is beside it, and one more; 0: its usual place. These three for the statistics only.
 //   op 5: sheet `slot` shows nothing.
-//   op 6: `value` returns the size in percent the player gave the statistics with the mouse, once; 0: none.
+//   op 6: what the player did to the statistics with the mouse, once: `ok` 1, and `value`, `place` and `inset` as in op 4.
 //   op 7: struct sheet_numbers at `pixels` is filled in.
 #pragma once
 #import <CoreText/CoreText.h>
@@ -30,13 +31,20 @@ struct sheet_state {
     float full;             // points wide it stands in the window at 100 percent
     _Atomic u64 asked;      // the newest picture wanted, or hidden; an older one still being drawn is thrown away
     CGRect at;              // where it was last laid, in the window's points from its top left corner
+    CGRect in;              // the picture it was laid on, in the same points
 };
 static struct sheet_state sheets[SHEETS];
 static os_unfair_lock sheet_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic int sheets_shown;
 static _Atomic CGSize sheet_picture;      // the game's picture in the window, in points, as last shown; the presenting thread's
 static _Atomic int sheet_percent = 100;   // the statistics' size
-static _Atomic int sheet_dragged;         // what the mouse made of it, until op 6 has told
+// Where they stand in the room beside them, 0 (left, top) to 1 (right, bottom); below 0: the usual place. As a part of the
+// room and not in points the place is inside the picture in every window and at every size.
+static _Atomic float sheet_across = -1, sheet_down = -1;
+// What holds the three above: nobody, the mouse, or op 6, which has not told yet what the mouse did. Until then the PE side
+// has the values from before the drag, and op 4, which comes twice a second, must not bring them back.
+enum { SHEET_FREE, SHEET_HELD, SHEET_TO_TELL };
+static _Atomic int sheet_hand = SHEET_FREE;
 static _Atomic u64 sheet_in, sheet_out;   // the upscaler's sizes, width << 32 | height
 static void sheet_scaler(u64 in_w, u64 in_h, u64 out_w, u64 out_h)
 {
@@ -44,7 +52,7 @@ static void sheet_scaler(u64 in_w, u64 in_h, u64 out_w, u64 out_h)
     atomic_store_explicit(&sheet_out, out_w << 32 | out_h, memory_order_relaxed);
 }
 
-static const float SHEET_TOP = 60.0f, SHEET_SIDE = 20.0f, SHEET_LEAST = 50.0f, SHEET_MOST = 150.0f;
+static const float SHEET_TOP = 60.0f, SHEET_SIDE = 20.0f, SHEET_EDGE = 8.0f, SHEET_LEAST = 50.0f, SHEET_MOST = 150.0f;
 
 // Points of the window for a point of the sheet: as designed on a window up to 900 points high, larger with it from there,
 // smaller where it would not fit.
@@ -65,7 +73,26 @@ static CGRect sheet_rect(int slot, CGSize window, float w, float h)
 {
     float k = sheet_fit(window, w, h, slot == 1 ? (float)atomic_load(&sheet_percent) : 100.0f), side = sheet_side(window);
     side = fmaxf(SHEET_SIDE, fminf(side, (float)window.width - w * k - SHEET_SIDE));
-    return CGRectMake(slot == 1 ? window.width - side - w * k : side, SHEET_TOP, w * k, h * k);
+    CGRect r = CGRectMake(slot == 1 ? window.width - side - w * k : side, SHEET_TOP, w * k, h * k);
+    float across = atomic_load(&sheet_across), down = atomic_load(&sheet_down);
+    if (slot == 1 && across >= 0) r.origin.x = SHEET_EDGE + fminf(across, 1) * fmax(0, window.width - r.size.width - 2 * SHEET_EDGE);
+    if (slot == 1 && down >= 0) r.origin.y = SHEET_EDGE + fminf(down, 1) * fmax(0, window.height - r.size.height - 2 * SHEET_EDGE);
+    return r;
+}
+
+// The part of the room beside something `size` long in `all` that puts it at `at`.
+static float sheet_part(double at, double size, double all)
+{
+    double room = all - size - 2 * SHEET_EDGE;
+    return room > 0 ? (float)fmin(fmax((at - SHEET_EDGE) / room, 0), 1) : 0;
+}
+
+// A place as the PE side has it, in whole percent and one more; 0: the usual one.
+static u64 sheet_place_out(float part) { return part < 0 ? 0 : (u64)lroundf(part * 100) + 1; }
+static void sheet_place_in(_Atomic float *part, u64 given)
+{
+    // The mouse is finer than a percent: what it made stays as it is where it comes back rounded.
+    if (sheet_place_out(atomic_load(part)) != given) atomic_store(part, given ? (float)(given - 1) / 100.0f : -1.0f);
 }
 
 // MARK: drawing
@@ -393,7 +420,11 @@ static NTSTATUS sheet_op(struct panel_args *a)
     static dispatch_queue_t queue;
     if (!queue) queue = dispatch_queue_create("winmac.sheets", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     if (a->op == 6) {
-        a->value = (u64)atomic_exchange(&sheet_dragged, 0);
+        int told = SHEET_TO_TELL;
+        if (!atomic_compare_exchange_strong(&sheet_hand, &told, SHEET_FREE)) return 0;
+        a->value = (u64)atomic_load(&sheet_percent);
+        a->place = sheet_place_out(atomic_load(&sheet_across));
+        a->inset = sheet_place_out(atomic_load(&sheet_down));
         a->ok = 1;
         return 0;
     }
@@ -424,7 +455,11 @@ static NTSTATUS sheet_op(struct panel_args *a)
         a->ok = 1; // asking again would not mend it
         return 0;
     }
-    if (a->slot == 1 && a->value) atomic_store(&sheet_percent, (int)fminf(fmaxf((float)a->value, SHEET_LEAST), SHEET_MOST));
+    if (a->slot == 1 && a->value && atomic_load(&sheet_hand) == SHEET_FREE) {
+        atomic_store(&sheet_percent, (int)fminf(fmaxf((float)a->value, SHEET_LEAST), SHEET_MOST));
+        sheet_place_in(&sheet_across, a->place);
+        sheet_place_in(&sheet_down, a->inset);
+    }
     struct sheet_list *own = malloc(a->pitch);
     if (!own) return 0;
     memcpy(own, given, a->pitch);
@@ -463,6 +498,7 @@ static int sheet_places(MTLViewport viewport, NSUInteger wide, NSUInteger high, 
         CGRect r = sheet_rect(slot, picture, s->w, s->h);
         s->full = sheet_fit(picture, s->w, s->h, 100) * s->w;
         s->at = CGRectOffset(r, viewport.originX / sx, viewport.originY / sy);
+        s->in = CGRectMake(viewport.originX / sx, viewport.originY / sy, picture.width, picture.height);
         struct fps_hud_uniform *u = &out[n].where;
         memset(u, 0, sizeof *u);
         // Where it is drawn as large as it was painted, its pixels are the window's.
@@ -495,35 +531,107 @@ static void sheet_draw(id<MTLRenderCommandEncoder> encoder, MTLViewport viewport
 
 // MARK: the mouse
 
-// On the main thread, for a mouse event while the cursor is free (F6): dragging the lower left corner of the statistics
-// makes them larger or smaller. YES: the event was for a sheet, and neither the game nor the mouse look gets it.
+enum { SHEET_NOT, SHEET_MOVE, SHEET_SIZE };
+static struct {
+    int does;               // what the button that is down does
+    BOOL ours;              // the press was on a sheet: its release is not the game's either
+    BOOL moved;
+    NSPoint from, grip;     // where it went down; and how far into the statistics
+    CGRect was;             // the statistics then
+    int cursor;             // the cursor that is set
+} sheet_grab;
+
+static void sheet_cursor(int does, BOOL held)
+{
+    int want = does == SHEET_NOT ? 0 : does == SHEET_SIZE ? 1 : held ? 2 : 3;
+    // Over the statistics it is set again at each move: Wine sets its own when it likes.
+    if (!want && !sheet_grab.cursor) return;
+    sheet_grab.cursor = want;
+    NSCursor *c = want == 0 ? NSCursor.arrowCursor : want == 2 ? NSCursor.closedHandCursor : NSCursor.openHandCursor;
+    if (want == 1) {
+        c = NSCursor.crosshairCursor;
+        if (@available(macOS 15.0, *)) c = [NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft inDirections:NSCursorFrameResizeDirectionsAll];
+    }
+    [c set];
+}
+
+// The button is up, or the cursor is not free any more (F6, another window): what was dragged stays where it is.
+static void sheet_let_go(void)
+{
+    if (sheet_grab.does != SHEET_NOT) atomic_store(&sheet_hand, sheet_grab.moved ? SHEET_TO_TELL : SHEET_FREE);
+    sheet_grab.does = SHEET_NOT;
+    sheet_grab.ours = sheet_grab.moved = NO;
+}
+
+// On the main thread, for a mouse event while the cursor is free (F6): the statistics are dragged to another place, and by
+// their lower left corner to another size, in which their upper right corner stays. YES: the event was for a sheet, and
+// neither the game nor the mouse look gets it.
 static BOOL sheet_mouse(NSEvent *event, NSWindow *window)
 {
-    static BOOL dragging;
     NSEventType type = event.type;
-    if (type == NSEventTypeLeftMouseUp && dragging) {
-        dragging = NO;
-        atomic_store(&sheet_dragged, atomic_load(&sheet_percent));
-        return YES;
+    if (type == NSEventTypeLeftMouseUp) {
+        BOOL ours = sheet_grab.ours;
+        if (sheet_grab.does != SHEET_NOT) sheet_cursor(sheet_grab.does, NO);
+        sheet_let_go();
+        return ours;
     }
-    if (type != NSEventTypeLeftMouseDown && type != NSEventTypeLeftMouseDragged) return NO;
+    if (type != NSEventTypeLeftMouseDown && type != NSEventTypeLeftMouseDragged && type != NSEventTypeMouseMoved) return NO;
     NSView *view = (__bridge NSView *)metal_view;
-    if (!atomic_load(&sheets_shown) || !window || event.window != window || ![view isKindOfClass:[NSView class]]) { dragging = NO; return NO; }
+    if (!atomic_load(&sheets_shown) || !window || event.window != window || ![view isKindOfClass:[NSView class]]) {
+        BOOL ours = sheet_grab.ours && type == NSEventTypeLeftMouseDragged;
+        if (sheet_grab.does != SHEET_NOT) sheet_let_go();
+        sheet_grab.ours = ours; // the rest of a drag whose sheet was hidden
+        sheet_cursor(SHEET_NOT, NO);
+        return ours;
+    }
     NSPoint p = [view convertPoint:event.locationInWindow fromView:nil];
     if (!view.isFlipped) p.y = view.bounds.size.height - p.y;
     os_unfair_lock_lock(&sheet_lock);
-    CGRect stats = sheets[1].shown ? sheets[1].at : CGRectZero, menu = sheets[0].shown ? sheets[0].at : CGRectZero;
-    float full = sheets[1].full;
+    CGRect stats = sheets[1].shown ? sheets[1].at : CGRectZero, menu = sheets[0].shown ? sheets[0].at : CGRectZero, in = sheets[1].in;
+    float full = sheets[1].full, w = sheets[1].w, h = sheets[1].h;
     os_unfair_lock_unlock(&sheet_lock);
-    if (type == NSEventTypeLeftMouseDown) {
+
+    if (type != NSEventTypeLeftMouseDragged) {
+        // The menu lies over the statistics. The corner reaches a little past its mark.
         CGRect corner = CGRectMake(stats.origin.x - 10, CGRectGetMaxY(stats) - 30, 40, 40);
-        dragging = stats.size.width > 0 && CGRectContainsPoint(corner, p);
-        // A click on a sheet is not one into the game.
-        return dragging || CGRectContainsPoint(stats, p) || CGRectContainsPoint(menu, p);
+        BOOL on_menu = CGRectContainsPoint(menu, p);
+        int does = on_menu || stats.size.width <= 0 ? SHEET_NOT : CGRectContainsPoint(corner, p) ? SHEET_SIZE
+            : CGRectContainsPoint(stats, p) ? SHEET_MOVE : SHEET_NOT;
+        if (type == NSEventTypeMouseMoved) {
+            sheet_cursor(does, NO);
+            return does != SHEET_NOT;
+        }
+        sheet_let_go(); // a release that never came
+        sheet_grab.does = does;
+        sheet_grab.ours = does != SHEET_NOT || on_menu;
+        sheet_grab.from = p;
+        sheet_grab.grip = NSMakePoint(p.x - stats.origin.x, p.y - stats.origin.y);
+        sheet_grab.was = stats;
+        if (does != SHEET_NOT) atomic_store(&sheet_hand, SHEET_HELD);
+        sheet_cursor(does, YES);
+        return sheet_grab.ours;
     }
-    if (!dragging || full <= 0) return NO;
+    if (sheet_grab.does == SHEET_NOT || full <= 0) return sheet_grab.ours;
+    sheet_cursor(sheet_grab.does, YES);
+    // A click is not a drag.
+    if (!sheet_grab.moved && hypot(p.x - sheet_grab.from.x, p.y - sheet_grab.from.y) < 3) return YES;
+    sheet_grab.moved = YES;
+    if (sheet_grab.does == SHEET_MOVE) {
+        atomic_store(&sheet_across, sheet_part(p.x - sheet_grab.grip.x - in.origin.x, stats.size.width, in.size.width));
+        atomic_store(&sheet_down, sheet_part(p.y - sheet_grab.grip.y - in.origin.y, stats.size.height, in.size.height));
+        return YES;
+    }
     // In steps of 5, which are the option's choices in the menu and in settings.ini.
-    float percent = roundf((float)(CGRectGetMaxX(stats) - p.x) / full * 20.0f) * 5.0f;
-    atomic_store(&sheet_percent, (int)fminf(fmaxf(percent, SHEET_LEAST), SHEET_MOST));
+    double right = CGRectGetMaxX(sheet_grab.was), top = sheet_grab.was.origin.y;
+    BOOL across = atomic_load(&sheet_across) >= 0, down = atomic_load(&sheet_down) >= 0;
+    double most = SHEET_MOST;
+    if (across) most = fmin(most, (right - in.origin.x - SHEET_EDGE) / full * 100);
+    if (down) most = fmin(most, (CGRectGetMaxY(in) - SHEET_EDGE - top) / (full * h / w) * 100);
+    double percent = fmin(round((right - p.x) / full * 20) * 5, floor(most / 5 + 0.01) * 5);
+    percent = fmax(percent, SHEET_LEAST);
+    atomic_store(&sheet_percent, (int)percent);
+    CGSize now = sheet_rect(1, in.size, w, h).size;
+    if (across) atomic_store(&sheet_across, sheet_part(right - now.width - in.origin.x, now.width, in.size.width));
+    if (down) atomic_store(&sheet_down, sheet_part(top - in.origin.y, now.height, in.size.height));
     return YES;
 }
