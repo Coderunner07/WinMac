@@ -199,6 +199,7 @@ static void with_the_mouse(void)
 
     // F6 or another window in the middle of a drag: it ends there, and the game has the mouse again.
     show(1, 640, 560, 0x800064c8u, 100);
+    at();
     CHECK(MOUSE(LeftMouseDown, left + 200, 200) && MOUSE(LeftMouseDragged, left, 300));
     sheet_let_go();
     CHECK(told().ok && !MOUSE(LeftMouseDragged, left - 200, 300) && !MOUSE(LeftMouseUp, left - 200, 300));
