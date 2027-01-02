@@ -49,5 +49,5 @@ TEST
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc -x objective-c - \
     -iquote tools/metal/frame-replay -iquote tools/metal/bridge \
     tools/metal/bridge/dualsense.m -x objective-c tools/metal/bridge/redstone-none.h -x none -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$work/test"
+    -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOKit -o "$work/test"
 "$work/test"

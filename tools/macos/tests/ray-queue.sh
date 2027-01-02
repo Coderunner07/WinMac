@@ -304,7 +304,7 @@ OBJC
     -Werror=unguarded-availability-new -iquote "$ROOT/tools/metal/frame-replay" -iquote "$ROOT/tools/metal/bridge" \
     -I"$ROOT" -x objective-c "$TMP/scene.m" "$ROOT/tools/metal/bridge/dualsense.m" -x objective-c "$ROOT/tools/metal/bridge/redstone-none.h" -x none -framework CoreAudio \
     -framework GameController -framework CoreHaptics -framework Metal -framework MetalFX -framework QuartzCore \
-    -framework Foundation -framework AppKit -o "$TMP/scene"
+    -framework Foundation -framework AppKit -framework IOKit -o "$TMP/scene"
 
 fail() { cat "$TMP/$1.out" "$TMP/$1.log" >&2; echo "ray-queue.sh: $1: $2" >&2; exit 1; }
 scene() { # name, then the environment. A run that hangs is ended after 40 s.
