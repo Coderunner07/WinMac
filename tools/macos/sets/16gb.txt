@@ -51,3 +51,9 @@ WINMAC_KEPT_MIPS_MB=320
 # burst lands; no frame-rate loss was seen (sessions not route-matched).
 WINMAC_GRAPHICS_BUDGET_MS=250
 WINMAC_COMPUTE_BUDGET_MS=250
+# The threads that submit a frame and see it finished go ahead of the title's job threads and the loading work. In the
+# city those fill every core of a base M5, and the submit thread then waits for one. Standing at one spot for 4 minutes
+# on a 16 GB M5 Air (one run each, both after 20 minutes of rest): frames over 100 ms 86 -> 2, 95th percentile of the
+# frame time 80 -> 59 ms, 20.3 -> 22.2 fps. Apple family 10 (base M5) only; an M5 Pro, where the GPU sets the pace,
+# saw no change.
+WINMAC_METAL_THREAD_PRIORITY=submit,completion
